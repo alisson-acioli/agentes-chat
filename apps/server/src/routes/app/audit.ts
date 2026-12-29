@@ -22,12 +22,12 @@ const AuditRow = z
     target: z.object({ type: z.string(), id: z.string().nullable() }),
     details: z.record(z.string(), z.unknown()).openapi({
       description:
-        "A tool call's: `kind`, `connector`, `title`, `behind` (`person`, `routine`, `unattended`), `routine`, `input` (secrets masked, cut), `reason`, `approvalId`, `secretRequestId`.",
+        "A tool call's: `kind`, `connector`, `title`, `behind` (`person`, `routine`, `unattended`), `routine`, `input` (secrets masked, cut), `reason`, `approvalId`, `secretRequestId`. A computer's or a sign-in's `hostname`, `os`, `arch`, `ip` and `location` come only to who holds `configure`, the row's actor and the computer's owner.",
     }),
     runId: z.string().nullable(),
     channelId: z.string().nullable(),
     channel: z
-      .object({ id: z.string(), name: z.string(), kind: z.enum(["channel", "dm", "task"]) })
+      .object({ id: z.string(), name: z.string(), kind: z.enum(["channel", "dm", "task", "file", "code"]) })
       .nullable()
       .openapi({ description: "Where it happened; null without a conversation or when it was deleted." }),
     onBehalfOf: z
@@ -50,7 +50,7 @@ const AuditRow = z
   })
   .openapi("AuditRow");
 
-/** The org's audit log: what people changed and what agents did. Admins only (`configure`). */
+/** The org's audit log: what people changed and what agents did, for who holds `view_audit`. */
 export function auditRoutes(deps: AppDeps) {
   const { db } = deps;
   const app = createAppRouter(deps);

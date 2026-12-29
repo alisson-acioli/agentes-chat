@@ -3,33 +3,43 @@ import { ACCOUNTS_PROTOCOL, MACHINE_PROTOCOL_VERSION } from "@agenteschat/adapte
 import { and, eq, inArray, ne, schema } from "@agenteschat/db";
 import {
   askWidgetChange,
+  type Brain,
+  type BrainTurn,
   createDashboard,
+  createJobHandlers,
+  createRoutine,
   createWidget,
   decideProposal,
+  drainOutbox,
   executeRoutineRun,
   getAgentBrain,
+  getRoutineModel,
   insertMessage,
+  listAiAccounts,
   listMachineAccounts,
   MACHINE_CONTROL_TOPIC,
   type MachineStatus,
   machineAgents,
   makeDefaultCredential,
   openPersonAgentDm,
-  PLAN_LENT_JOB,
   postPersonMessage,
   RIGHT_HAND,
   refreshWidgetNow,
   releaseMemberAccounts,
   resolveBrain,
   runAuthority,
+  runRoutineNow,
   setAccountServes,
   setAgentBrain,
   sha256,
   TASK_OFFLINE_GRACE_MS,
   takeBackPlan,
+  updateRoutine,
   updateWidget,
+  warmWhileTyping,
 } from "../src";
 import { agentAiState, backgroundAiState, orgAiStatus, orgHasAi } from "../src/ai-status";
+import { BROWSER_SCOPE } from "../src/browser/types";
 import { rightHandWidgetsReady, widgetAi } from "../src/dashboards/refresh-fire";
 import { withPersonalBrain } from "../src/right-hand";
 import { addMember, type Fixture, setup } from "./fixtures";
@@ -63,8 +73,8 @@ const statusOf = (id: string): MachineStatus => ({
 });
 const machines = { status: async (id: string) => statusOf(id) };
 
-async function world() {
-  const fx = await setup({ rightHand: true });
+async function world(options: Parameters<typeof setup>[0] = {}) {
+  const fx = await setup({ rightHand: true, ...options });
   f = fx;
   const { machineId } = await pairMachine({ db: fx.db, pubsub: fx.pubsub }, fx.owner.id, fx.org.id, {
     name: "Mac",
@@ -118,6 +128,55 @@ async function world() {
   return { fx, deps: { db: fx.db }, machineId, bia, caio, lodi, runIn };
 }
 
+test("a person's message to Lodi warms its CLI at claim on their plan, with the session and account its turn gets", async () => {
+  const { fx, deps, bia, lodi } = await world();
+  await setAgentBrain(deps, bia.id, fx.org.id, lodi.id, { scope: "mine", brain: "claude_code", account: BIAS });
+  const warmed: BrainTurn[] = [];
+  const seen: BrainTurn[] = [];
+  const brain: Brain = {
+    kind: "claude_code",
+    async *run(turn) {
+      seen.push(turn);
+      yield { type: "done", text: "ok" };
+    },
+    warm: async (turn) => void warmed.push(turn),
+  };
+  const handlers = createJobHandlers({ ...fx.jobDeps, brains: { claude_code: () => brain }, machines });
+  const dm = await openPersonAgentDm(fx.db, fx.org.id, bia.id, lodi.id);
+  await postPersonMessage({ db: fx.db, pubsub: fx.pubsub }, bia.id, fx.org.id, dm.id, { body: "oi" });
+  await drainOutbox(fx.db, handlers);
+  expect(seen).toHaveLength(1);
+  expect(warmed.map((t) => [t.account?.id, t.session?.id, t.model])).toEqual([
+    [BIAS, seen[0]?.session?.id, seen[0]?.model],
+  ]);
+});
+
+test("typing in a person's DM with Lodi warms its CLI on that person's own plan, never anyone else's", async () => {
+  const { fx, deps, machineId, bia, caio, lodi, runIn } = await world();
+  await setAgentBrain(deps, bia.id, fx.org.id, lodi.id, { scope: "mine", brain: "claude_code", account: BIAS });
+  await setAgentBrain(deps, caio.id, fx.org.id, lodi.id, { scope: "mine", brain: "claude_code", account: CAIOS });
+  const ran = await runIn(bia.id);
+  await runIn(caio.id);
+  await fx.db
+    .update(schema.agentRuns)
+    .set({ status: "done", finishedAt: new Date() })
+    .where(eq(schema.agentRuns.agentId, lodi.id));
+  const warmed: BrainTurn[] = [];
+  const brain: Brain = {
+    kind: "claude_code",
+    async *run() {
+      yield { type: "done", text: "ok" };
+    },
+    warm: async (turn) => void warmed.push(turn),
+  };
+  const dm = await openPersonAgentDm(fx.db, fx.org.id, bia.id, lodi.id);
+  const typing = { ...fx.jobDeps, brains: { claude_code: () => brain }, machines };
+  await warmWhileTyping(typing, { orgId: fx.org.id, channelId: dm.id, threadId: null, userId: bia.id });
+  expect(warmed.map((t) => [t.account?.id, t.session?.id, t.session?.machineId])).toEqual([
+    [BIAS, ran.session?.id, machineId],
+  ]);
+});
+
 const codeOf = (p: Promise<unknown>) => p.then(() => null).catch((e: { code?: string }) => e.code);
 
 test("a member gives their own DM with Lodi their plan; everyone else keeps the workspace's", async () => {
@@ -156,7 +215,146 @@ test("a member gives their own DM with Lodi their plan; everyone else keeps the 
   expect((await fx.db.select().from(schema.rightHandBrains)).map((r) => r.userId)).toEqual([caio.id]);
 });
 
-test("with no key in the workspace, a person with no AI of their own thinks with a plan that serves them, the roomiest", async () => {
+test("back from a ChatGPT plan to the workspace's AI goes through only where that AI answers the person", async () => {
+  const { fx, machineId, bia, lodi, runIn } = await world();
+  const GPT = "0193eeee-0000-4000-8000-0000000000b3";
+  await fx.db.insert(schema.machineAccounts).values({
+    id: GPT,
+    orgId: fx.org.id,
+    machineId,
+    kind: "codex",
+    label: GPT,
+    status: "active",
+    createdBy: bia.id,
+    shared: true,
+  });
+  await fx.db
+    .update(schema.machines)
+    .set({
+      executors: {
+        claude: { version: "2.1.318", loggedIn: true },
+        codex: { version: "codex-cli 0.172.0" },
+        detectedAt: new Date().toISOString(),
+      },
+    })
+    .where(eq(schema.machines.id, machineId));
+  // The route's deps: what the AI status reads (`aiCheckOf`).
+  const deps = { db: fx.db, ai: { gateway: fx.gateway, machines } };
+  expect(
+    await setAgentBrain(deps, bia.id, fx.org.id, lodi.id, { scope: "mine", brain: "codex", account: GPT }),
+  ).toMatchObject({ scope: "mine", brain: "codex", account: GPT });
+  // The workspace's AI is the model with no key, and every plan here signed out, hers too: back there, her DM has no AI.
+  await fx.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
+  await fx.db.update(schema.machineAccounts).set({ status: "signed_out" });
+  const refused = await setAgentBrain(deps, bia.id, fx.org.id, lodi.id, { scope: "mine", brain: "model" }).catch(
+    (e: { code?: string; params?: unknown }) => e,
+  );
+  expect(refused).toMatchObject({ code: "brain.workspace_no_ai", params: { reason: "no_key" } });
+  // Nothing moved: she keeps her plan, and no change is on record.
+  expect(await fx.db.select().from(schema.rightHandBrains)).toMatchObject([{ userId: bia.id, brainAccountId: GPT }]);
+  expect(
+    await fx.db
+      .select()
+      .from(schema.auditLog)
+      .where(and(eq(schema.auditLog.action, "agent.brain"), eq(schema.auditLog.actorId, bia.id))),
+  ).toHaveLength(1);
+  // With a key back, the workspace's AI answers her: the same save goes through.
+  await fx.db.update(schema.providerCredentials).set({ revokedAt: null });
+  await setAgentBrain(deps, bia.id, fx.org.id, lodi.id, { scope: "mine", brain: "model" });
+  expect(await fx.db.select().from(schema.rightHandBrains)).toEqual([]);
+  expect((await runIn(bia.id)).kind).toBe("model");
+});
+
+test("a DM with Lodi on the person's own ChatGPT has the everyday tools listed, though the workspace's AI is a key", async () => {
+  const inputSchema = { type: "object" as const, properties: {} };
+  const execute = async () => ({ content: "" });
+  const browsers = [{ name: "personal_browser", description: "", scope: BROWSER_SCOPE, inputSchema, execute }];
+  const { fx, deps, machineId, bia, lodi } = await world({
+    toolsOnDemand: true,
+    issueTools: true,
+    judge: () => 0,
+    toolSources: [{ name: "browsers", tools: async () => browsers }],
+  });
+  const GPT = "0193eeee-0000-4000-8000-0000000000b4";
+  const executors = { codex: { version: "codex-cli 0.172.0" }, detectedAt: new Date().toISOString() };
+  await fx.db.update(schema.machines).set({ executors }).where(eq(schema.machines.id, machineId));
+  await fx.db.insert(schema.machineAccounts).values({
+    id: GPT,
+    orgId: fx.org.id,
+    machineId,
+    kind: "codex",
+    label: GPT,
+    status: "active",
+    createdBy: bia.id,
+    shared: true,
+  });
+  await setAgentBrain(deps, bia.id, fx.org.id, lodi.id, { scope: "mine", brain: "codex", account: GPT });
+  const brain: Brain = {
+    kind: "codex",
+    async *run() {
+      yield { type: "done", text: "ok" };
+    },
+  };
+  const handlers = createJobHandlers({
+    ...fx.jobDeps,
+    brains: { codex: () => brain },
+    machines: { status: async (id) => ({ ...statusOf(id), executors }) },
+  });
+  const listedIn = async (userId: string, meta = {}) => {
+    const dm = await openPersonAgentDm(fx.db, fx.org.id, userId, lodi.id);
+    const deps = { db: fx.db, pubsub: fx.pubsub };
+    const m = await postPersonMessage(deps, userId, fx.org.id, dm.id, { body: "oi", meta });
+    await drainOutbox(fx.db, handlers);
+    const [run] = await fx.db.select().from(schema.agentRuns).where(eq(schema.agentRuns.triggerMessageId, m.id));
+    return [run?.brain, (run?.transcript as { toolGroups?: string[] } | null)?.toolGroups];
+  };
+  expect(await listedIn(bia.id)).toEqual(["codex", ["issues"]]);
+  // On the workspace's key, the judge's word stands: nothing is listed that it left out.
+  expect(await listedIn(fx.owner.id)).toEqual(["model", []]);
+  // Asked beside a page, both have the person's browser in hand (ADR 0341).
+  const meta = { pages: [{ url: "https://shop.example.com/new", title: "New product", tab: "a1b2c3d4" }] };
+  expect(await listedIn(bia.id, meta)).toEqual(["codex", ["issues", "browser"]]);
+  expect(await listedIn(fx.owner.id, meta)).toEqual(["model", ["browser"]]);
+});
+
+test("Lodi thinks with ChatGPT on a Windows computer where nothing holds Codex's commands: its turns run none", async () => {
+  const { fx, deps, machineId, bia, lodi } = await world();
+  const GPT = "0193eeee-0000-4000-8000-0000000000b2";
+  await fx.db
+    .update(schema.machines)
+    .set({
+      os: "windows",
+      protocol: MACHINE_PROTOCOL_VERSION,
+      executors: { codex: { version: "codex-cli 0.172.0", sandbox: "none" }, detectedAt: new Date().toISOString() },
+    })
+    .where(eq(schema.machines.id, machineId));
+  await fx.db.insert(schema.machineAccounts).values({
+    id: GPT,
+    orgId: fx.org.id,
+    machineId,
+    kind: "codex",
+    label: GPT,
+    status: "active",
+    createdBy: bia.id,
+    shared: true,
+  });
+  const view = await setAgentBrain(deps, bia.id, fx.org.id, lodi.id, { scope: "mine", brain: "codex", account: GPT });
+  expect(view).toMatchObject({ scope: "mine", brain: "codex", account: GPT, computer: { machineId } });
+  const codex = view.options.find((o) => o.kind === "codex");
+  expect(codex).toMatchObject({ available: true });
+  expect(codex).not.toHaveProperty("reason");
+  // A ChatGPT sign-in there still thinks for Lodi: the AI accounts page takes one.
+  const ai = await listAiAccounts(deps, bia.id, fx.org.id);
+  expect(ai.computers.find((c) => c.machineId === machineId)?.brains.codex).toBe(true);
+  // Any other agent there runs commands: Codex is refused for it, with why.
+  await fx.db.update(schema.agents).set({ machineId }).where(eq(schema.agents.id, fx.agent.id));
+  const refused = await setAgentBrain(deps, fx.owner.id, fx.org.id, fx.agent.id, { brain: "codex" }).catch(
+    (e: { code?: string; params?: unknown }) => e,
+  );
+  expect(refused).toMatchObject({ code: "brain.unavailable", params: { reason: "windows_sandbox" } });
+});
+
+test("with no key in the workspace, a person with no AI of their own thinks with a plan that serves them: the first of the order of use with room", async () => {
   const { fx, bia, runIn } = await world();
   // The workspace's AI is the model, with no key: before, everyone's DM read "no AI" despite plans being here.
   await fx.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
@@ -165,17 +363,18 @@ test("with no key in the workspace, a person with no AI of their own thinks with
     source: "probe" as const,
     at: new Date().toISOString(),
   });
+  // Room only filters (Ana's is at its limit): the rest go by their place, never by who has more room.
   await fx.db
     .update(schema.machineAccounts)
-    .set({ usage: window(90) })
+    .set({ usage: window(100) })
     .where(eq(schema.machineAccounts.id, ANAS));
   await fx.db
     .update(schema.machineAccounts)
-    .set({ usage: window(10) })
+    .set({ usage: window(90), useOrder: 0 })
     .where(eq(schema.machineAccounts.id, CAIOS));
   await fx.db
     .update(schema.machineAccounts)
-    .set({ usage: window(50) })
+    .set({ usage: window(10), useOrder: 1 })
     .where(eq(schema.machineAccounts.id, BIAS));
   const dani = await addMember(fx.db, fx.org.id, "member", "dani");
   const plan = await runIn(dani.id);
@@ -183,7 +382,7 @@ test("with no key in the workspace, a person with no AI of their own thinks with
   expect(plan.unavailable).toBeUndefined();
   // Someone with a plan of their own thinks with it first.
   expect(await runIn(bia.id)).toMatchObject({ account: { id: BIAS } });
-  // A login made for one agent that an agent thinks with stays that agent's: the next roomiest answers.
+  // A login made for one agent that an agent thinks with stays that agent's: the next of the order answers.
   await fx.db.update(schema.machineAccounts).set({ shared: false }).where(eq(schema.machineAccounts.id, CAIOS));
   await fx.db.update(schema.agents).set({ brainAccountId: CAIOS }).where(eq(schema.agents.id, fx.agent.id));
   const eva = await addMember(fx.db, fx.org.id, "member", "eva");
@@ -197,7 +396,6 @@ test("someone else's plan: any that serves everyone, never one its owner keeps t
   const plan = await runIn(bia.id);
   expect(plan).toMatchObject({ kind: "claude_code", account: { id: ANAS } });
   expect(plan.unavailable).toBeUndefined();
-  expect(await fx.db.select().from(schema.outbox).where(eq(schema.outbox.kind, PLAN_LENT_JOB))).toEqual([]);
   // Only the person who connected it chooses who it serves.
   expect(await codeOf(setAccountServes(deps, caio.id, fx.org.id, ANAS, "owner"))).toBe("account.not_owner");
   await fx.db.insert(schema.notifications).values({
@@ -280,6 +478,20 @@ test("the workspace's plan kept to its owner serves only them; the AI status say
   expect(await backgroundAiState(seen(TASK_OFFLINE_GRACE_MS + 5_000), agent)).toEqual({
     state: "no_ai",
     reason: "computer_away",
+  });
+  // Away for what we do to it (its server's maintenance, a restart, a move), however long: its work waits for it.
+  const maintenance = {
+    kind: "host_maintenance" as const,
+    since: new Date().toISOString(),
+    eta: new Date(Date.now() + 20 * 60_000).toISOString(),
+    detail: null,
+    away: true,
+  };
+  const ours = away({ lastSeenAt: new Date(0).toISOString(), moving: true, maintenance });
+  expect(await backgroundAiState(ours, agent)).toEqual({ state: "waiting" });
+  // The workspace's own computer away however long (its host rebooting) comes back by itself: its run waits for it.
+  expect(await backgroundAiState(away({ kind: "managed", lastSeenAt: new Date(0).toISOString() }), agent)).toEqual({
+    state: "waiting",
   });
 });
 
@@ -635,7 +847,9 @@ test("another editor's words never spend the creator's plan: a change asks, and 
   await refreshWidgetNow(dash, bia.id, fx.org.id, made.id);
   expect(await build()).toMatchObject({ pick: caio.id, account: CAIOS });
   await end();
-  // A person who no longer sees its board pays for none of it: the board turns private to Bia, the routine's creator.
+  expect((await fx.db.select().from(schema.routines))[0]?.createdByUserId).toBe(caio.id);
+  // A person who no longer sees its board pays for none of it: the board turns private to Bia, who took its routine over.
+  await fx.db.update(schema.routines).set({ createdByUserId: bia.id });
   await fx.db
     .update(schema.dashboards)
     .set({ audience: "private", ownerUserId: bia.id })
@@ -751,4 +965,126 @@ test("a model the person chose for their own DM wins over the right hand's", asy
     .set({ brain: "claude_code", brainModel: "deepseek-v4.1-flash", brainAccountId: BIAS })
     .where(eq(schema.agents.id, lodi.id));
   expect((await runIn(bia.id)).model).toBe("glm-5.3");
+});
+
+test("a person's own Lodi thinks with the plan their own computer is signed in to, as any agent they own may", async () => {
+  const { fx, deps, machineId, bia, caio, lodi, runIn } = await world();
+  await fx.db.update(schema.machines).set({ pairedByUserId: bia.id }).where(eq(schema.machines.id, machineId));
+  expect(await getAgentBrain(deps, bia.id, fx.org.id, lodi.id, "mine")).toMatchObject({ ownSignIn: true });
+  expect(await getAgentBrain(deps, caio.id, fx.org.id, lodi.id, "mine")).toMatchObject({ ownSignIn: false });
+  const view = await setAgentBrain(deps, bia.id, fx.org.id, lodi.id, {
+    scope: "mine",
+    brain: "claude_code",
+    account: null,
+  });
+  expect(view).toMatchObject({ scope: "mine", brain: "claude_code", account: null, computer: { machineId } });
+  expect(await runIn(bia.id)).toMatchObject({ kind: "claude_code", session: { machineId } });
+  expect((await runIn(bia.id)).account).toBeUndefined();
+  expect((await runIn(bia.id)).unavailable).toBeUndefined();
+  // Her sign-in is hers alone: nobody else's DM thinks with it, and nobody else may pick it.
+  expect((await runIn(fx.owner.id)).kind).toBe("model");
+  expect(
+    await codeOf(
+      setAgentBrain(deps, caio.id, fx.org.id, lodi.id, { scope: "mine", brain: "claude_code", account: null }),
+    ),
+  ).toBe("account.not_owner");
+  // Her computer's frame lists Lodi, on the computer's own sign-in.
+  const frame = (await machineAgents(fx.db, fx.org.id, machineId)).find((a) => a.id === lodi.id);
+  expect(frame).toBeDefined();
+  expect(frame?.account).toBeUndefined();
+  // `account: null` alone still goes back to the workspace's.
+  await setAgentBrain(deps, bia.id, fx.org.id, lodi.id, { scope: "mine", account: null });
+  expect((await runIn(bia.id)).kind).toBe("model");
+});
+
+test("a model or effort alone keeps a person's own Lodi on their computer's own sign-in", async () => {
+  const { fx, deps, machineId, bia, lodi, runIn } = await world();
+  await fx.db.update(schema.machines).set({ pairedByUserId: bia.id }).where(eq(schema.machines.id, machineId));
+  await setAgentBrain(deps, bia.id, fx.org.id, lodi.id, { scope: "mine", brain: "claude_code", account: null });
+  // As older apps save a pick: the model, or the effort, and nothing else.
+  expect(await setAgentBrain(deps, bia.id, fx.org.id, lodi.id, { scope: "mine", model: "opus" })).toMatchObject({
+    brain: "claude_code",
+    model: "opus",
+    account: null,
+    computer: { machineId },
+  });
+  expect(await setAgentBrain(deps, bia.id, fx.org.id, lodi.id, { scope: "mine", effort: "high" })).toMatchObject({
+    model: "opus",
+    effort: "high",
+    account: null,
+  });
+  expect(await runIn(bia.id)).toMatchObject({ kind: "claude_code", session: { machineId } });
+});
+
+test("a routine of Lodi's thinks on its creator's plan with the model picked for the routine (ADR 0331)", async () => {
+  const w = await world();
+  const { fx, deps, caio, lodi } = w;
+  await setAgentBrain(deps, caio.id, fx.org.id, lodi.id, {
+    scope: "mine",
+    brain: "claude_code",
+    account: CAIOS,
+    model: "opus",
+  });
+  const routines = await sharedDeps(w);
+  const dm = await openPersonAgentDm(fx.db, fx.org.id, caio.id, lodi.id);
+  const routine = await createRoutine(routines, caio.id, fx.org.id, {
+    agentId: lodi.id,
+    prompt: "Veja se há algo novo.",
+    target: { type: "channel", channelId: dm.id },
+    trigger: { type: "schedule", phrase: "todo dia às 8h" },
+  });
+  expect(await getRoutineModel(routines, caio.id, fx.org.id, routine.id)).toMatchObject({ brain: "claude_code" });
+  await updateRoutine(routines, caio.id, fx.org.id, routine.id, { model: "haiku" });
+
+  const turns: (string | undefined)[][] = [];
+  const brain: Brain = {
+    kind: "claude_code",
+    async *run(turn) {
+      turns.push([turn.account?.id, turn.model]);
+      yield { type: "done", text: "Nada novo." };
+    },
+  };
+  const handlers = createJobHandlers({ ...fx.jobDeps, brains: { claude_code: () => brain }, machines });
+  await runRoutineNow(routines, caio.id, fx.org.id, routine.id);
+  await drainOutbox(fx.db, handlers);
+  expect(turns[0]).toEqual([CAIOS, "haiku"]);
+});
+
+test("a routine of Lodi's that waits for an AI runs once its creator's own plan can think, with none in the workspace", async () => {
+  const w = await world();
+  const { fx, deps, bia, caio, lodi } = w;
+  await fx.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
+  await setAgentBrain(deps, fx.owner.id, fx.org.id, lodi.id, { brain: "claude_code", account: ANAS });
+  await setAccountServes(deps, fx.owner.id, fx.org.id, ANAS, "owner");
+  await setAccountServes(deps, bia.id, fx.org.id, BIAS, "owner");
+  await setAccountServes(deps, caio.id, fx.org.id, CAIOS, "owner");
+  await fx.db.update(schema.machineAccounts).set({ status: "signed_out" });
+  const routines = { ...(await sharedDeps(w)), ai: { gateway: fx.gateway, machines } };
+  const dm = await openPersonAgentDm(fx.db, fx.org.id, caio.id, lodi.id);
+  const routine = await createRoutine(routines, caio.id, fx.org.id, {
+    agentId: lodi.id,
+    prompt: "Veja se há algo novo.",
+    target: { type: "channel", channelId: dm.id },
+    trigger: { type: "schedule", phrase: "todo dia às 8h" },
+  });
+  // A weekly routine's: only a slot that far away leaves one waiting.
+  await fx.db.update(schema.routines).set({ nextRunAt: new Date(Date.now() + 7 * 86_400_000) });
+  const [waiting] = await fx.db
+    .insert(schema.routineRuns)
+    .values({
+      orgId: fx.org.id,
+      routineId: routine.id,
+      at: new Date(),
+      trigger: "schedule",
+      event: { waitingAi: new Date(Date.now() + 86_400_000).toISOString() },
+    })
+    .returning();
+  const look = async () => {
+    await executeRoutineRun(routines, waiting?.id ?? "");
+    const [row] = await fx.db.select().from(schema.routineRuns);
+    return row?.status;
+  };
+  expect(await look()).toBe("queued");
+  await fx.db.update(schema.machineAccounts).set({ status: "active" }).where(eq(schema.machineAccounts.id, CAIOS));
+  expect(await look()).toBe("started");
 });

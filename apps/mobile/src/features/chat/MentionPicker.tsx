@@ -3,11 +3,11 @@ import { everyoneSuggestion } from "@agenteschat/client/lib/everyone";
 import { useQueryClient } from "@tanstack/react-query";
 import { Fragment, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { Pressable, Text as RNText, StyleSheet, View } from "react-native";
-import Animated, { FadeInDown, FadeOut } from "react-native-reanimated";
-import { Icon, OPTION_ROW, PressScale, Text, useTheme, useToast } from "@/ui";
+import { Text as RNText, StyleSheet, View } from "react-native";
+import { Icon, OPTION_ROW, PressScale, RowPressable, Text, useTheme } from "@/ui";
 import { Face } from "../shared/Face";
-import { useDirectory, useMeId, useOrgId } from "../shared/hooks";
+import { useDirectory, useErrorToast, useMeId, useOrgId } from "../shared/hooks";
+import { ComposerPopover } from "./ComposerPopover";
 import { type MentionOption, mentionOptions, splitMatch } from "./mentions";
 
 /**
@@ -33,62 +33,58 @@ export function MentionPicker({
   pick,
   channelId,
   members,
+  peopleOnly = false,
   everyone = false,
+  onAgent,
 }: {
   query: string;
   pick: (handle: string) => void;
+  /** An agent picked: its id, and whether it isn't in the channel. */
+  onAgent?: (agentId: string, outside: boolean) => void;
   channelId: string;
   /** The channel's members; null = no sections and no "Adicionar" (a DM). */
   members: ReadonlySet<string> | null;
+  /** A DM between people: no agent is offered. */
+  peopleOnly?: boolean;
   /** The person may mention everyone here (`offersEveryone`): `@todos`, in their language, comes first. */
   everyone?: boolean;
 }) {
   const { t, i18n } = useTranslation();
-  const { colors: c, reducedMotion } = useTheme();
+  const { colors: c } = useTheme();
   const orgId = useOrgId();
   const meId = useMeId();
   const dir = useDirectory();
   const qc = useQueryClient();
-  const toast = useToast();
+  const failed = useErrorToast();
   const add = useAddChannelMember(orgId);
   const people = useMemo(() => [...dir.memberById.values()], [dir.memberById]);
-  const options = mentionOptions({ query, agents: dir.agents, people, meId, members });
+  const options = mentionOptions({ query, agents: dir.agents, people, meId, members, peopleOnly });
   const all = everyone ? everyoneSuggestion(query, i18n.language) : null;
   if (options.length === 0 && !all) return null;
 
   const addAndPick = (o: MentionOption) =>
-    add.mutate(
-      { channelId, member: { agentId: o.id } },
-      {
-        onSuccess: () => {
-          void qc.invalidateQueries({ queryKey: keys.roster(orgId, channelId) });
-          toast({ title: t("mobile.mention.added", { name: o.name }), agentId: o.id });
-          pick(o.handle);
+    // A refusal is said also once the list is gone, where `mutate`'s own `onError` isn't called.
+    void add
+      .mutateAsync(
+        { channelId, member: { agentId: o.id } },
+        {
+          onSuccess: () => {
+            void qc.invalidateQueries({ queryKey: keys.roster(orgId, channelId) });
+            // No toast: the conversation's own line says who joined, for everyone.
+            pick(o.handle);
+          },
         },
-        onError: () => toast({ title: t("mobile.app.failed"), icon: "x" }),
-      },
-    );
+      )
+      .catch(failed);
 
   return (
-    <Animated.View
-      entering={reducedMotion ? undefined : FadeInDown.duration(160)}
-      exiting={reducedMotion ? undefined : FadeOut.duration(100)}
-      accessibilityRole="list"
-      accessibilityLabel={t("mobile.mention.list")}
-      style={[
-        styles.card,
-        {
-          backgroundColor: c.raised,
-          boxShadow: `0px 0px 0px 0.5px ${c.line2}, 0px 12px 30px -12px rgba(0, 0, 0, 0.3)`,
-        },
-      ]}
-    >
+    <ComposerPopover label={t("mobile.mention.list")}>
       {all ? (
-        <Pressable
+        <RowPressable
           onPress={() => pick(all)}
           accessibilityRole="button"
           accessibilityLabel={`@${all}, ${t("mentions.everyone")}`}
-          style={({ pressed }) => [styles.row, pressed && { backgroundColor: c.sunken }]}
+          style={styles.row}
         >
           <View style={[styles.everyone, { backgroundColor: c.sunken }]}>
             <Icon name="members" size={14} color={c.ink2} />
@@ -102,7 +98,7 @@ export function MentionPicker({
               {t("mentions.everyone")}
             </Text>
           </Text>
-        </Pressable>
+        </RowPressable>
       ) : null}
       {options.map((o, i) => {
         const prev = options[i - 1];
@@ -118,11 +114,14 @@ export function MentionPicker({
                 {o.inChannel ? t("mobile.mention.inChannel") : t("mobile.mention.outside")}
               </Text>
             ) : null}
-            <Pressable
-              onPress={() => pick(o.handle)}
+            <RowPressable
+              onPress={() => {
+                if (o.type === "agent") onAgent?.(o.id, outside);
+                pick(o.handle);
+              }}
               accessibilityRole="button"
               accessibilityLabel={`${o.name}, @${o.handle}`}
-              style={({ pressed }) => [styles.row, pressed && { backgroundColor: c.sunken }]}
+              style={styles.row}
             >
               {i > 0 && !heading ? <View style={[styles.divider, { backgroundColor: c.line2 }]} /> : null}
               <Face who={{ type: o.type, id: o.id }} size={FACE} />
@@ -154,11 +153,11 @@ export function MentionPicker({
                   </Text>
                 </PressScale>
               ) : null}
-            </Pressable>
+            </RowPressable>
           </Fragment>
         );
       })}
-    </Animated.View>
+    </ComposerPopover>
   );
 }
 
@@ -168,7 +167,6 @@ const FACE = OPTION_ROW.face;
 const GAP = 10;
 
 const styles = StyleSheet.create({
-  card: { marginHorizontal: 2, marginBottom: 8, borderRadius: 20, overflow: "hidden", paddingBottom: 4 },
   heading: { paddingTop: 10, paddingHorizontal: INSET, paddingBottom: 4, fontWeight: "600" },
   row: {
     flexDirection: "row",

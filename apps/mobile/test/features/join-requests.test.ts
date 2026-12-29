@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { ApiError } from "@agenteschat/client";
 import { invitedErrorText } from "@agenteschat/client/lib/errors";
+import { waitsForRoom } from "@agenteschat/client/lib/join-requests";
+import { ownerCandidates } from "@agenteschat/client/lib/roles";
 import { joinRequestLine, subtitleOf } from "../../src/features/activity/logic";
 import { afterSignIn, boldParts, signInPurpose, storedInvite, storedInviteOf } from "../../src/features/auth/links";
-import { membersByName, requestChips, roleLine } from "../../src/features/members/logic";
+import { membersByName, outsideLine, requestChips, requestLine, roleLine } from "../../src/features/members/logic";
 import { notification, translator } from "./fixtures";
 
 const TOKEN = "k3J8sQ2xY7pL0vB4nM6cD1eF9gH5jK2a";
@@ -74,7 +76,7 @@ describe("someone asking to join, in Atividade", () => {
   test("the names of who asked, the first two and how many more, with their faces", async () => {
     const en = await translator("en");
     const one = notification({ id: "j1", kind: "join_request", actors: [], count: 1, latest: { names: ["Ana"] } });
-    expect(joinRequestLine(en, one)).toEqual({ text: "Ana asks to join", faces: ["Ana"] });
+    expect(joinRequestLine(en, one)).toEqual({ text: "Ana asks to join", who: "Ana", faces: ["Ana"] });
     const two = notification({
       id: "j2",
       kind: "join_request",
@@ -90,7 +92,11 @@ describe("someone asking to join, in Atividade", () => {
       count: 4,
       latest: { names: ["Ana", "Bia", "Caio"] },
     });
-    expect(joinRequestLine(en, four)).toEqual({ text: "Ana, Bia, and 2 more ask to join", faces: ["Ana", "Bia"] });
+    expect(joinRequestLine(en, four)).toEqual({
+      text: "Ana, Bia, and 2 more ask to join",
+      who: "Ana, Bia, and 2 more",
+      faces: ["Ana", "Bia"],
+    });
     // A notice from before it kept the names: the newest one's, and the others counted.
     const old = notification({ id: "j0", kind: "join_request", actors: [], count: 3, latest: { title: "Rui" } });
     expect(joinRequestLine(en, old).text).toBe("Rui and 2 more ask to join");
@@ -117,6 +123,7 @@ describe("Membros", () => {
       hoist: false,
       people: 1,
       editable: true,
+      givable: true,
     });
     const roles = [role("r2", "Financeiro", 1), role("r1", "Dev", 0), role("all", "Todos", 2, "everyone")];
     expect(roleLine(pt, { role: "owner", roleIds: ["r2", "r1"] }, roles)).toBe("Dono · Dev · Financeiro");
@@ -132,23 +139,64 @@ describe("a request to join, in the Requests sheet", () => {
 
   test("'Not verified' only where nobody proved the address, beside when it was asked", async () => {
     const en = await translator("en");
-    const proven = requestChips(en, "en", { createdAt, verified: true, confirmed: false }, now);
+    const proven = requestChips(en, "en", { createdAt, verified: true }, now);
     expect(proven.unverified).toBeNull();
     expect(proven.asked).toStartWith("Asked ");
     // A server without email, or a request typed before codes.
-    const typed = { createdAt, verified: false, confirmed: false };
+    const typed = { createdAt, verified: false };
     expect(requestChips(en, "en", typed, now).unverified).toBe("Not verified");
     const pt = await translator("pt-BR");
     expect(requestChips(pt, "pt-BR", typed, now).unverified).toBe("Não verificado");
     expect(requestChips(pt, "pt-BR", typed, now).asked).toStartWith("Pediu ");
   });
+});
 
-  test("a server from before codes sends only `confirmed`: a confirmed account asking proved the address", async () => {
+describe("an outside collaborator (ADR 0191)", () => {
+  const now = new Date("2026-10-26T15:00:00.000Z");
+  const createdAt = "2026-10-26T13:00:00.000Z";
+  const outsideOf = "Northwind Consulting";
+
+  test("their request says for whom, never 'Not verified', and a full workspace still approves it", async () => {
     const en = await translator("en");
-    const old = (confirmed: boolean) =>
-      ({ createdAt, confirmed }) as { createdAt: string; confirmed: boolean; verified: boolean };
-    expect(requestChips(en, "en", old(true), now).unverified).toBeNull();
-    expect(requestChips(en, "en", old(false), now).unverified).toBe("Not verified");
+    const r = { createdAt, verified: true, outsideOf };
+    expect(requestChips(en, "en", r, now)).toEqual({
+      unverified: null,
+      asked: "Asked 2 h ago to join as an outside collaborator for Northwind Consulting",
+    });
+    expect(requestLine(en, "en", r, [], now)).toContain("as an outside collaborator for Northwind Consulting");
+    expect(en("members.requests.outsideSeat")).toBe(
+      "Outside collaborators don't count toward your plan's people, and you can remove them at any time.",
+    );
+    expect(waitsForRoom(r, true)).toBe(false);
+    expect(waitsForRoom({ outsideOf: null }, true)).toBe(true);
+    expect(waitsForRoom({}, false)).toBe(false);
+  });
+
+  test("Atividade's line names who they work for and that they take no seat", async () => {
+    const en = await translator("en");
+    const one = notification({
+      id: "j1",
+      kind: "join_request",
+      actors: [],
+      count: 1,
+      latest: { names: ["Bruno"], outsideOf },
+    });
+    expect(joinRequestLine(en, one).text).toBe(
+      "Bruno asks to join as an outside collaborator for Northwind Consulting, taking no seat",
+    );
+  });
+
+  test("Membros: Outside and who they work for under the name; never offered as an owner", async () => {
+    const pt = await translator("pt-BR");
+    expect(outsideLine(pt, { outsideOf })).toBe("Externo · Northwind Consulting");
+    expect(outsideLine(pt, { outsideOf: null })).toBeNull();
+    expect(outsideLine(pt, {})).toBeNull();
+    const people = [
+      { userId: "a", role: "owner" as const },
+      { userId: "b", role: "member" as const, outsideOf },
+      { userId: "c", role: "member" as const, outsideOf: null },
+    ];
+    expect(ownerCandidates(people).map((p) => p.userId)).toEqual(["c"]);
   });
 });
 

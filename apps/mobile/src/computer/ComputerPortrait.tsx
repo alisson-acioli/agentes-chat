@@ -1,16 +1,25 @@
 import { useMachines } from "@agenteschat/client";
-import { computerKind } from "@agenteschat/client/lib/machines";
+import { computerShape } from "@agenteschat/client/lib/machines";
 import { COMPUTER_GRID } from "@agenteschat/ui/computer/portrait";
-import { Canvas, createPicture, PaintStyle, Picture, Skia, type SkPaint } from "@shopify/react-native-skia";
-import { memo, useEffect, useMemo, useState } from "react";
+import {
+  Canvas,
+  createPicture,
+  PaintStyle,
+  Picture,
+  Skia,
+  type SkPaint,
+  type SkPicture,
+} from "@shopify/react-native-skia";
+import { memo, useLayoutEffect } from "react";
 import { View } from "react-native";
+import { useSharedValue } from "react-native-reanimated";
 import { frameClock } from "@/agent/clock";
 import { useLivePaused } from "@/agent/live";
 import { Icon } from "@/ui/Icon";
 import { useTheme } from "@/ui/theme";
 import {
   type CellRun,
-  type ComputerKind,
+  type ComputerShape,
   type ComputerState,
   cellsToSvg,
   type PortraitKind,
@@ -36,17 +45,36 @@ function cellPaint(color: string): SkPaint {
   return p;
 }
 
-/** The shared clock's time at the portraits' pace while `active`; otherwise the still frame. */
-function usePortraitTime(active: boolean): number {
-  const paused = useLivePaused();
-  const running = active && !paused;
-  const [t, setT] = useState(STILL_T);
-  useEffect(() => {
-    if (!running) return;
-    // Same value between steps: React skips the render.
-    return frameClock.subscribe((now) => setT(Math.floor(now * FPS) / FPS));
-  }, [running]);
-  return running ? t : STILL_T;
+/** One frame of a portrait as a picture: one path per tone, scaled from the 48 grid to `size`. */
+function drawPortrait(kind: PortraitKind, state: ComputerState, dark: boolean, t: number, size: number): SkPicture {
+  const runs: CellRun[] = portraitFrame(kind, state, dark, t);
+  const k = size / COMPUTER_GRID;
+  return createPicture(
+    (canvas) => {
+      canvas.scale(k, k);
+      for (const run of runs) {
+        const path = Skia.Path.MakeFromSVGString(cellsToSvg(run.cells));
+        if (path) canvas.drawPath(path, cellPaint(run.color));
+      }
+    },
+    { width: size, height: size },
+  );
+}
+
+/** The motion's loop in frames: 12 s, whole turns of the lights and the blinks. */
+const LOOP = 12 * FPS;
+const stepOf = (now: number) => Math.floor(now * FPS) % LOOP;
+
+const frames = new Map<string, SkPicture>();
+/** One frame, drawn once for every portrait that shows it: its loop's steps, and the still one a list shares. */
+function portraitPicture(kind: PortraitKind, state: ComputerState, dark: boolean, size: number, t: number): SkPicture {
+  const key = `${kind}|${state}|${dark ? 1 : 0}|${size}|${t}`;
+  let p = frames.get(key);
+  if (!p) {
+    p = drawPortrait(kind, state, dark, t, size);
+    frames.set(key, p);
+  }
+  return p;
 }
 
 export interface ComputerPortraitProps {
@@ -63,31 +91,35 @@ export interface ComputerPortraitProps {
 
 function ComputerPortraitView({ kind, state, size = 48, live = true, label }: ComputerPortraitProps) {
   const { scheme, reducedMotion } = useTheme();
-  const t = usePortraitTime(live && !reducedMotion);
-  const picture = useMemo(() => {
-    const runs: CellRun[] = portraitFrame(kind, state, scheme === "dark", t);
-    const k = size / COMPUTER_GRID;
-    return createPicture(
-      (canvas) => {
-        canvas.scale(k, k);
-        for (const run of runs) {
-          const path = Skia.Path.MakeFromSVGString(cellsToSvg(run.cells));
-          if (path) canvas.drawPath(path, cellPaint(run.color));
-        }
-      },
-      { width: size, height: size },
-    );
-  }, [kind, state, scheme, t, size]);
+  const paused = useLivePaused();
+  // Offline nothing in it moves (a dark screen, no agent, the lights off): it holds the still frame, off the clock.
+  const running = live && !reducedMotion && state !== "offline" && !paused;
+  const dark = scheme === "dark";
+  const still = portraitPicture(kind, state, dark, size, STILL_T);
+  // The frames go to the canvas without a render of the row around it.
+  const moving = useSharedValue<SkPicture>(still);
+  useLayoutEffect(() => {
+    if (!running) return;
+    let step = Number.NaN;
+    const show = (now: number) => {
+      const next = stepOf(now);
+      if (next === step) return;
+      step = next;
+      moving.value = portraitPicture(kind, state, dark, size, next / FPS);
+    };
+    show(frameClock.time());
+    return frameClock.subscribe(show);
+  }, [running, kind, state, dark, size, moving]);
   return (
     <View
       accessible={Boolean(label)}
       accessibilityRole={label ? "image" : undefined}
       accessibilityLabel={label}
-      importantForAccessibility={label ? "yes" : "no-hide-descendants"}
+      aria-hidden={!label}
       style={{ width: size, height: size }}
     >
       <Canvas style={{ width: size, height: size }}>
-        <Picture picture={picture} />
+        <Picture picture={running ? moving : still} />
       </Canvas>
     </View>
   );
@@ -95,8 +127,8 @@ function ComputerPortraitView({ kind, state, size = 48, live = true, label }: Co
 
 /**
  * A computer's portrait, drawn by the shared engine
- * (`@agenteschat/ui/computer/portrait`) on a Skia canvas, the way agents are: a Mac laptop, a Windows
- * monitor or a Linux tower, its screen lit, dimmed (paused) or dark (offline). It
+ * (`@agenteschat/ui/computer/portrait`) on a Skia canvas, the way agents are: a MacBook, a Mac desktop, a
+ * Windows monitor, a PC laptop or a Linux tower, its screen lit, dimmed (paused) or dark (offline). It
  * sits directly on the surface, no tile. Living portraits share the app's clock; with reduced motion,
  * `live={false}` or an off-screen screen they hold a still frame. Below 48 points use `ComputerIcon`.
  */
@@ -104,12 +136,17 @@ export const ComputerPortrait = memo(ComputerPortraitView);
 
 const ICONS = {
   mac: "computerMac",
+  macMini: "computerMacMini",
+  macStudio: "computerMacStudio",
+  imac: "computerImac",
   windows: "computerWindows",
+  windowsLaptop: "computerLaptop",
   linux: "computerLinux",
-} as const;
+  linuxLaptop: "computerLaptop",
+} as const satisfies Record<ComputerShape, string>;
 
 /** A computer's line icon next to text (chips, small rows): pixels don't read that small. */
-export function ComputerIcon({ kind, size = 16, color }: { kind: ComputerKind; size?: number; color?: string }) {
+export function ComputerIcon({ kind, size = 16, color }: { kind: ComputerShape; size?: number; color?: string }) {
   return <Icon name={ICONS[kind]} size={size} color={color} />;
 }
 
@@ -117,8 +154,7 @@ export function ComputerIcon({ kind, size = 16, color }: { kind: ComputerKind; s
  * Which portrait a machine gets, from the org's computers (the lists that name a machine carry only its
  * id, name and whether it's online). Linux, the server, until the list arrives.
  */
-export function useComputerKind(orgId: string, machineId: string | null | undefined): ComputerKind {
+export function useComputerKind(orgId: string, machineId: string | null | undefined): ComputerShape {
   const machines = useMachines(orgId, Boolean(machineId));
-  const os = machineId ? machines.data?.find((m) => m.id === machineId)?.os : undefined;
-  return computerKind(os);
+  return computerShape(machineId ? machines.data?.find((m) => m.id === machineId) : undefined);
 }

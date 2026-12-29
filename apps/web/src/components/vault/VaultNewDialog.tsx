@@ -1,4 +1,11 @@
 import type { VaultAccess, VaultItem, VaultItemKind, VaultScope } from "@agenteschat/client";
+import {
+  type CertificateDraft,
+  certificateInput,
+  certificateKeyName,
+  defaultAccess,
+  NO_CERTIFICATE,
+} from "@agenteschat/client/lib/vault";
 import { modeKey } from "@agenteschat/client/lib/workspace-mode";
 import {
   Button,
@@ -6,7 +13,6 @@ import {
   DetailsSection,
   Field,
   Icon,
-  Input,
   Locked,
   Segmented,
   Select,
@@ -15,16 +21,17 @@ import {
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useOrg } from "@/components/org-context";
-import { useToast } from "@/lib/toast";
+import { SecretInput } from "@/components/SecretInput";
 import { useVaultItemActions } from "./data";
-import { DEFAULT_MATCH, defaultAccess, hostOf, KIND_ICON, vaultOrigin } from "./lib";
+import { DEFAULT_MATCH, hostOf, KIND_ICON, vaultOrigin } from "./lib";
 import { AccessBlock } from "./VaultAccess";
+import { CertificateFields } from "./VaultCertificate";
 import { cleanContact, draftErrors, type ItemDraft, ItemFields, VaultTile } from "./VaultItemDialog";
 import "@/pages/issues.css";
 import "./vault.css";
 
 /*
- * "New item" (ADR 0144): an item's own page, empty. What to save (a login, a key, contact details) and its fields on
+ * "New item" (ADR 0144): an item's own page, empty. What to save (a login, a key, a certificate, contact details) and its fields on
  * the left; who may use it beside them, where an item's page shows who has access. A personal item starts usable by
  * any of its owner's agents when the owner asks; a team one starts seen by everyone and used by no agent until someone
  * picks them.
@@ -44,29 +51,34 @@ export function VaultNewDialog({
   canManageTeam,
   scope: startScope,
   onClose,
+  initial,
   onImportEnv,
   onCreated,
 }: {
   canManageTeam: boolean;
   /** The tab it was opened from. */
   scope: VaultScope;
+  /** A key the chat caught on its way out: the form opens on it. */
+  initial?: { keyName: string; secret: string };
   onClose: () => void;
   /** Leaves this form for "Import .env", offered while the item is a key. */
-  onImportEnv: () => void;
+  onImportEnv?: () => void;
+  /** Saved: the caller says so (a toast), in its own words. */
   onCreated: (item: VaultItem) => void;
 }) {
   const { t } = useTranslation();
   const { org } = useOrg();
-  const toast = useToast();
   const actions = useVaultItemActions(org.id);
-  const [kind, setKind] = useState<VaultItemKind>("login");
-  const [draft, setDraft] = useState<ItemDraft>(EMPTY);
-  const [secret, setSecret] = useState("");
+  const [kind, setKind] = useState<VaultItemKind>(initial ? "key" : "login");
+  const [draft, setDraft] = useState<ItemDraft>(initial ? { ...EMPTY, keyName: initial.keyName } : EMPTY);
+  const [secret, setSecret] = useState(initial?.secret ?? "");
+  const [certificate, setCertificate] = useState<CertificateDraft>(NO_CERTIFICATE);
   const [scope, setScope] = useState<VaultScope>(canManageTeam ? startScope : "personal");
   const [access, setAccess] = useState<VaultAccess>(() => defaultAccess(canManageTeam ? startScope : "personal"));
   const [tried, setTried] = useState(false);
   const formId = useId();
-  const check = () => draftErrors(t, kind, draft, secret, kind !== "contact");
+  const value = kind === "certificate" ? certificate.file : secret;
+  const check = () => draftErrors(t, kind, draft, value, kind !== "contact");
   const errors = tried ? check() : {};
 
   const pickScope = (next: VaultScope) => {
@@ -74,12 +86,17 @@ export function VaultNewDialog({
     // Each scope's own starting access: what a team item means differs from a personal one.
     setAccess(defaultAccess(next));
   };
+  const changeCertificate = (patch: Partial<CertificateDraft>) => {
+    const { fileName } = patch;
+    if (fileName) setDraft((d) => ({ ...d, keyName: certificateKeyName(d.keyName, certificate.fileName, fileName) }));
+    setCertificate((c) => ({ ...c, ...patch }));
+  };
   const save = async () => {
     setTried(true);
     if (Object.keys(check()).length > 0) return;
     const title =
       draft.title.trim() ||
-      (kind === "login" ? (hostOf(vaultOrigin(draft.website)) ?? "") : kind === "key" ? draft.keyName.trim() : "");
+      (kind === "login" ? (hostOf(vaultOrigin(draft.website)) ?? "") : kind === "contact" ? "" : draft.keyName.trim());
     const item = await actions.create({
       kind,
       scope,
@@ -94,12 +111,12 @@ export function VaultNewDialog({
           }
         : kind === "key"
           ? { keyName: draft.keyName.trim(), secret }
-          : { contact: cleanContact(draft.contact) }),
+          : kind === "certificate"
+            ? { keyName: draft.keyName.trim(), certificate: certificateInput(certificate) }
+            : { contact: cleanContact(draft.contact) }),
       access,
     });
-    if (!item) return;
-    toast.show(t("vault.new.saved"));
-    onCreated(item);
+    if (item) onCreated(item);
   };
 
   return (
@@ -111,7 +128,6 @@ export function VaultNewDialog({
       size="lg"
       title={t("vault.new.title")}
       icon={<VaultTile kind={kind} size="lg" />}
-      subtitle={t("vault.new.text")}
       footer={
         <>
           <Button onClick={onClose}>{t("common.cancel")}</Button>
@@ -140,7 +156,7 @@ export function VaultNewDialog({
                   setKind(k);
                   setTried(false);
                 }}
-                options={(["login", "key", "contact"] as const).map((k) => ({
+                options={(["login", "key", "certificate", "contact"] as const).map((k) => ({
                   value: k,
                   label: t(`vault.kind.${k}`),
                   description: t(`vault.kind.${k}Text`),
@@ -154,7 +170,7 @@ export function VaultNewDialog({
                 )}
               />
             </Field>
-            {kind === "key" && (
+            {kind === "key" && onImportEnv && (
               <Button size="sm" icon="upload" className="vlt-new__env" onClick={onImportEnv}>
                 {t("vault.env.open")}
               </Button>
@@ -166,19 +182,14 @@ export function VaultNewDialog({
               readOnly={false}
               errors={errors}
               secret={
-                kind === "contact" ? null : (
+                kind === "contact" ? null : kind === "certificate" ? (
+                  <CertificateFields value={certificate} onValue={changeCertificate} error={errors.secret} />
+                ) : (
                   <Field
                     label={t(kind === "login" ? "vault.field.password" : "vault.field.value")}
                     error={errors.secret}
                   >
-                    <Input
-                      type="password"
-                      value={secret}
-                      autoComplete="new-password"
-                      spellCheck={false}
-                      onChange={(e) => setSecret(e.target.value)}
-                      data-1p-ignore
-                    />
+                    <SecretInput value={secret} autoComplete="new-password" onValue={setSecret} data-1p-ignore />
                   </Field>
                 )
               }
@@ -191,11 +202,10 @@ export function VaultNewDialog({
                 block
                 label={t("vault.new.who")}
                 value={scope}
-                disabled={!canManageTeam}
                 onValueChange={pickScope}
                 options={[
+                  { value: "team", label: t(modeKey(org, "vault.scope.team")), disabled: !canManageTeam },
                   { value: "personal", label: t("vault.scope.personal") },
-                  { value: "team", label: t(modeKey(org, "vault.scope.team")) },
                 ]}
               />
               {!canManageTeam && <SettingNote icon="lock">{t(modeKey(org, "vault.new.teamLocked"))}</SettingNote>}

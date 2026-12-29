@@ -2,6 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { eq, schema } from "@agenteschat/db";
 import {
   addChannelMember,
+  archiveAgent,
   closeRoutineRun,
   deleteRoutine,
   executeRoutineRun,
@@ -12,6 +13,9 @@ import {
   setRoutineActive,
   stopRoutineRun,
   takeOverRoutine,
+  unarchiveAgent,
+  updateRoutine,
+  wakeAgentUsageWaits,
 } from "../src";
 import * as ledgerModule from "../src/routine-ledger";
 import { addMember, type Fixture, setup } from "./fixtures";
@@ -78,6 +82,44 @@ describe("structural checks pause the routine with its reason and one notificati
     const paused = await notificationsOf(f, "routine_paused");
     expect(paused).toHaveLength(1);
     expect(paused[0]).toMatchObject({ userId: f.owner.id, latest: { reason: "agent_archived" } });
+  });
+
+  test("archiving the agent pauses its routines at once; an archived agent's routine can still be paused", async () => {
+    f = await setup();
+    const routine = await channelRoutine(f);
+    await archiveAgent(f.db, f.owner.id, f.org.id, f.agent.id, f.pubsub);
+    expect(await routineRow(f, routine.id)).toMatchObject({
+      active: false,
+      nextRunAt: null,
+      pausedReason: "agent_archived",
+    });
+    expect(await notificationsOf(f, "routine_paused")).toHaveLength(1);
+
+    // One left active from before (its agent archived without pausing it): switching it off works.
+    await f.db
+      .update(schema.routines)
+      .set({ active: true, pausedReason: null })
+      .where(eq(schema.routines.id, routine.id));
+    const off = await updateRoutine(routineDeps(f), f.owner.id, f.org.id, routine.id, { active: false });
+    expect(off.active).toBe(false);
+    // Turning it back on, or changing it, still needs a live agent.
+    await expect(updateRoutine(routineDeps(f), f.owner.id, f.org.id, routine.id, { active: true })).rejects.toThrow(
+      "Agent not found",
+    );
+  });
+
+  test("an archive's Undo brings back the routines the archive paused", async () => {
+    f = await setup();
+    const routine = await channelRoutine(f);
+    const off = await channelRoutine(f, { name: "Relatório" });
+    await setRoutineActive(routineDeps(f), f.owner.id, f.org.id, off.id, false);
+    await archiveAgent(f.db, f.owner.id, f.org.id, f.agent.id, f.pubsub);
+    await unarchiveAgent(f.db, f.owner.id, f.org.id, f.agent.id, { pubsub: f.pubsub });
+    const back = await routineRow(f, routine.id);
+    expect(back).toMatchObject({ active: true, pausedReason: null });
+    expect(back.nextRunAt).not.toBeNull();
+    // One a person had switched off stays off.
+    expect(await routineRow(f, off.id)).toMatchObject({ active: false });
   });
 
   test("agent no longer in the channel; creator no longer able to post there", async () => {
@@ -201,6 +243,109 @@ describe("one run at a time", () => {
     expect((await notificationsOf(f, "routine_stalled"))[0]?.doneAt).not.toBeNull();
   });
 
+  test("a slot that replaces a waiting run started by hand answers in its place, however many replace it", async () => {
+    f = await setup();
+    const routine = await channelRoutine(f);
+    const waits = {
+      budget: {
+        status: "waiting_input",
+        transcript: { messages: [], waitingForBrain: { code: "budget", waitId: "w1" } },
+      },
+      computer: { status: "waiting_input", waitingMachineId: crypto.randomUUID() },
+      person: { status: "waiting_approval", updatedAt: minutesFromNow(-600) },
+    } as const;
+    let last = await fire(f, routine.id, minutesFromNow(-240), "manual");
+    for (const [i, wait] of [waits.budget, waits.computer, waits.person].entries()) {
+      await f.db
+        .update(schema.agentRuns)
+        .set(wait)
+        .where(eq(schema.agentRuns.id, last.agentRunId ?? ""));
+      const next = await fire(f, routine.id, minutesFromNow(-160 + i * 40), "schedule");
+      expect((await routineRunRow(f, last.id)).status).toBe("superseded");
+      expect(next).toMatchObject({ status: "started", trigger: "manual" });
+      expect((await briefs(f)).at(-1)?.meta.routineBrief).toMatchObject({ trigger: "manual", report: "always" });
+      last = next;
+    }
+    // Answered: the slots after it are the schedule's again.
+    await f.db
+      .update(schema.agentRuns)
+      .set({ status: "done" })
+      .where(eq(schema.agentRuns.id, last.agentRunId ?? ""));
+    await closeRoutineRun(ledger(), await agentRunRow(f, last.agentRunId), { status: "done", text: "ok" });
+    expect(await fire(f, routine.id, minutesFromNow(-10), "schedule")).toMatchObject({ trigger: "schedule" });
+    expect((await briefs(f)).at(-1)?.meta.routineBrief).toMatchObject({ trigger: "schedule", report: "when_new" });
+  });
+
+  test("a slot skipped for another one in line ends no waiting run: the one that starts answers for it", async () => {
+    f = await setup();
+    const routine = await channelRoutine(f);
+    const [machine] = await f.db.insert(schema.machines).values({ orgId: f.org.id, name: "Acme Mac" }).returning();
+    const waits = {
+      plan: {
+        status: "waiting_input",
+        transcript: { messages: [], waitingForBrain: { code: "plan_limit", waitId: "w1" } },
+      },
+      computer: { status: "waiting_input", waitingMachineId: machine?.id },
+      person: { status: "waiting_approval", updatedAt: minutesFromNow(-900) },
+    } as const;
+    for (const [i, wait] of [waits.plan, waits.computer, waits.person].entries()) {
+      const at = (minutes: number) => minutesFromNow(-600 + i * 120 + minutes);
+      const byHand = await fire(f, routine.id, at(0), "manual");
+      await f.db
+        .update(schema.agentRuns)
+        .set(wait)
+        .where(eq(schema.agentRuns.id, byHand.agentRunId ?? ""));
+
+      // Two slots in line at once, the newer one's job taken first.
+      const queue = async (minutes: number) =>
+        (await queueRoutineRun({ db: f.db }, await routineRow(f, routine.id), at(minutes), "schedule"))?.id ?? "";
+      const older = await queue(30);
+      const newer = await queue(60);
+      await executeRoutineRun(routineDeps(f), newer);
+      expect(await routineRunRow(f, newer)).toMatchObject({ status: "skipped", code: "previous_running" });
+      expect(await routineRunRow(f, byHand.id)).toMatchObject({ status: "started", finishedAt: null });
+      expect(await notificationsOf(f, "routine_stalled")).toEqual([]);
+
+      await executeRoutineRun(routineDeps(f), older);
+      expect((await routineRunRow(f, byHand.id)).status).toBe("superseded");
+      const answers = await routineRunRow(f, older);
+      expect(answers).toMatchObject({ status: "started", trigger: "manual" });
+      expect((await briefs(f)).at(-1)?.meta.routineBrief).toMatchObject({ trigger: "manual", report: "always" });
+
+      await f.db
+        .update(schema.agentRuns)
+        .set({ status: "done" })
+        .where(eq(schema.agentRuns.id, answers.agentRunId ?? ""));
+      await closeRoutineRun(ledger(), await agentRunRow(f, answers.agentRunId), { status: "done", text: "ok" });
+      await f.db.delete(schema.notifications);
+    }
+  });
+
+  test("waiting on a computer that is there but can't run the agent's AI: the replaced run says that, not the computer", async () => {
+    f = await setup();
+    const routine = await channelRoutine(f);
+    const [machine] = await f.db.insert(schema.machines).values({ orgId: f.org.id, name: "Acme Mac" }).returning();
+    const parkOn = async (agentRunId: string | null, code: string) =>
+      f.db
+        .update(schema.agentRuns)
+        .set({
+          status: "waiting_input",
+          waitingMachineId: machine?.id,
+          transcript: { messages: [], waitingForBrain: { code, waitId: "w1" } },
+        })
+        .where(eq(schema.agentRuns.id, agentRunId ?? ""));
+    const first = await fire(f, routine.id, minutesFromNow(-180), "schedule");
+    await parkOn(first.agentRunId, "not_logged_in");
+    const second = await fire(f, routine.id, minutesFromNow(-120), "schedule");
+    expect(await routineRunRow(f, first.id)).toMatchObject({ status: "superseded", code: "waiting_ai" });
+    expect((await notificationsOf(f, "routine_stalled")).map((n) => n.latest)).toEqual([
+      { title: routine.name, text: "Acme Mac", reason: "waiting_ai" },
+    ]);
+    await parkOn(second.agentRunId, "machine_paused");
+    await fire(f, routine.id, minutesFromNow(-60), "schedule");
+    expect(await routineRunRow(f, second.id)).toMatchObject({ status: "superseded", code: "waiting_computer" });
+  });
+
   test("in line for room on a full computer: it keeps its place, the next slot gives way and nobody hears of a stall", async () => {
     f = await setup();
     const routine = await channelRoutine(f);
@@ -216,10 +361,29 @@ describe("one run at a time", () => {
       .where(eq(schema.agentRuns.id, first.agentRunId ?? ""));
 
     const second = await fire(f, routine.id, minutesFromNow(-120), "schedule");
-    expect(second).toMatchObject({ status: "skipped", code: "previous_waiting" });
+    expect(second).toMatchObject({ status: "skipped", code: "previous_in_line" });
     expect(await routineRunRow(f, first.id)).toMatchObject({ status: "started" });
     expect((await agentRunRow(f, first.agentRunId)).status).toBe("waiting_input");
     expect(await notificationsOf(f, "routine_stalled")).toEqual([]);
+  });
+
+  test("parked on its AI's outage: the slot it skips doesn't say a person is asked, and it gives way later on", async () => {
+    f = await setup();
+    const routine = await channelRoutine(f);
+    const first = await fire(f, routine.id, minutesFromNow(-180), "schedule");
+    await f.db
+      .update(schema.agentRuns)
+      .set({
+        status: "waiting_input",
+        transcript: { messages: [], outage: { since: Date.now(), n: 1, waitId: "w1", at: Date.now() + 60_000 } },
+      })
+      .where(eq(schema.agentRuns.id, first.agentRunId ?? ""));
+
+    const second = await fire(f, routine.id, minutesFromNow(-120), "schedule");
+    expect(second).toMatchObject({ status: "skipped", code: "previous_outage" });
+    await fire(f, routine.id, new Date(Date.now() + 60_000), "schedule");
+    await fire(f, routine.id, new Date(Date.now() + 120_000), "schedule");
+    expect(await routineRunRow(f, first.id)).toMatchObject({ status: "superseded", code: "superseded" });
   });
 
   test("a computer online that can't take the turn (an old runner, its plan's limit) notifies once, not every slot", async () => {
@@ -271,6 +435,35 @@ describe("one run at a time", () => {
     const fresh = await fire(f, routine.id, minutesFromNow(-60), "schedule");
     await park(fresh.agentRunId);
     expect(await resumeRunsWaitingForMachine(f.db, machineId, { pubsub: f.pubsub })).toEqual([fresh.agentRunId ?? ""]);
+    expect(await routineRunRow(f, fresh.id)).toMatchObject({ status: "started" });
+  });
+
+  test("the agent's AI changed while its computer was away: the stale run is missed, a fresh one resumes", async () => {
+    f = await setup();
+    const routine = await channelRoutine(f);
+    const machineId = crypto.randomUUID();
+    const park = (agentRunId: string | null) =>
+      f.db
+        .update(schema.agentRuns)
+        .set({
+          status: "waiting_input",
+          waitingMachineId: machineId,
+          transcript: {
+            waitingForBrain: { kind: "claude_code", machineId, code: "machine_offline", waitId: Bun.randomUUIDv7() },
+          },
+        })
+        .where(eq(schema.agentRuns.id, agentRunId ?? ""));
+    const stale = await fire(f, routine.id, minutesFromNow(-13 * 60), "schedule");
+    await park(stale.agentRunId);
+    expect(await wakeAgentUsageWaits(f.db, f.org.id, f.agent.id, { pubsub: f.pubsub })).toEqual([]);
+    expect(await routineRunRow(f, stale.id)).toMatchObject({ status: "missed", code: "stale" });
+    expect((await agentRunRow(f, stale.agentRunId)).status).toBe("canceled");
+
+    const fresh = await fire(f, routine.id, minutesFromNow(-60), "schedule");
+    await park(fresh.agentRunId);
+    expect(await wakeAgentUsageWaits(f.db, f.org.id, f.agent.id, { pubsub: f.pubsub })).toEqual([
+      fresh.agentRunId ?? "",
+    ]);
     expect(await routineRunRow(f, fresh.id)).toMatchObject({ status: "started" });
   });
 });

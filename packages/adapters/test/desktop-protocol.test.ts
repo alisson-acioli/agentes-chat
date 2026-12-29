@@ -159,4 +159,46 @@ describe("data sockets", () => {
     expect(parseStreamControl(JSON.stringify({ type: "resize", cols: 80, rows: 24, pad: "x".repeat(300) }))).toBeNull();
     expect(parseStreamControl("{")).toBeNull();
   });
+
+  test("a person's pointer: a move or a click at shares of the desktop, nothing else", () => {
+    const pointer = (x: unknown, y: unknown, act: unknown) =>
+      parseStreamControl(JSON.stringify({ type: "pointer", x, y, act, key: "Enter" }));
+    expect(pointer(0, 1, "move")).toEqual({ type: "pointer", x: 0, y: 1, act: "move" });
+    expect(pointer(0.25, 0.5, "click")).toEqual({ type: "pointer", x: 0.25, y: 0.5, act: "click" });
+    const bad: [unknown, unknown, unknown][] = [
+      [-0.1, 0, "move"],
+      [0, 1.1, "move"],
+      ["0", 0, "move"],
+      [0, null, "move"],
+      [0, 0, "type"],
+      [0, 0, undefined],
+    ];
+    for (const [x, y, act] of bad) expect(pointer(x, y, act)).toBeNull();
+  });
+});
+
+test("a desktop's start: `stream.starting` names a stream; `desktop.started` its times or its error code", () => {
+  const streamId = randomBytes(32).toString("base64url");
+  expect(parseRunnerFrame(JSON.stringify({ type: "stream.starting", streamId }))).toEqual({
+    type: "stream.starting",
+    streamId,
+  });
+  expect(parseRunnerFrame(JSON.stringify({ type: "stream.starting", streamId: "short" }))).toBeNull();
+  const steps = { room: 3, prepared: 410.6, screen: 900, look: 1200, session: 25_000 };
+  expect(parseRunnerFrame(JSON.stringify({ type: "desktop.started", agentId: "a1", ms: 26_313.4, steps }))).toEqual({
+    type: "desktop.started",
+    agentId: "a1",
+    ms: 26_313,
+    steps: { ...steps, prepared: 411 },
+  });
+  // Steps only whole; an error only as a code.
+  expect(
+    parseRunnerFrame(
+      JSON.stringify({ type: "desktop.started", agentId: "a1", ms: 9, steps: { room: 1 }, error: "desktop_busy" }),
+    ),
+  ).toEqual({ type: "desktop.started", agentId: "a1", ms: 9, error: "desktop_busy" });
+  expect(
+    parseRunnerFrame(JSON.stringify({ type: "desktop.started", agentId: "a1", ms: 9, error: "Can't, see /tmp/x" })),
+  ).toEqual({ type: "desktop.started", agentId: "a1", ms: 9 });
+  expect(parseRunnerFrame(JSON.stringify({ type: "desktop.started", agentId: "a1", ms: -1 }))).toBeNull();
 });

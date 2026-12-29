@@ -1,18 +1,28 @@
 import { useIssue } from "@agenteschat/client";
-import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, type ReactNode, Suspense, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useOrg } from "@/components/org-context";
+import { lazyDialog } from "@/lib/lazy-dialog";
 import { useToast } from "@/lib/toast";
-import { IssueDialog } from "@/pages/IssuePage";
 
-/** Opens a task a conversation names in its dialog, over the conversation (routines: `DetailsLink`). */
+// The task's page comes when one opens: a message's text links tasks everywhere (the Home's feed too), and the task
+// page brings its conversation, which brings the whole chat.
+const IssueDialog = lazyDialog(() => import("@/pages/IssuePage").then((m) => m.IssueDialog));
+
+/**
+ * Opens a task a conversation names in its dialog, over the conversation (routines: `DetailsLink`). With `talk` it
+ * opens on the task's own conversation, at a message of it when one is named.
+ */
 export interface InPlace {
-  issue: (number: number) => void;
+  issue: (number: number, talk?: { at?: string }) => void;
 }
 
-const InPlaceContext = createContext<InPlace | null>(null);
+export const InPlaceContext = createContext<InPlace | null>(null);
 
-type Shown = { kind: "issue"; number: number };
+type Shown = { kind: "issue"; number: number; talk?: { at?: string } };
+
+/** True inside a task's own conversation: what is drawn there never offers to open that same task. */
+export const InTaskConversation = createContext(false);
 
 /**
  * In a conversation, a task an agent names (its receipt, an issue's card) opens in its dialog over the conversation, not on its page: closing it leaves the person where they were.
@@ -22,14 +32,16 @@ export function InPlaceProvider({ children }: { children: ReactNode }) {
   const close = useCallback(() => setShown(null), []);
   const value = useMemo<InPlace>(
     () => ({
-      issue: (number) => setShown({ kind: "issue", number }),
+      issue: (number, talk) => setShown({ kind: "issue", number, talk }),
     }),
     [],
   );
   return (
     <InPlaceContext.Provider value={value}>
       {children}
-      {shown?.kind === "issue" && <IssueOver key={shown.number} number={shown.number} onClose={close} />}
+      {shown?.kind === "issue" && (
+        <IssueOver key={shown.number} number={shown.number} talk={shown.talk} onClose={close} />
+      )}
     </InPlaceContext.Provider>
   );
 }
@@ -38,7 +50,7 @@ export function InPlaceProvider({ children }: { children: ReactNode }) {
 export const useInPlace = () => useContext(InPlaceContext);
 
 /** A task's dialog by its number, once loaded; gone or out of reach, a toast says so. */
-function IssueOver({ number, onClose }: { number: number; onClose: () => void }) {
+function IssueOver({ number, talk, onClose }: { number: number; talk?: { at?: string }; onClose: () => void }) {
   const { t } = useTranslation();
   const { org } = useOrg();
   const toast = useToast();
@@ -48,5 +60,9 @@ function IssueOver({ number, onClose }: { number: number; onClose: () => void })
     toast.show(t("issues.notFound"), "error");
     onClose();
   }, [issue.isError, toast, t, onClose]);
-  return issue.data ? <IssueDialog issue={issue.data} onClose={onClose} /> : null;
+  return issue.data ? (
+    <Suspense fallback={null}>
+      <IssueDialog issue={issue.data} startsTalking={Boolean(talk)} focusMessageId={talk?.at} onClose={onClose} />
+    </Suspense>
+  ) : null;
 }

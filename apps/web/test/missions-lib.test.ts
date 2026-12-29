@@ -18,6 +18,7 @@ import {
   missionPlanOf,
   missionReportOf,
   missionSetupOf,
+  missionSince,
   missionSuggestionOf,
   missionTasks,
   newLineIndexes,
@@ -33,7 +34,6 @@ import {
   taskPr,
   taskRange,
   taskSeconds,
-  tickFor,
   viaText,
   waitingParts,
   waitingText,
@@ -73,7 +73,6 @@ const mission = (over: Partial<Mission> = {}): Mission => ({
     online: true,
     lentBy: null,
     executors: ["claude", "agent"],
-    codexTooOld: false,
   },
   needsComputer: false,
   role: "owner",
@@ -251,6 +250,13 @@ describe("time and sessions", () => {
     expect(formatSpan(t, 85 * 60)).toBe("1 h 25");
     expect(formatSpan(t, 2 * 3600)).toBe("2 h");
     expect(formatSpan(t, 50 * 3600)).toBe("2 dias");
+  });
+
+  test("a mission just started reads as now, never a clock stuck at 0 s; from its first minute, how long ago", () => {
+    expect(missionSince(t, 0)).toBe("agora");
+    expect(missionSince(t, 59.4)).toBe("agora");
+    expect(missionSince(t, 60)).toBe("há 1 min");
+    expect(missionSince(t, 85 * 60)).toBe("há 1 h 25");
   });
 
   test("a running task's time comes from its start; an ended one from its seconds", () => {
@@ -457,16 +463,6 @@ describe("who programs (ADR 0029, executor agent)", () => {
     const options = executorOptions(t, ["codex", "agent"], "Dev");
     expect(options.map((o) => o.label)).toEqual(["Codex", "Dev (o próprio agente)"]);
     expect(executorOptions(te, ["claude"], "Dev")[0]?.description).toContain("Claude Code plans and codes");
-  });
-});
-
-describe("the elapsed clock", () => {
-  test("ticks every second under a minute, then every 15 s, then every minute", () => {
-    expect(tickFor(0)).toBe(1000);
-    expect(tickFor(58)).toBe(1000);
-    expect(tickFor(60)).toBe(15_000);
-    expect(tickFor(3599)).toBe(15_000);
-    expect(tickFor(7200)).toBe(60_000);
   });
 });
 

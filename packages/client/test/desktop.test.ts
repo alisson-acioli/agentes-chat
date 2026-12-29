@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { QueryClient } from "@tanstack/react-query";
 // By path: the client doesn't depend on the adapters, so the package isn't linked here.
-import { STREAM_CLOSE } from "../../adapters/src/machine-protocol";
+import { parseStreamControl, STREAM_CLOSE, STREAM_LIMITS } from "../../adapters/src/machine-protocol";
 import type { BrowserHandoff, DesktopStatus } from "../src/index";
 import {
   applyBrowserHandoff,
@@ -9,8 +9,10 @@ import {
   browserScreenKey,
   browserShowsDesktop,
   DESKTOP_CLOSE,
+  DESKTOP_GIVE_UP_MS,
   desktopCloseState,
   desktopMode,
+  desktopOpenFailed,
   desktopRetryMs,
   desktopSocketUrl,
   desktopStatusState,
@@ -18,8 +20,15 @@ import {
   desktopWithHandoff,
   drivesOnDesktop,
   keys,
+  PERSON_POINTER_MS,
+  personPointerFrame,
   previewGivesUp,
   screenRefusalMs,
+  TERMINAL_SIZE,
+  terminalCloseState,
+  terminalFrame,
+  terminalSize,
+  terminalSocketUrl,
 } from "../src/index";
 import { conversationSeat, SHARED_SEAT, screenId } from "../src/lib/seat";
 
@@ -56,6 +65,31 @@ const status = (over: Partial<DesktopStatus> = {}): DesktopStatus => ({
 });
 
 describe("the agent's screen", () => {
+  test("the pointer a person in control sends is one the server takes, kept on the screen and never sent too often", () => {
+    expect(parseStreamControl(personPointerFrame(0.5, 0.25, "click"))).toEqual({
+      type: "pointer",
+      x: 0.5,
+      y: 0.25,
+      act: "click",
+    });
+    expect(parseStreamControl(personPointerFrame(-3, 9, "move"))).toEqual({ type: "pointer", x: 0, y: 1, act: "move" });
+    expect(PERSON_POINTER_MS).toBeGreaterThanOrEqual(STREAM_LIMITS.personPointerMs);
+  });
+
+  test("control taken from a call: a view of it stays open until the server says who sees it", () => {
+    const from = (over: Partial<BrowserHandoff>) =>
+      desktopWithHandoff(status(), handoff({ controllerUserId: "ana", ...over }));
+    expect(desktopStatusState(from({ callId: "c1" }), "me")).toBeNull();
+    expect(desktopStatusState(from({}), "me")).toBe("hidden");
+    const qc = new QueryClient();
+    const key = keys.agentDesktop("o", "a1");
+    qc.setQueryData(key, status());
+    applyBrowserHandoff(qc, "o", handoff({ controllerUserId: "ana" }));
+    expect(qc.getQueryState(key)?.isInvalidated).toBe(false);
+    applyBrowserHandoff(qc, "o", handoff({ controllerUserId: "ana", callId: "c1" }));
+    expect(qc.getQueryState(key)?.isInvalidated).toBe(true);
+  });
+
   test("the mirror matches the protocol's close codes", () => {
     for (const [name, code] of Object.entries(DESKTOP_CLOSE)) {
       expect(STREAM_CLOSE[name as keyof typeof STREAM_CLOSE]).toBe(code);
@@ -86,12 +120,39 @@ describe("the agent's screen", () => {
     expect([0, 1, 2, 3, 9].map(desktopRetryMs)).toEqual([1000, 2000, 5000, 10_000, 10_000]);
   });
 
+  test("a failed try to open it: its cause under the cover, and it stops by itself once it has opened for 2 minutes", () => {
+    const since = 1_000_000;
+    expect(desktopOpenFailed(4408, "timeout", since, since + 21_000)).toEqual({ why: "late", gaveUp: false });
+    expect(desktopOpenFailed(4503, "offline", since, since)).toEqual({ why: "offline", gaveUp: false });
+    expect(desktopOpenFailed(4502, "internal", since, since)).toEqual({ why: "refused", gaveUp: false });
+    for (const code of [1001, 1006, 1013]) {
+      expect(desktopOpenFailed(code, "", since, since)).toEqual({ why: "dropped", gaveUp: false });
+    }
+    expect(desktopOpenFailed(4408, "timeout", since, since + DESKTOP_GIVE_UP_MS)).toEqual({
+      why: "late",
+      gaveUp: true,
+    });
+    // Control changing hands, or a state with its own cover: no cause, and the retries go as they do.
+    for (const [code, reason] of [
+      [4410, ""],
+      [4409, ""],
+      [4429, ""],
+      [4502, "machine_paused"],
+      [4502, "desktop_busy"],
+      [1000, ""],
+    ] as const) {
+      expect(desktopOpenFailed(code, reason, since, since + DESKTOP_GIVE_UP_MS)).toBeNull();
+    }
+  });
+
   test("its state before a socket: someone else in control, or why it can't show; one not running opens", () => {
     expect(desktopStatusState(status(), "me")).toBeNull();
     // Opening the stream starts it: no "off" before it.
     expect(desktopStatusState(status({ running: false }), "me")).toBeNull();
     expect(desktopStatusState(status({ controllerUserId: "ana" }), "me")).toBe("hidden");
     expect(desktopStatusState(status({ controllerUserId: "me" }), "me")).toBeNull();
+    // Taken from a call this person is in: they go on watching.
+    expect(desktopStatusState(status({ controllerUserId: "ana", controlShared: true }), "me")).toBeNull();
     expect(desktopStatusState(status({ available: false, reason: "offline" }), "me")).toBe("offline");
     expect(desktopStatusState(status({ available: false, reason: "runner_outdated" }), "me")).toBe("outdated");
     expect(desktopStatusState(status({ available: false, reason: "not_allowed" }), "me")).toBe("unavailable");
@@ -191,6 +252,56 @@ describe("the agent's screen", () => {
   });
 });
 
+describe("a terminal on the agent's computer", () => {
+  test("its sizes mirror the server's, and a size out of them is brought within", () => {
+    expect(TERMINAL_SIZE).toEqual({ cols: STREAM_LIMITS.cols, rows: STREAM_LIMITS.rows });
+    expect(terminalSize(80, 24)).toEqual({ cols: 80, rows: 24 });
+    expect(terminalSize(2, 1)).toEqual({ cols: 20, rows: 5 });
+    expect(terminalSize(999.7, 300)).toEqual({ cols: 400, rows: 200 });
+    expect(terminalSize(132.9, Number.NaN)).toEqual({ cols: 132, rows: 5 });
+  });
+
+  test("its socket's address: its size, and a code session's id to start in its worktree (ADR 0215)", () => {
+    const base = { protocol: "https:", host: "agentes.chat" };
+    expect(terminalSocketUrl(base, { orgId: "o1", agentId: "a1", cols: 80, rows: 24 })).toBe(
+      "wss://agentes.chat/api/terminal?orgId=o1&agentId=a1&cols=80&rows=24",
+    );
+    expect(terminalSocketUrl(base, { orgId: "o1", agentId: "a1", cols: 80, rows: 24, session: "s1" })).toBe(
+      "wss://agentes.chat/api/terminal?orgId=o1&agentId=a1&cols=80&rows=24&session=s1",
+    );
+    expect(terminalSocketUrl("http://localhost:5173/x", { orgId: "o1", agentId: "a1", cols: 80, rows: 24 })).toBe(
+      "ws://localhost:5173/api/terminal?orgId=o1&agentId=a1&cols=80&rows=24",
+    );
+  });
+
+  test("close codes: why it closed, in the pane's words", () => {
+    expect(terminalCloseState(1000)).toBe("ended");
+    // Where sessions are screened no terminal opens (ADR 0076 §7); any other 404 has none for this agent.
+    expect(terminalCloseState(4404, "no_terminal")).toBe("screening");
+    expect(terminalCloseState(4404, "no_computer")).toBe("unavailable");
+    // Only who may drive the computer; signed out, or a workspace closed meanwhile, is something else.
+    expect(terminalCloseState(4403, "forbidden")).toBe("forbidden");
+    expect(terminalCloseState(4403, "signed_out")).toBe("failed");
+    expect(terminalCloseState(4503, "offline")).toBe("offline");
+    expect(terminalCloseState(4429, "too_many_streams")).toBe("busy");
+    expect(terminalCloseState(4502, "runner_outdated")).toBe("outdated");
+    expect(terminalCloseState(4502, "machine_paused")).toBe("paused");
+    expect(terminalCloseState(4502, "not_allowed")).toBe("unavailable");
+    expect(terminalCloseState(4502, "terminal_unavailable")).toBe("unavailable");
+    expect(terminalCloseState(4502, "outside_workspace")).toBe("failed");
+    for (const code of [1001, 1006, 1011, 1013, 4400, 4408]) expect(terminalCloseState(code)).toBe("failed");
+  });
+
+  test("its text frames: the shell's end, and a computer too old for the session's folder", () => {
+    expect(terminalFrame('{"type":"exit","code":0}')).toBe("exit");
+    expect(terminalFrame('{"type":"exit","code":null}')).toBe("exit");
+    expect(terminalFrame('{"type":"cwd_ignored"}')).toBe("cwd_ignored");
+    expect(terminalFrame('{"type":"mode","mode":"watch"}')).toBeNull();
+    expect(terminalFrame("null")).toBeNull();
+    expect(terminalFrame("{")).toBeNull();
+  });
+});
+
 describe("the browser card on the agent's screen (ADR 0058 §7)", () => {
   const me = { userId: "me", holdsBrowser: false };
   const onDesk = (over: Partial<DesktopStatus> = {}) => status({ browserOnDesktop: true, ...over });
@@ -244,11 +355,18 @@ describe("the browser card on the agent's screen (ADR 0058 §7)", () => {
     const preview = { preview: true };
     expect(desktopCloseState(4502, "desktop_off", preview)).toEqual({ state: "ended", retry: "never" });
     expect(desktopCloseState(4429, "preview_yield", preview)).toEqual({ state: "busy", retry: "never" });
+    // A call's tile has nothing else to show: it waits for a place.
+    const tile = { ...preview, tile: true };
+    expect(desktopCloseState(4429, "preview_yield", tile)).toEqual({ state: "busy", retry: "later" });
+    expect(desktopCloseState(4429, "too_many_streams", tile)).toMatchObject({ state: "busy", retry: "later" });
+    expect(desktopCloseState(4503, "offline", tile)).toEqual({ state: "offline", retry: "never" });
     expect(desktopCloseState(4409, "", preview)).toEqual({ state: "hidden", retry: "never" });
     expect(desktopCloseState(4503, "offline", preview)).toEqual({ state: "offline", retry: "never" });
     expect(desktopCloseState(4502, "machine_paused", preview)).toEqual({ state: "paused", retry: "never" });
     expect(desktopCloseState(4502, "held", preview)).toEqual({ state: "held", retry: "never" });
     expect(desktopCloseState(4403, "", preview)).toEqual({ state: "forbidden", retry: "never" });
+    // A hidden view's agent on other work: that may be over before the view asks why it closed.
+    expect(desktopCloseState(4403, "not_shown", preview)).toEqual({ state: "connecting", retry: "later" });
     expect(desktopCloseState(1000, "", preview)).toEqual({ state: "ended", retry: "never" });
     expect(desktopCloseState(4410, "", preview)).toEqual({ state: "connecting", retry: "now" });
     for (const code of [1001, 1006, 4408]) {

@@ -1,4 +1,11 @@
-import { type BlockChange, useArtifact, useBlockReply, useKeepBlock, useSharedBlock } from "@agenteschat/client";
+import {
+  type BlockChange,
+  newClientId,
+  useArtifact,
+  useBlockReply,
+  useKeepBlock,
+  useSharedBlock,
+} from "@agenteschat/client";
 import {
   type BlockEvent,
   type BlockHost,
@@ -8,13 +15,15 @@ import {
 } from "@agenteschat/client/lib/blocks";
 import { formatTime } from "@agenteschat/client/lib/format";
 import { PAGE_SANDBOX } from "@agenteschat/client/lib/isolated-page";
-import { Button, Menu, MenuItem, Spinner } from "@agenteschat/ui";
+import { BoundedMap, Button, MenuItem, MoreMenu, Spinner, watchNear } from "@agenteschat/ui";
 import { chartRamp } from "@agenteschat/ui/sky/chart";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useArtifactViewer } from "@/components/artifacts/ArtifactViewer";
 import { usePageUrl } from "@/components/artifacts/HtmlFrame";
+import { useArtifactViewer } from "@/components/artifacts/viewer-context";
+import { useChannelActions } from "@/components/channel-actions";
 import { useOrg } from "@/components/org-context";
+import { QUOTE_FILE } from "@/components/QuoteSelection";
 import { CardSky, colorOf } from "@/components/Sky";
 import { useDirectory } from "@/hooks/useDirectory";
 import { useReveal } from "@/hooks/useReveal";
@@ -25,7 +34,7 @@ import "./blocks.css";
 
 /**
  * In the conversation a block is always this tall, from its first frame: the chat never jumps while it loads or
- * grows. A taller page is cut with a fade and "Show all" opens it in place; "Open large" shows it in the viewer.
+ * grows. A taller page is cut with a fade and "Show all" opens it in place; "Expand" shows it in the viewer.
  */
 const INLINE_HEIGHT = 420;
 
@@ -34,7 +43,7 @@ type Kept = { height?: number; open?: boolean; sent?: { text: string; at: string
  * What stays when a frame goes away (scrolled out, opened big). Its state is everyone's and lives on the server
  * (`useSharedBlock`); this is only how tall it was, whether it was shown whole and what this person sent from it.
  */
-const kept = new Map<string, Kept>();
+const kept = new BoundedMap<string, Kept>(500);
 const keptOf = (key: string): Kept => {
   const found = kept.get(key);
   if (found) return found;
@@ -56,20 +65,6 @@ function loadFontFace() {
     )
     .catch(() => "");
   return fontFace;
-}
-
-/** Close to the viewport, with room to spare: a long conversation keeps only the frames near what is on screen. */
-function useNearScreen<T extends HTMLElement>() {
-  const ref = useRef<T>(null);
-  const [near, setNear] = useState(typeof IntersectionObserver !== "function");
-  useEffect(() => {
-    const el = ref.current;
-    if (!el || typeof IntersectionObserver !== "function") return;
-    const seen = new IntersectionObserver(([e]) => setNear(e?.isIntersecting ?? true), { rootMargin: "600px 0px" });
-    seen.observe(el);
-    return () => seen.disconnect();
-  }, []);
-  return { ref, near };
 }
 
 /** The sandboxed frame: the page, how tall it says it is, what it proposes. */
@@ -208,7 +203,11 @@ export function LiveBlock({
   const dir = useDirectory(org.id);
   const agent = dir.anyAgent(agentId);
   const blockKey = `${id}@${version}`;
-  const { ref, near } = useNearScreen<HTMLDivElement>();
+  // Near what is on screen: a long conversation keeps only the frames near it. The box comes only once the person runs
+  // the page, after the first effect.
+  const [box, ref] = useState<HTMLDivElement | null>(null);
+  const [near, setNear] = useState(false);
+  useEffect(() => (box ? watchNear(box, setNear) : undefined), [box]);
   const [draft, setDraft] = useState<Extract<BlockEvent, { type: "draft" }> | null>(null);
   const [broken, setBroken] = useState(false);
   const [sent, setSent] = useState(keptOf(blockKey).sent ?? null);
@@ -216,6 +215,7 @@ export function LiveBlock({
   const [open, setOpen] = useState(keptOf(blockKey).open ?? false);
   const shown = useRef<HTMLDivElement>(null);
   const reveal = useReveal(shown, open);
+  const actions = useChannelActions();
   const [run, setRun] = useState(big || (keptOf(blockKey).run ?? false));
   const changedAt = useRef(0);
   // Taller than the card: cut with a fade, "Ver mais" under it, which opens it whole for good.
@@ -231,7 +231,7 @@ export function LiveBlock({
 
   const say = (text: string, then?: () => void) =>
     reply.mutate(
-      { text, clientId: crypto.randomUUID() },
+      { text, clientId: newClientId() },
       { onSuccess: then, onError: () => toast.show(t("blocks.sendFailed"), "error") },
     );
 
@@ -268,6 +268,8 @@ export function LiveBlock({
         <Button
           size="sm"
           onClick={() => {
+            // The card grows down from here: a conversation at its end would push it up, its start off the screen.
+            actions?.letGo?.();
             keptOf(blockKey).run = true;
             setRun(true);
           }}
@@ -363,7 +365,7 @@ export function LiveBlockCard({ id, version }: { id: string; version?: number })
   const a = query.data;
   if (a?.content.kind !== "block") {
     return (
-      <div className="live-block live-block--loading" aria-busy="true">
+      <div className="live-block ac-msgcard live-block--loading" aria-busy="true">
         <Spinner />
         <span>{t("blocks.building")}</span>
       </div>
@@ -372,7 +374,7 @@ export function LiveBlockCard({ id, version }: { id: string; version?: number })
   const agentId = a.createdBy.id;
   const subtitle = a.inDrive ? t("blocks.inDrive") : a.content.subtitle;
   return (
-    <section className="live-block" aria-label={a.title}>
+    <section className="live-block ac-msgcard" aria-label={a.title} {...{ [QUOTE_FILE]: a.id }}>
       <CardSky color={colorOf(dir.anyAgent(agentId))} />
       <header className="live-block__head ac-actline">
         <span className="live-block__titles">
@@ -389,11 +391,7 @@ export function LiveBlockCard({ id, version }: { id: string; version?: number })
             title={t("blocks.openBig")}
             onClick={() => viewer.open(a.id)}
           />
-          <Menu
-            align="end"
-            label={t("blocks.more")}
-            trigger={<Button variant="ghost" size="sm" iconOnly icon="more" aria-label={t("blocks.more")} />}
-          >
+          <MoreMenu label={t("blocks.more")}>
             <MenuItem
               icon="drive"
               disabled={a.inDrive || keep.isPending}
@@ -401,7 +399,7 @@ export function LiveBlockCard({ id, version }: { id: string; version?: number })
             >
               {a.inDrive ? t("blocks.inDrive") : t("blocks.keep")}
             </MenuItem>
-          </Menu>
+          </MoreMenu>
         </span>
       </header>
       {a.content.spec ? (

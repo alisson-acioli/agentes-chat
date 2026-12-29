@@ -6,11 +6,13 @@ import {
   useMailAction,
   useMailProviders,
   useMailSuggestedAddresses,
+  useWorkspaceApprovalsLevel,
 } from "@agenteschat/client";
 import { LEVELS, type Level } from "@agenteschat/client/lib/access-levels";
-import { canTalk } from "@agenteschat/client/lib/audience";
+import { asksLine, sensitiveAsks } from "@agenteschat/client/lib/approvals-level";
+import { canTalk, managesAgent } from "@agenteschat/client/lib/audience";
+import { connectRoutineAgents } from "@agenteschat/client/lib/connect-routines";
 import { errorText, knownErrorText } from "@agenteschat/client/lib/errors";
-import { relativeTime } from "@agenteschat/client/lib/format";
 import {
   CUSTOM_PRESET,
   choiceOf,
@@ -23,6 +25,8 @@ import {
   mailAccessOf,
   mailActionsChanged,
   mailActionsFrom,
+  mailboxName,
+  mailChoiceName,
   mailErrorOf,
   mailReviewTools,
   normalizePolicy,
@@ -31,14 +35,13 @@ import {
   setMailLevel,
   splitEmails,
 } from "@agenteschat/client/lib/mail";
-import { can } from "@agenteschat/client/lib/permissions";
 import {
   Alert,
   Button,
-  Chip,
   Dialog,
   DialogBody,
   DialogFooter,
+  Disclosure,
   Field,
   HintLine,
   Icon,
@@ -47,26 +50,29 @@ import {
   Locked,
   Segmented,
   Select,
+  SettingNote,
   useUnsavedInDialog,
 } from "@agenteschat/ui";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import type { TFunction } from "i18next";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useApi } from "@/api/context";
 import { AddressList } from "@/components/AddressList";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import { ConnectedRow } from "@/components/ConnectedRow";
-import { ConnectorIcon } from "@/components/ConnectorCatalog";
+import { ConnectorIcon } from "@/components/ConnectorIcon";
+import { offerTaken, RoutineOfferRow, useRoutineOffer, useStartRoutine } from "@/components/ConnectRoutine";
+import { useConnectHere } from "@/components/connect-here";
 import { FlowTitle } from "@/components/FlowTitle";
-import { LoadingList, useStepText } from "@/components/Loading";
+import { ErrorState, LoadingList, useStepText } from "@/components/Loading";
 import { MailRulesPanel } from "@/components/MailRules";
 import { useOrg } from "@/components/org-context";
-import { reviewNote, ToolLevelsView, ToolReview, type ToolReviewState } from "@/components/ToolReview";
+import { SocialMark } from "@/components/SocialButtons";
+import { ToolLevelsView, ToolReview, type ToolReviewState } from "@/components/ToolReview";
 import { useDirectory } from "@/hooks/useDirectory";
 import { useEdited } from "@/hooks/useEdited";
 import { takesConnectorReturn } from "@/lib/desktop";
 import { navigateAway } from "@/lib/navigate";
+import { softBreaks } from "@/lib/soft-breaks";
 import { useToast } from "@/lib/toast";
 
 /**
@@ -78,24 +84,33 @@ import { useToast } from "@/lib/toast";
  * addresses the mailbox has (replies go out from the one the email arrived at).
  */
 
-export const mailChoiceName = (t: TFunction, choice: MailChoice) => t(`mail.choice.${choice}.name`);
+export { mailChoiceName };
 
-/** The catalog cards this server can connect (Gmail/Outlook need Composio; the rest IMAP). */
+/**
+ * Gmail by app password: its own card on a server without Composio whose IMAP presets offer Gmail
+ * (ADR 0038 addendum of 2026-11-20). With Composio, Gmail is the OAuth card.
+ */
+export const gmailByAppPassword = (providers: MailProviders | undefined) =>
+  !!providers && !providers.composio && providers.imap && providers.presets.some((p) => p.id === "gmail");
+
+/** The catalog cards this server can connect (Gmail/Outlook by OAuth need Composio; the rest IMAP). */
 export function mailChoices(providers: MailProviders | undefined): MailChoice[] {
   if (!providers) return [];
   return [
-    ...(providers.composio ? (["gmail", "outlook"] as const) : []),
+    ...(providers.composio || gmailByAppPassword(providers) ? (["gmail"] as const) : []),
+    ...(providers.composio ? (["outlook"] as const) : []),
     ...(providers.imap && providers.presets.some((p) => p.id === "icloud") ? (["icloud"] as const) : []),
     ...(providers.imap ? (["other"] as const) : []),
   ];
 }
 
-export function MailIcon({ choice, size = "md" }: { choice: MailChoice; size?: "md" | "lg" }) {
+export function MailIcon({ choice, size = "md" }: { choice: MailChoice; size?: "sm" | "md" | "lg" | "line" }) {
   const { t } = useTranslation();
+  if (choice === "other" && size === "line") return <Icon name="mail" size={14} />;
   if (choice === "other") {
     return (
       <span
-        className={`connector-icon${size === "lg" ? " connector-icon--lg" : ""} connector-icon--mono`}
+        className={`connector-icon${size === "md" ? "" : ` connector-icon--${size}`} connector-icon--mono`}
         aria-hidden="true"
       >
         <Icon name="mail" />
@@ -105,9 +120,9 @@ export function MailIcon({ choice, size = "md" }: { choice: MailChoice; size?: "
   return <ConnectorIcon def={MAIL_BRANDS[choice] ?? null} label={mailChoiceName(t, choice)} size={size} />;
 }
 
-/** How a mailbox connects, for the card's one tag. */
-export const mailAuthKind = (choice: MailChoice) =>
-  choice === "gmail" || choice === "outlook" ? "oneClick" : "appPassword";
+/** How a mailbox connects, for the card's one tag: Gmail by app password, where there is no Composio, says so. */
+export const mailAuthKind = (choice: MailChoice, providers?: MailProviders) =>
+  choice === "outlook" || (choice === "gmail" && !gmailByAppPassword(providers)) ? "oneClick" : "appPassword";
 
 export type MailFlowState =
   /** `connected`: the app password worked; now the mailbox's other addresses. */
@@ -126,8 +141,12 @@ export function MailConnectFlow({
   onClose: () => void;
 }) {
   const { t } = useTranslation();
+  const { org } = useOrg();
+  // Gmail opens its app password form on a server without Composio, and Google's sign-in elsewhere.
+  const providers = useMailProviders(org.id, flow?.step === 0 && flow.choice === "gmail");
   if (!flow) return null;
   const choice = flow.step === 0 ? flow.choice : choiceOf(flow.account);
+  const gmailPassword = choice === "gmail" && providers.data !== undefined && !providers.data.composio;
   const name = flow.step === 0 ? mailChoiceName(t, choice) : flow.account.address;
   const title =
     flow.step === 0
@@ -143,18 +162,11 @@ export function MailConnectFlow({
     <Dialog
       open
       onOpenChange={(o) => !o && onClose()}
-      title={<FlowTitle tile={<MailIcon choice={choice} size="lg" />}>{title}</FlowTitle>}
+      // A mailbox's address in the title breaks after its "@" and dots, never inside a word.
+      title={<FlowTitle tile={<MailIcon choice={choice} size="lg" />}>{softBreaks(title, "@.")}</FlowTitle>}
       closeLabel={t("common.close")}
-      width={620}
       className="cflow"
     >
-      <ol className="cflow__steps" aria-label={t("connectFlow.steps")}>
-        {([0, 1, 2, 3] as const).map((i) => (
-          <li key={i} data-on={i <= flow.step || undefined} aria-current={i === flow.step ? "step" : undefined}>
-            <span className="ac-visually-hidden">{i === 3 ? t("mail.rulesStep") : t(`connectFlow.step.${i}`)}</span>
-          </li>
-        ))}
-      </ol>
       {flow.step === 0 &&
         (flow.connected ? (
           <AddressesStep
@@ -162,8 +174,16 @@ export function MailConnectFlow({
             onNext={(account) => onChange({ step: 1, account })}
             onClose={onClose}
           />
-        ) : choice === "gmail" || choice === "outlook" ? (
-          <OAuthStep provider={choice} onClose={onClose} />
+        ) : choice === "gmail" && providers.data === undefined ? (
+          <DialogBody className="cflow__body">
+            {providers.isError ? (
+              <ErrorState error={providers.error} onRetry={() => void providers.refetch()} />
+            ) : (
+              <LoadingList />
+            )}
+          </DialogBody>
+        ) : (choice === "gmail" && !gmailPassword) || choice === "outlook" ? (
+          <OAuthStep provider={choice === "outlook" ? "outlook" : "gmail"} onClose={onClose} />
         ) : (
           <ImapStep
             choice={choice}
@@ -204,6 +224,7 @@ function OAuthStep({ provider, onClose }: { provider: "gmail" | "outlook"; onClo
   const { t } = useTranslation();
   const { org } = useOrg();
   const { connectComposio } = useMailAction(org.id);
+  const back = useConnectHere().mailBack;
   const company = t(`mail.company.${provider}`);
   return (
     <>
@@ -211,46 +232,66 @@ function OAuthStep({ provider, onClose }: { provider: "gmail" | "outlook"; onClo
         <p className="muted cflow__text">
           {t(`mail.choice.${provider}.text`)} {t("mail.oauthText", { company })}
         </p>
+        <MailForWhom />
       </DialogBody>
-      <DialogFooter bar note={t("connectFlow.nothingYet")}>
+      <DialogFooter bar>
         <Button onClick={onClose}>{t("common.cancel")}</Button>
         <Button
           variant="primary"
+          className="mail-continue"
           disabled={connectComposio.isPending}
           loading={connectComposio.isPending}
           onClick={() =>
             connectComposio.mutate(
-              { provider, desktop: takesConnectorReturn() },
+              { provider, desktop: takesConnectorReturn(), ...(back ? { back } : {}) },
               { onSuccess: (started) => navigateAway(started.redirectUrl) },
             )
           }
         >
-          {t("mail.continueWith", { company })}
+          {/* Google's own mark leads a sign-in with Google, as on the sign-in page. */}
+          {provider === "gmail" && <SocialMark provider="google" />}
+          <span className="ac-btn__label">{t("mail.continueWith", { company })}</span>
         </Button>
       </DialogFooter>
     </>
   );
 }
 
-/** "O que é uma senha de app?": what it is, three steps and the provider's page. */
-export function AppPasswordHelp({ url, name }: { url: string | null; name: string }) {
+/** Whose a mailbox is, where the workspace has more than one person: always the one's who connects it. */
+function MailForWhom() {
+  const { t } = useTranslation();
+  const { org } = useOrg();
+  const members = useDirectory(org.id).members.length;
+  if (members <= 1) return null;
+  return <SettingNote icon="lock">{t("connectors.personal.mailLocked")}</SettingNote>;
+}
+
+/**
+ * "O que é uma senha de app?", folded: what it is, three steps and the provider's page.
+ * Gmail's 2-Step Verification note sits above the fold, so it is read before the link to Google's page.
+ */
+export function AppPasswordHelp({ url, name, presetId }: { url: string | null; name: string; presetId?: string }) {
   const { t } = useTranslation();
   return (
-    <div className="mail-howto">
-      <b>{t("mail.whatIs")}</b>
-      <span className="small muted">{t("mail.whatIsText")}</span>
-      <ol className="mail-howto__steps small">
-        {(["1", "2", "3"] as const).map((n) => (
-          <li key={n}>{t(`mail.step.${n}`)}</li>
-        ))}
-      </ol>
-      {url && /^https:\/\//.test(url) && (
-        <a className="ac-link small mail-howto__link" href={url} target="_blank" rel="noreferrer noopener">
-          <Icon name="external" size={14} />
-          {t("mail.openPage", { name })}
-        </a>
-      )}
-    </div>
+    <>
+      {presetId === "gmail" && <span className="small muted">{t("mail.gmailAppPasswordNote")}</span>}
+      <Disclosure summary={t("mail.whatIs")} className="cflow__more">
+        <div className="mail-howto">
+          <span className="small muted">{t("mail.whatIsText")}</span>
+          <ol className="mail-howto__steps small">
+            {(["1", "2", "3"] as const).map((n) => (
+              <li key={n}>{t(`mail.step.${n}`)}</li>
+            ))}
+          </ol>
+          {url && /^https:\/\//.test(url) && (
+            <a className="ac-link small mail-howto__link" href={url} target="_blank" rel="noreferrer noopener">
+              <Icon name="external" size={14} />
+              {t("mail.openPage", { name })}
+            </a>
+          )}
+        </div>
+      </Disclosure>
+    </>
   );
 }
 
@@ -264,7 +305,7 @@ export function ImapStep({
   onConnected,
   onClose,
 }: {
-  choice: "icloud" | "other";
+  choice: "icloud" | "other" | "gmail";
   onConnected: (account: MailAccount) => void;
   onClose: () => void;
 }) {
@@ -274,9 +315,10 @@ export function ImapStep({
   const providers = useMailProviders(org.id);
   const { connectImap } = useMailAction(org.id);
   const presets = providers.data?.presets ?? [];
-  const others = presets.filter((p) => p.id !== "icloud");
+  // Gmail has its own card, so "Outro email" never lists it.
+  const others = presets.filter((p) => p.id !== "icloud" && p.id !== "gmail");
   const [picked, setPicked] = useState<string | null>(null);
-  const preset = choice === "icloud" ? "icloud" : (picked ?? others[0]?.id ?? CUSTOM_PRESET);
+  const preset = choice === "icloud" || choice === "gmail" ? choice : (picked ?? others[0]?.id ?? CUSTOM_PRESET);
   const current = presets.find((p) => p.id === preset) ?? null;
   const custom = preset === CUSTOM_PRESET;
   const [address, setAddress] = useState("");
@@ -382,12 +424,7 @@ export function ImapStep({
               onChange={(e) => setAddress(e.target.value)}
             />
           </Field>
-          <Field
-            label={t("mail.password")}
-            id="mail-password"
-            hint={{ name: t("common.about", { label: t("mail.password") }), text: t("mail.passwordHelp") }}
-            error={passwordError}
-          >
+          <Field label={t("mail.password")} id="mail-password" error={passwordError}>
             <Input
               type="password"
               autoComplete="off"
@@ -398,18 +435,18 @@ export function ImapStep({
               }}
             />
           </Field>
-          <AppPasswordHelp url={current?.appPasswordUrl ?? null} name={current?.label ?? mailChoiceName(t, choice)} />
-          <p className="small muted mail-hint">
-            <Icon name="info" size={14} />
-            <span>{t("mail.dedicated")}</span>
-          </p>
+          <AppPasswordHelp
+            url={current?.appPasswordUrl ?? null}
+            name={current?.label ?? mailChoiceName(t, choice)}
+            presetId={current?.id}
+          />
           {choice === "other" && (
-            <details
+            <Disclosure
+              summary={t("mail.advanced")}
               className="cflow__more"
               open={advanced || custom}
-              onToggle={(e) => setAdvanced((e.currentTarget as HTMLDetailsElement).open)}
+              onOpenChange={setAdvanced}
             >
-              <summary>{t("mail.advanced")}</summary>
               <div className="cflow__key">
                 <Field
                   label={t("mail.username")}
@@ -440,8 +477,9 @@ export function ImapStep({
                   </>
                 )}
               </div>
-            </details>
+            </Disclosure>
           )}
+          <MailForWhom />
           {error && (
             <Alert>
               {t(error === "auth" && choice === "icloud" ? "mail.error.auth_icloud" : `mail.error.${error}`)}
@@ -449,7 +487,7 @@ export function ImapStep({
           )}
         </DialogBody>
       </Locked>
-      <DialogFooter bar note={testing ?? t("connectFlow.nothingYet")}>
+      <DialogFooter bar busyNote={testing}>
         <Button type="button" onClick={onClose}>
           {t("common.cancel")}
         </Button>
@@ -587,7 +625,6 @@ export function MailAddressesDialog({ account, onClose }: { account: MailAccount
         <InfoHint name={t("common.about", { label: t("mail.addresses.button") })}>{t("mail.addresses.lead")}</InfoHint>
       }
       closeLabel={t("common.close")}
-      width={520}
     >
       {account && <AddressesDialogBody key={account.id} account={account} onClose={onClose} />}
     </Dialog>
@@ -655,7 +692,6 @@ function ActionsStep({ account, onNext, onClose }: { account: MailAccount; onNex
   const { t } = useTranslation();
   const { org, me } = useOrg();
   const mine = account.ownerUserId === me.user.id;
-  const toast = useToast();
   const { update } = useMailAction(org.id);
   const tools = mailReviewTools(t, account);
   const [state, setState] = useState<ToolReviewState>({ levels: {}, decided: new Set() });
@@ -677,13 +713,7 @@ function ActionsStep({ account, onNext, onClose }: { account: MailAccount; onNex
             </HintLine>
           </p>
           {mine ? (
-            <ToolReview
-              name={account.address}
-              tools={tools}
-              state={state}
-              onChange={setState}
-              onMoved={(m) => toast.show(m)}
-            />
+            <ToolReview name={account.address} tools={tools} state={state} onChange={setState} />
           ) : (
             <>
               <OwnerOnlyNote account={account} />
@@ -693,7 +723,7 @@ function ActionsStep({ account, onNext, onClose }: { account: MailAccount; onNex
           {update.isError && <Alert>{knownErrorText(t, update.error) ?? t("mail.actionsError")}</Alert>}
         </DialogBody>
       </Locked>
-      <DialogFooter bar note={mine ? reviewNote(t, tools, state) : undefined}>
+      <DialogFooter bar note={mine ? t("toolReview.later") : undefined}>
         <Button onClick={onClose}>{t("common.cancel")}</Button>
         <Button variant="primary" disabled={update.isPending} loading={update.isPending} onClick={mine ? next : onNext}>
           {t("connectFlow.next")}
@@ -725,21 +755,28 @@ function WhoStep({
   const qc = useQueryClient();
   const toast = useToast();
   const agents = useAgents(org.id);
+  const approvals = useWorkspaceApprovalsLevel(org.id);
   const list = agents.data ?? [];
   const current = (agentId: string) => fromMailLevel(account.agents.find((a) => a.agentId === agentId)?.level);
   const levelsFor = (a: Agent): Level[] => {
     const may = mailAccessOf(account, {
       userId: me.user.id,
       talks: canTalk(a),
-      managesAgent: can(org, "manage_agents") || a.ownerUserId === me.user.id,
+      managesAgent: managesAgent(a) || a.ownerUserId === me.user.id,
     });
     if (may.gives) return LEVELS;
     return may.removes ? LEVELS.slice(0, LEVELS.indexOf(current(a.id)) + 1) : [current(a.id)];
   };
-  const [who, setWho] = useState<Record<string, Level>>({});
+  // Opened for one agent (the onboarding's, ADR 0264): it may write here from the start, as its work needs drafts.
+  const forAgent = useConnectHere().agentId;
+  const [who, setWho] = useState<Record<string, Level>>(() => (forAgent ? { [forAgent]: "write" } : {}));
   const levelOf = (agentId: string) => who[agentId] ?? current(agentId);
   const levelLabel = (l: Level) => t(`access.level.${l}`);
   const granted = list.filter((a) => levelOf(a.id) !== "none");
+  // The mailbox's routine (ADR 0242): one of the agents that may read it runs it; none yet, the line says so.
+  const offer = useRoutineOffer("mailbox", granted);
+  const offersRoutine = connectRoutineAgents(list).length > 0;
+  const startRoutine = useStartRoutine();
 
   const grant = useMutation({
     mutationFn: async () => {
@@ -749,6 +786,7 @@ function WhoStep({
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: keys.mail(org.id) });
       toast.show(t("connectFlow.saved", { count: granted.length, name: account.address }));
+      if (offerTaken(offer)) void startRoutine(offer, account.address);
       // The rules are only for who connected the mailbox to set (anyone else's are ignored).
       if (granted.length > 0 && account.ownerUserId === me.user.id) onRules(granted.map((a) => a.id));
       else onClose();
@@ -761,6 +799,8 @@ function WhoStep({
         <DialogBody className="cflow__body">
           {agents.isLoading ? (
             <LoadingList count={3} />
+          ) : agents.isError && !agents.data ? (
+            <ErrorState error={agents.error} onRetry={() => void agents.refetch()} />
           ) : list.length === 0 ? (
             <p className="muted">{t("connectFlow.noAgents")}</p>
           ) : (
@@ -809,10 +849,11 @@ function WhoStep({
             </>
           )}
           <p className="small muted cflow__asks ac-iconline">
-            <Icon name="lock" />
-            {t("connectFlow.asksCount", { count: MAIL_ACTIONS.approval.length })}
+            {sensitiveAsks(approvals) && <Icon name="lock" />}
+            {asksLine(t, t("connectFlow.asksCount", { count: MAIL_ACTIONS.approval.length }), approvals)}
           </p>
           <p className="small muted cflow__text">{t("mail.whoLead")}</p>
+          {offersRoutine && <RoutineOfferRow offer={offer} waitsForAccess />}
           <OwnerOnlyNote account={account} />
           {grant.isError && <Alert>{errorText(t, grant.error)}</Alert>}
         </DialogBody>
@@ -823,8 +864,8 @@ function WhoStep({
         </Button>
         <Button
           variant="primary"
-          disabled={!agents.isSuccess || grant.isPending}
-          loading={grant.isPending}
+          disabled={!agents.isSuccess || grant.isPending || (offersRoutine && offer.loading)}
+          loading={grant.isPending || (offersRoutine && offer.loading)}
           onClick={() => grant.mutate()}
         >
           {granted.length > 0 ? t("connectFlow.next") : t("connectFlow.grant")}
@@ -882,14 +923,17 @@ function RulesStep({
       <Locked when={save.isPending}>
         <DialogBody className="cflow__body">
           <p className="muted cflow__text">{t("mail.rulesLead", { name: account.address })}</p>
+          {/* Which agent's rules show: a switch, not a form's choice, so a wrapper keeps the body from filling it. */}
           {agents.length > 1 && (
-            <Segmented
-              size="sm"
-              label={t("mail.rulesAgent")}
-              value={agentId}
-              onValueChange={setAgentId}
-              options={agents.map((a) => ({ value: a.id, label: a.name }))}
-            />
+            <div>
+              <Segmented
+                size="sm"
+                label={t("mail.rulesAgent")}
+                value={agentId}
+                onValueChange={setAgentId}
+                options={agents.map((a) => ({ value: a.id, label: a.name }))}
+              />
+            </div>
           )}
           {agent && (
             <AgentRules
@@ -933,6 +977,8 @@ function AgentRules({
   const { org } = useOrg();
   const saved = useAgentMail(org.id, agentId);
   if (saved.isLoading) return <LoadingList count={2} />;
+  // Never the default rules in place of its own: saved from there, they would replace them.
+  if (saved.isError && !saved.data) return <ErrorState error={saved.error} onRetry={() => void saved.refetch()} />;
   const mine = saved.data?.find((m) => m.accountId === account.id);
   const shown = policy ?? (mine ? { ...defaultPolicy(), ...mine.policy } : defaultPolicy());
   return (
@@ -943,83 +989,6 @@ function AgentRules({
       </span>
       <MailRulesPanel account={account} policy={shown} onChange={onChange} />
     </div>
-  );
-}
-
-/** One connected mailbox in "Conectados": the same row as the other connectors. */
-export function MailRow({
-  account,
-  agents,
-  admin,
-  onTools,
-  onWho,
-  onAddresses,
-  onReconnect,
-  onDisconnect,
-}: {
-  account: MailAccount;
-  agents: Agent[];
-  admin: boolean;
-  onTools: () => void;
-  onWho: () => void;
-  onAddresses: () => void;
-  onReconnect: () => void;
-  onDisconnect: () => void;
-}) {
-  const { t, i18n } = useTranslation();
-  const choice = choiceOf(account);
-  const using = agents.filter((a) => account.agents.some((x) => x.agentId === a.id));
-  const name = account.address;
-  const meta = [
-    t("connectors.connectedAs", { account: account.address }),
-    relativeTime(t, i18n.language, account.createdAt),
-  ];
-  return (
-    <ConnectedRow
-      icon={<MailIcon choice={choice} />}
-      name={mailChoiceName(t, choice)}
-      chips={
-        account.status === "needs_reconnect" ? (
-          <Chip icon="alert" tone="waiting">
-            {t("mail.status.needs_reconnect")}
-          </Chip>
-        ) : account.status === "pending" ? (
-          <Chip icon="waiting" tone="waiting">
-            {t("mail.status.pending")}
-          </Chip>
-        ) : (
-          <Chip icon="check" tone="done">
-            {t("mail.status.active")}
-          </Chip>
-        )
-      }
-      using={using}
-      total={agents.length}
-      details={[meta.join(" · ")]}
-      actions={
-        admin && (
-          <>
-            {account.status === "needs_reconnect" && (
-              <Button size="sm" variant="primary" aria-label={t("mail.reconnectName", { name })} onClick={onReconnect}>
-                {t("mail.reconnect")}
-              </Button>
-            )}
-            <Button variant="link" aria-label={t("connectors.whoName", { name })} onClick={onWho}>
-              {t("connectors.who")}
-            </Button>
-            <Button variant="link" aria-label={t("connectors.toolsName", { name })} onClick={onTools}>
-              {t("connectors.tools")}
-            </Button>
-            <Button variant="link" aria-label={t("mail.addresses.buttonName", { name })} onClick={onAddresses}>
-              {t("mail.addresses.button")}
-            </Button>
-            <Button variant="link" aria-label={t("connectors.disconnectName", { name })} onClick={onDisconnect}>
-              {t("connectors.disconnect")}
-            </Button>
-          </>
-        )
-      }
-    />
   );
 }
 
@@ -1064,7 +1033,7 @@ export function MailReconnectDialog({ account, onClose }: { account: MailAccount
       title={t("mail.reconnectTitle", { address: account?.address ?? "" })}
       description={t("mail.reconnectText")}
       closeLabel={t("common.close")}
-      width={480}
+      size="sm"
     >
       <form
         style={{ display: "contents" }}
@@ -1078,7 +1047,6 @@ export function MailReconnectDialog({ account, onClose }: { account: MailAccount
             <Field
               label={t("mail.password")}
               id="mail-reconnect-password"
-              hint={{ name: t("common.about", { label: t("mail.password") }), text: t("mail.passwordHelp") }}
               error={touched && !password.trim() ? t("mail.passwordInvalid") : undefined}
             >
               <Input
@@ -1091,6 +1059,7 @@ export function MailReconnectDialog({ account, onClose }: { account: MailAccount
             <AppPasswordHelp
               url={preset?.appPasswordUrl ?? null}
               name={preset?.label ?? (account ? mailChoiceName(t, choiceOf(account)) : "")}
+              presetId={preset?.id}
             />
             {error ? <Alert>{t(`mail.error.${mailErrorOf(error)}`)}</Alert> : null}
           </DialogBody>
@@ -1114,16 +1083,18 @@ export function MailDisconnectDialog({ account, onClose }: { account: MailAccoun
   const { org } = useOrg();
   const toast = useToast();
   const { disconnect } = useMailAction(org.id);
-  const name = account?.address ?? "";
+  // Someone else's mailbox comes without its address: its service names it, and it reads "Remover" as its row does.
+  const theirs = account !== null && !account.address;
+  const name = account ? account.address || mailboxName(t, account) : "";
   const using = account?.agents.length ?? 0;
   return (
     <Dialog
       open={account !== null}
       onOpenChange={(o) => !o && onClose()}
-      title={t("connectors.disconnectTitle", { name })}
+      title={t(theirs ? "connectors.personal.removeTitle" : "connectors.disconnectTitle", { name })}
       description={using > 0 ? t("connectors.disconnectText", { count: using }) : t("connectors.disconnectTextNone")}
       closeLabel={t("common.close")}
-      width={440}
+      size="sm"
     >
       <DialogFooter>
         <Button onClick={onClose}>{t("common.cancel")}</Button>
@@ -1141,7 +1112,7 @@ export function MailDisconnectDialog({ account, onClose }: { account: MailAccoun
             })
           }
         >
-          {t("connectors.disconnect")}
+          {t(theirs ? "connectors.personal.remove" : "connectors.disconnect")}
         </Button>
       </DialogFooter>
     </Dialog>

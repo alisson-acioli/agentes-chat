@@ -221,6 +221,7 @@ type Trace = {
   jobs: Record<string, unknown>[];
   moreJobs: boolean;
   usage: Record<string, unknown> & { byModel: Record<string, unknown>[] };
+  claims: { totalMs: number; stages: { stage: string; ms: number; queries: number }[] }[];
   machine: unknown;
 };
 type Event = Record<string, unknown> & { type: string; id: string; at: string };
@@ -246,6 +247,7 @@ const ROUTED = () => ({
   needsAgentScore: 1,
   selectedAgentIds: [org.agentId],
   reasonCodes: ["follow-up"],
+  dropped: [],
   error: "llm: the answer wasn't JSON",
 });
 
@@ -354,6 +356,7 @@ test("runs: newest first with what each waits for or failed with; filters, pages
     waitResetsAt: null,
     waitAccountId: null,
     waitAccountMachineId: null,
+    accountId: null,
     waitingMachineId: null,
     canceled: null,
     errorCode: null,
@@ -444,6 +447,8 @@ test("a run's trace: its steps without their contents, what it asked, its jobs a
     durationMs: null,
     messageId: null,
     records: [],
+    autoModel: null,
+    toolGroupsSource: null,
   };
   const told = look.steps.filter((s) => s.kind !== "context");
   expect(told).toEqual([
@@ -536,6 +541,13 @@ test("a run's trace: its steps without their contents, what it asked, its jobs a
   expect(Number(look.usage.input)).toBeGreaterThan(0);
   expect(Number(look.usage.costUsd)).toBeGreaterThan(0);
   expect(look.machine).toBeNull();
+  // Where its time went, as the worker that ran it kept it: every stage it timed is given by its own name.
+  const timed = look.claims.flatMap((c) => c.stages.map((s) => s.stage.replace(/#\d+$/, "")));
+  expect(timed).toEqual(expect.arrayContaining(["claim", "context", "model"]));
+  expect(timed).not.toContain("other");
+  expect(look.claims.every((c) => c.stages.every((s) => Number.isInteger(s.ms) && Number.isInteger(s.queries)))).toBe(
+    true,
+  );
 
   // The steps page back from the end.
   const last = await trace(sent.look, "?limit=2");
@@ -966,7 +978,7 @@ test("why a message did or did not start a run", async () => {
       },
     ],
     routing: null,
-    workspace: { standing: "active", billingHold: null, deleting: false },
+    workspace: { standing: "active", billingHold: null, deleting: false, agentsPaused: false },
     postedJob: expect.objectContaining(job),
   });
 
@@ -1113,7 +1125,7 @@ test("what an explanation works out as things are now: holds, standing, and who 
   expect(await explain(reply)).toMatchObject({
     verdict: "not_routed",
     skipped: "workspace_paused",
-    workspace: { standing: "suspended", billingHold: null, deleting: false },
+    workspace: { standing: "suspended", billingHold: null, deleting: false, agentsPaused: false },
   });
   // A run that took a message says so itself, when the message doesn't (the router or an agent sent it there).
   await t.db.update(schema.messages).set({ meta: {} }).where(eq(schema.messages.id, sent.second));
@@ -1141,6 +1153,13 @@ test("a run's status as people read it, and what it waits for, from the marks th
     waitCode: "plan_limit",
     waitResetsAt: "2026-12-01T00:00:00.000Z",
   });
+  // A run that went on with the next account at its plan's limit (ADR 0041 §6) names that account, not its agent's own.
+  const moved = "0193ffff-0000-4000-8000-0000000000aa";
+  await t.db
+    .update(schema.agentRuns)
+    .set({ transcript: { accountMove: { from: UNKNOWN, to: moved, tried: [UNKNOWN, moved] } } })
+    .where(eq(schema.agentRuns.id, run.id));
+  expect((await trace(sent.ship)).run.accountId).toBe(moved);
   expect(await waiting({ code: "usage_pause", source: "budget" })).toEqual({
     ...none,
     shown: "waiting_budget",
@@ -1193,6 +1212,94 @@ async function bareRun(
 }
 type ToolCall = Record<string, unknown> & { seq: number };
 const traceOf = (runId: string) => get(`/runs/${runId}/trace`).then((res) => ok<Trace>(res));
+
+test("a wait in line for a busy computer says why on its step, as the error step of older runs does", async () => {
+  const run = await bareRun();
+  const wait = { reason: "brain_unavailable", code: "busy", message: "canary", room: "line" };
+  await addRunStep(t.db, run, "error", wait);
+  await addRunStep(t.db, run, "context", wait);
+  // On any other context step the same names may hold text.
+  await addRunStep(t.db, run, "context", { reason: "canary", code: "canary" });
+  const result = await traceOf(run.id);
+  expect(result.steps.map((s) => [s.kind, s.reason, s.code])).toEqual([
+    ["error", "brain_unavailable", "busy"],
+    ["context", "brain_unavailable", "busy"],
+    ["context", null, null],
+  ]);
+  expect(JSON.stringify(result.steps)).not.toContain("canary");
+});
+
+test("script results on the trace use the settled proof and only listed reasons, including older trials", async () => {
+  const run = await bareRun();
+  const scriptId = crypto.randomUUID();
+  const routineId = crypto.randomUUID();
+  await t.db.insert(schema.routines).values({
+    id: routineId,
+    orgId: run.orgId,
+    agentId: run.agentId,
+    name: "canary",
+    prompt: "canary",
+    target: { type: "widget" },
+    triggerType: "schedule",
+  });
+  const line: schema.RoutineRunScript = {
+    scriptId,
+    mode: "shadow",
+    outcome: "report",
+    calls: 1,
+    ms: 5,
+    settled: true,
+    verdict: "disagreed",
+    mismatch: "widget_note",
+  };
+  await t.db.insert(schema.routineRuns).values({
+    routineId,
+    orgId: run.orgId,
+    agentRunId: run.id,
+    at: new Date(),
+    trigger: "schedule",
+    status: "reported",
+    summary: "canary",
+    script: line,
+  });
+  const mark = { scriptId, mode: line.mode, outcome: line.outcome, error: "canary-error" };
+  await addRunStep(t.db, run, "context", { routineScript: mark });
+  await addRunStep(t.db, run, "context", { routineScript: { ...mark, scriptId: crypto.randomUUID() } });
+  await addRunStep(t.db, run, "context", { routineScript: { ...mark, mode: "canary" } });
+  const trial = async (name: string, script: string) =>
+    addRunStep(t.db, run, "tool_result", {
+      toolUseId: crypto.randomUUID(),
+      name,
+      isError: true,
+      data: { script },
+      content: "canary-input",
+    });
+  await trial("propose_routine_script", "differs");
+  await trial("propose_routine_script", "script.data");
+  await trial("propose_routine_script", "canary");
+  await trial("another_tool", "invalid");
+  const result = await traceOf(run.id);
+  expect(result.steps.map((s) => s.code)).toEqual([
+    "script.shadow.widget_note",
+    null,
+    null,
+    "script.trial.differs",
+    "script.trial.data",
+    null,
+    null,
+  ]);
+  expect(JSON.stringify(result)).not.toContain("canary");
+  const first = async (script: schema.RoutineRunScript) => {
+    await t.db.update(schema.routineRuns).set({ script }).where(eq(schema.routineRuns.agentRunId, run.id));
+    return (await traceOf(run.id)).steps[0]?.code;
+  };
+  const legacy: schema.RoutineRunScript = { scriptId, mode: "shadow", outcome: "report", calls: 1, ms: 5 };
+  expect(await first({ ...legacy, verdict: "disagreed" })).toBe("script.shadow.disagreed");
+  expect(await first({ ...legacy, verdict: "agreed" })).toBe("script.shadow.agreed");
+  expect(await first({ ...legacy, outcome: "error", code: "script.tool" })).toBe("script.shadow.tool");
+  expect(await first({ ...legacy, outcome: "error", code: "canary" })).toBeNull();
+});
+
 const callsOf = async (run: { id: string; orgId: string }) =>
   (
     await ok<{ calls: ToolCall[] }>(

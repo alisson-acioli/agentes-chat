@@ -15,13 +15,14 @@ import {
   inArray,
   isNull,
   or,
+  planOnce,
   rowsOf,
   schema,
   sql,
 } from "@agenteschat/db";
-import { getAgentCached } from "./agents";
+import { getAgent, getAgentCached } from "./agents";
 import type { ArtifactDeps } from "./artifacts";
-import { audienceSql } from "./audience";
+import { audienceSql, listsAgentSql, managesAgent, managesAgentSql, ownsAgentSql } from "./audience";
 import { recordAudit } from "./audit";
 import { requireChannelAccess } from "./channels";
 import { eligibleChannelAgents } from "./dispatch";
@@ -29,7 +30,7 @@ import { ConflictError, ForbiddenError, isUniqueViolation, NotFoundError, Valida
 import { publishChannelEvent, publishMessageCreated, publishUserEvent } from "./events";
 import { cutText } from "./format";
 import type { Judge } from "./judge";
-import { type MachineCaller, MachineRequestError } from "./machine-hub";
+import { awakeForPerson, type MachineCaller, MachineRequestError } from "./machine-hub";
 import {
   formatDuration,
   isLiveTaskRow,
@@ -42,11 +43,12 @@ import {
   taskModeOf,
   taskScope,
   taskSeconds,
+  waitsInQueue,
 } from "./machine-tasks";
-import { MachineOfflineError, machineOnline } from "./machines";
-import { insertMessage, type Message, messageView } from "./messages";
+import { MachineOfflineError, type MachineRow, shownOnline } from "./machines";
+import { holdsThreadSql, insertMessage, type Message, messageView } from "./messages";
 import { missionAllowRules, pendingCommandCounts, pendingCommandsSql } from "./mission-command-rules";
-import { MISSION_LIMITS } from "./mission-limits";
+import { MISSION_LIMITS, OPEN_MISSION_STATUSES as OPEN_STATUSES } from "./mission-limits";
 import { MISSION_RULES } from "./mission-rules";
 import {
   closeMissionWorktree,
@@ -71,11 +73,12 @@ import {
 } from "./missions-engine";
 import { notifyMissionEnded } from "./notification-producers";
 import { recordTaskFinished } from "./operator-events";
-import { can, requirePermission } from "./organizations";
+import { can, type Membership, requirePermission } from "./organizations";
 import { enqueue } from "./outbox";
 import { maySql } from "./permissions";
 import { runnerUpdateWay } from "./runner-update";
 import type { SearchDeps } from "./search";
+import { pauseRefusal } from "./standing";
 import { autoThreadTitle, createThreadFromRange } from "./threads";
 import { createWikiPage } from "./wiki";
 
@@ -161,67 +164,41 @@ export function agentMissionApproval(agent: { missionCommandApproval?: string | 
   return isCommandApproval(v) ? v : DEFAULT_MISSION_COMMAND_APPROVAL;
 }
 
-/**
- * Codex needs `exec --json`, `exec … resume <id>` and no `--full-auto` (ADR
- * 0029, "Codex"): 0.163.0 is the release verified on a real machine.
- */
-export const CODEX_MIN_VERSION = "0.163.0";
-
-/**
- * `codex-cli 0.163.0` → [0, 163, 0]; null when there is no version in it. Each part is up to nine digits: a runner
- * reports the text, and unbounded digits would make a long run of them slow to read.
- */
-export function versionOf(text: string | undefined): number[] | null {
-  const m = /(\d{1,9})\.(\d{1,9})\.(\d{1,9})/.exec(text ?? "");
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
-}
-const atLeast = (have: number[], want: number[]) => {
-  for (let i = 0; i < 3; i++) if ((have[i] ?? 0) !== (want[i] ?? 0)) return (have[i] ?? 0) > (want[i] ?? 0);
-  return true;
-};
-
 /** What a computer can run a mission with: what it has installed (protocol 7) and what its runner speaks. */
 export function machineExecutors(machine: {
   protocol: number;
   execAllowed: boolean;
   executors?: schema.MachineExecutors | null;
-}): { available: MissionExecutor[]; codexTooOld: boolean } {
-  if (!machine.execAllowed || machine.protocol < TASKS_PROTOCOL) return { available: [], codexTooOld: false };
+}): { available: MissionExecutor[] } {
+  if (!machine.execAllowed || machine.protocol < TASKS_PROTOCOL) return { available: [] };
   const found = machine.executors ?? {};
   // A runner that doesn't report its CLIs (older than protocol 7): Claude Code is assumed, as before.
   const unknown = !found.detectedAt;
   const available: MissionExecutor[] = [];
-  let codexTooOld = false;
   if (machine.protocol >= MISSION_PROTOCOL) {
     if (unknown || found.claude) available.push("claude");
-    if (found.codex) {
-      const v = versionOf(found.codex.version);
-      if (v && atLeast(v, versionOf(CODEX_MIN_VERSION) as number[])) available.push("codex");
-      else codexTooOld = true;
-    }
+    // Whatever its version line says: a Codex too old for a flag fails the run with its own error.
+    if (found.codex) available.push("codex");
   }
   available.push("agent");
-  return { available, codexTooOld };
+  return { available };
 }
 
 /**
  * What a computer can run a mission's items with: `machineExecutors`, less Codex on Windows, where the runner doesn't
- * run Codex background tasks yet (ADR 0053's addendum of 2026-11-12), though Codex brain turns run there. No update
- * changes that, so a Codex too old there isn't worth saying.
+ * run Codex background tasks yet (ADR 0053's addendum of 2026-11-12), though Codex brain turns run there.
  */
 export function missionExecutors(
   machine: Parameters<typeof machineExecutors>[0] & { os?: string | null },
 ): ReturnType<typeof machineExecutors> {
   const found = machineExecutors(machine);
-  return machine.os === "windows"
-    ? { available: found.available.filter((e) => e !== "codex"), codexTooOld: false }
-    : found;
+  return machine.os === "windows" ? { available: found.available.filter((e) => e !== "codex") } : found;
 }
 
 /** Codex asked for a mission's items on a Windows computer (`missionExecutors`): no update makes it run there. */
 const codexWindowsRefusal = (computer: string) =>
   new ConflictError(
-    `Codex can't run a mission's items on ${computer} yet (Windows): choose Claude Code, the agent itself or another computer`,
+    `Codex can't run a mission's items on ${computer} yet (Windows): choose Claude Code, the agent or another computer`,
     "mission.codex_windows",
     { computer },
   );
@@ -235,8 +212,7 @@ export const MISSION_STUCK = { failures: 3, idleWakeups: 5 } as const;
 
 /** The mission's branches start with this (the runner lets its executor push only these). */
 export const missionBranchPrefix = (missionId: string) => `agentes/${missionId.replace(/-/g, "").slice(-8)}/`;
-/** Open: work may still happen (`awaiting_close` waits for its owner to conclude it). */
-export const OPEN_MISSION_STATUSES: MissionStatus[] = ["proposed", "active", "paused", "awaiting_close"];
+export const OPEN_MISSION_STATUSES: MissionStatus[] = [...OPEN_STATUSES];
 const OPEN = OPEN_MISSION_STATUSES;
 
 export interface MissionDeps {
@@ -387,7 +363,39 @@ export async function requireMission(deps: MissionDeps, userId: string, orgId: s
     throw new NotFoundError("Mission not found", "mission.not_found");
   });
   const role = await missionRole(deps.db, mission, userId);
-  return { mission, role, isAdmin: can(membership, "manage_agents") };
+  return { mission, role, isAdmin: await overridesMission(deps.db, membership, mission, userId) };
+}
+
+/**
+ * Whether the person overrides someone's mission as an admin: who manages its agent (`managesAgent`, ADR 0085
+ * addendum of 2026-11-17), so a private agent's missions stay their owner's; with its agent gone, who holds "Editar
+ * qualquer agente".
+ */
+async function overridesMission(
+  db: Database,
+  membership: Membership | null,
+  mission: Pick<MissionRow, "orgId" | "agentId">,
+  userId: string,
+) {
+  if (!can(membership, "manage_agents")) return false;
+  const agent = await getAgent(db, mission.orgId, mission.agentId);
+  return agent ? managesAgent(agent, userId, membership) : true;
+}
+
+/** The agents among `agentIds` whose missions the person overrides as an admin (`managesAgentSql`). */
+async function managedAgentIds(db: Database, orgId: string, userId: string, agentIds: string[]) {
+  if (agentIds.length === 0) return new Set<string>();
+  const rows = await db
+    .select({ id: schema.agents.id })
+    .from(schema.agents)
+    .where(
+      and(
+        eq(schema.agents.orgId, orgId),
+        inArray(schema.agents.id, agentIds),
+        managesAgentSql("agents", sql`${userId}::text`),
+      ),
+    );
+  return new Set(rows.map((r) => r.id));
 }
 
 export function requireAct(role: MissionRole, what = "do this") {
@@ -577,13 +585,14 @@ export async function postMissionMessage(
 /** Marks the `.agentes/` files for writing and schedules the (debounced) sync. */
 export async function requestFilesSync(db: Executor, mission: Pick<MissionRow, "id" | "orgId">, delayMs = 2000) {
   await db.update(missions).set({ filesDirtyAt: new Date() }).where(eq(missions.id, mission.id));
-  const at = Date.now() + delayMs;
+  // At the end of its window: a request that joins it never finds it already run.
+  const window = Math.floor((Date.now() + delayMs) / 5000) + 1;
   await enqueue(db, {
     orgId: mission.orgId,
     kind: "mission.sync_files",
     payload: { missionId: mission.id },
-    dedupeKey: `mission.sync_files:${mission.id}:${Math.floor(at / 5000)}`,
-    runAt: new Date(at),
+    dedupeKey: `mission.sync_files:${mission.id}:${window}`,
+    runAt: new Date(window * 5000),
     maxAttempts: 3,
   });
 }
@@ -605,6 +614,8 @@ export interface MissionView {
   /** The `decision` finding's text: the one question left for the person (null: none). */
   openQuestion: string | null;
   status: MissionStatus;
+  /** In a list, active with nothing running: an admin paused every agent, so nobody works on it now. */
+  agentsPaused?: true;
   repoDir: string;
   /**
    * The mission's own copy of the project (ADR 0044): its branch and where it
@@ -655,8 +666,6 @@ export interface MissionView {
     lentBy: string | null;
     /** Who can do the work there (the plan card lets the owner switch before Start). */
     executors: MissionExecutor[];
-    /** Codex is installed but older than `CODEX_MIN_VERSION`. */
-    codexTooOld: boolean;
   } | null;
   /** The owner has no computer for it (handed over without one): work can't start until they set one. */
   needsComputer: boolean;
@@ -674,12 +683,15 @@ export interface MissionView {
 
 const iso = (d: Date | null) => (d ? d.toISOString() : null);
 
-/** Views of several missions for one person (six queries for the whole list). */
+/**
+ * Views of several missions for one person (six queries for the whole list). `isAdmin`: whether they override these
+ * missions as an admin, or the ids of the agents whose missions they override (`managedAgentIds`).
+ */
 export async function missionViews(
   db: Database,
   rows: MissionRow[],
   userId: string,
-  isAdmin: boolean,
+  isAdmin: boolean | ReadonlySet<string>,
 ): Promise<MissionView[]> {
   if (rows.length === 0) return [];
   const ids = rows.map((r) => r.id);
@@ -708,6 +720,8 @@ export async function missionViews(
             online: machines.online,
             lastSeenAt: machines.lastSeenAt,
             kind: machines.kind,
+            standbyAt: machines.standbyAt,
+            wakeWantedAt: machines.wakeWantedAt,
             pairedBy: machines.pairedByUserId,
             deletedAt: machines.deletedAt,
             protocol: machines.protocol,
@@ -813,16 +827,15 @@ export async function missionViews(
         ? {
             id: m.id,
             name: m.name,
-            online: machineOnline(m),
+            online: shownOnline(m),
             lentBy: r.machineLentBy,
             executors: missionExecutors(m).available,
-            codexTooOld: missionExecutors(m).codexTooOld,
           }
         : null,
       needsComputer,
       role,
       canAct: mayAct(role) && OPEN.includes(r.status),
-      canManage: role === "owner" || isAdmin,
+      canManage: role === "owner" || (typeof isAdmin === "boolean" ? isAdmin : isAdmin.has(r.agentId)),
       createdAt: r.createdAt.toISOString(),
       startedAt: iso(r.startedAt),
       pausedAt: iso(r.pausedAt),
@@ -917,7 +930,7 @@ function missionScope(userId: string, orgId: string, input: ListMissionsInput) {
  * the tabs and the sidebar.
  */
 export async function listMissions(deps: MissionDeps, userId: string, orgId: string, input: ListMissionsInput = {}) {
-  const membership = await requirePermission(deps.db, userId, orgId, "read");
+  await requirePermission(deps.db, userId, orgId, "read");
   const status = input.status;
   const scope = missionScope(userId, orgId, input);
   const statusSql =
@@ -940,8 +953,18 @@ export async function listMissions(deps: MissionDeps, userId: string, orgId: str
       .limit(limit),
     missionCounts(deps.db, userId, orgId, input),
   ]);
+  const views = await missionViews(
+    deps.db,
+    rows,
+    userId,
+    await managedAgentIds(deps.db, orgId, userId, [...new Set(rows.map((r) => r.agentId))]),
+  );
+  const paused = await pauseRefusal(deps.db, orgId);
   return {
-    missions: await missionViews(deps.db, rows, userId, can(membership, "manage_agents")),
+    // A coding task already on the computer goes on through a pause.
+    missions: views.map(
+      (m): MissionView => (paused && m.status === "active" && m.runningTasks === 0 ? { ...m, agentsPaused: true } : m),
+    ),
     counts,
   };
 }
@@ -949,11 +972,13 @@ export async function listMissions(deps: MissionDeps, userId: string, orgId: str
 /** `{ active, waitingYou, closed }` over the missions the person sees (one query; the sidebar's count). */
 export async function missionCounts(db: Executor, userId: string, orgId: string, input: ListMissionsInput = {}) {
   const rows = rowsOf<{ active: number | string; waiting_you: number | string; closed: number | string }>(
-    await db.execute(sql`select
+    await db.execute(
+      planOnce(sql`select
         count(*) filter (where ${OPEN_SQL})::int as active,
         count(*) filter (where ${OPEN_SQL} and ${waitingYouSql(userId)})::int as waiting_you,
         count(*) filter (where m.status in ('done', 'canceled'))::int as closed
       from ${missions} m where ${missionScope(userId, orgId, input)}`),
+    ),
   );
   const r = rows[0];
   return { active: Number(r?.active ?? 0), waitingYou: Number(r?.waiting_you ?? 0), closed: Number(r?.closed ?? 0) };
@@ -990,7 +1015,7 @@ async function usableMachine(
       computer: status.name,
     });
   }
-  const { available, codexTooOld } = missionExecutors(status);
+  const { available } = missionExecutors(status);
   // Before any update it might ask for: none makes Codex run a mission's items there.
   if (asked === "codex" && status.os === "windows") throw codexWindowsRefusal(status.name);
   // Every mission works in its own copy of the project (ADR 0044): runner protocol 14.
@@ -1003,14 +1028,13 @@ async function usableMachine(
   }
   if (asked && !available.includes(asked)) {
     throw new ConflictError(
-      asked === "codex" && codexTooOld
-        ? `Codex on ${status.name} is too old for missions (needs ${CODEX_MIN_VERSION} or later): update it there`
-        : `${asked === "codex" ? "Codex" : "Claude Code"} isn't installed on ${status.name}`,
-      asked === "codex" && codexTooOld ? "mission.executor_outdated" : "mission.executor_unavailable",
-      { computer: status.name, executor: asked, ...(asked === "codex" ? { minVersion: CODEX_MIN_VERSION } : {}) },
+      `${asked === "codex" ? "Codex" : "Claude Code"} isn't installed on ${status.name}`,
+      "mission.executor_unavailable",
+      { computer: status.name, executor: asked },
     );
   }
-  if (!status.online) {
+  // One in standby reads ready to people (ADR 0161): it is woken and waited for.
+  if (!(await awakeForPerson(hubOf(deps), status))) {
     throw new ConflictError(`The computer ${status.name} is offline`, "mission.computer_offline", {
       computer: status.name,
     });
@@ -1193,9 +1217,9 @@ export async function createMission(
       .select({ root: messages, createdBy: threads.createdBy })
       .from(messages)
       .leftJoin(threads, and(eq(threads.orgId, messages.orgId), eq(threads.rootMessageId, messages.id)))
-      .where(and(eq(messages.id, rootId), eq(messages.orgId, orgId)));
+      .where(and(eq(messages.id, rootId), eq(messages.orgId, orgId), holdsThreadSql(orgId)));
     const root = found?.root;
-    if (!root || root.threadId || root.deletedAt) throw new NotFoundError("Thread not found");
+    if (!root || root.threadId) throw new NotFoundError("Thread not found");
     channelId = root.channelId;
     const theirs = root.authorUserId === userId || found?.createdBy === userId;
     if (!theirs && root.authorUserId) rootAuthor = root.authorUserId;
@@ -1224,6 +1248,8 @@ export async function createMission(
         authorType: "person",
         authorUserId: userId,
         body: goal,
+        // Typed on the mission's form in our apps (the only caller is its route).
+        origin: "app",
         meta: { missionStart: { title } },
       })
       .returning();
@@ -1258,7 +1284,7 @@ export async function createMission(
       details: { userId: rootAuthor, role: "decide", reason: "thread_author" },
     });
   }
-  return viewFor(deps, mission, userId, can(membership, "manage_agents"));
+  return viewFor(deps, mission, userId, await overridesMission(db, membership, mission, userId));
 }
 
 /** Asked in the main timeline: the mission gets a thread of its own, started from the message that asked. */
@@ -1367,9 +1393,6 @@ const lastMode = (t: MachineTaskRow | null) => {
   return mode === "write" || mode === "read" ? mode : null;
 };
 
-/** Whether a session's latest task still holds it (queued, running, or interrupted and may come back). */
-const isLive = isLiveTaskRow;
-
 export async function queueForSession(db: Executor, mission: MissionRow, entry: schema.MissionInboxEntry) {
   await db
     .update(missions)
@@ -1431,7 +1454,7 @@ export async function tellSession(
   };
   // Item sessions talk only while the mission is active.
   const canTalk = mission.status === "active" || mission.status === "awaiting_close";
-  if (!canTalk || isLive(last)) {
+  if (!canTalk || isLiveTaskRow(last)) {
     await queueForSession(deps.db, mission, entry);
     return { delivered: false };
   }
@@ -1544,7 +1567,7 @@ export async function deliverSessionsInbox(deps: MissionDeps, mission: MissionRo
   let sent = 0;
   for (const [sessionId, entries] of bySession) {
     if (mission.status !== "active" && mission.status !== "awaiting_close") continue;
-    if (isLive(await sessionTask(deps.db, mission.id, sessionId))) continue;
+    if (isLiveTaskRow(await sessionTask(deps.db, mission.id, sessionId))) continue;
     // Claim these entries first (another delivery may run at the same time).
     const ats = entries.map((e) => e.at);
     const [claimed] = await deps.db
@@ -1659,7 +1682,7 @@ const missionUpdateRefusal = (
   what: string,
 ) =>
   new ConflictError(
-    `The runner on ${computer.name} ${what}. ${runnerUpdateWay(computer)}`,
+    `The agentes.chat program on ${computer.name} ${what}. ${runnerUpdateWay(computer)}`,
     computer.kind === "managed" ? "machine.updates_itself" : "mission.runner_outdated",
     { computer: computer.name },
   );
@@ -1766,7 +1789,7 @@ async function cancelMissionTasks(deps: MissionDeps, mission: MissionRow, actorI
     try {
       // Waiting in our queue: the runner never had it.
       reply =
-        deps.hub && !row.startRequest
+        deps.hub && !waitsInQueue(row)
           ? await deps.hub.call<"task.cancel">(row.machineId, {
               agent: { id: mission.agentId, handle: agent?.handle ?? "agent" },
               op: "task.cancel",
@@ -2512,6 +2535,7 @@ export const MISSION_TOOL_NAMES = [
   "read_file",
   "write_file",
   "list_files",
+  "search_files",
   "list_tasks",
   "task_status",
   "cancel_task",
@@ -3314,57 +3338,65 @@ export interface EligibleAgent {
   /** Who can do the work on that computer ("Quem programa"), and the default (null when not eligible). */
   executors: MissionExecutor[];
   defaultExecutor: MissionExecutor | null;
-  /** Codex is there but too old (`CODEX_MIN_VERSION`). */
-  codexTooOld: boolean;
   /** The autonomy its new missions start with ("Usar como padrão"). */
   commandApproval: CommandApproval;
 }
 
 /**
- * "Nova missão": every agent of the organization, each saying whether it can
+ * "Nova missão": every agent the caller's lists name (`listsAgentTo`), each saying whether it can
  * run a mission for the caller: a connected computer that allows commands
  * with a runner on protocol 14 or later (ADR 0044), and the caller in its audience.
  * The others carry the reason. Eligible first. One query.
  */
 export async function eligibleMissionAgents(deps: Pick<MissionDeps, "db">, userId: string, orgId: string) {
   const membership = await requirePermission(deps.db, userId, orgId, "read");
-  const admin = can(membership, "manage_agents");
   const rows = rowsOf<{
     id: string;
     handle: string;
     name: string;
-    owner_user_id: string | null;
+    owns: boolean | null;
     mission_command_approval: string | null;
     can_talk: boolean;
+    manages: boolean | null;
     machine_id: string | null;
     machine_name: string | null;
     online: boolean | null;
     last_seen_at: Date | string | null;
+    kind: MachineRow["kind"] | null;
+    standby_at: Date | string | null;
+    wake_wanted_at: Date | string | null;
     protocol: number | null;
     exec_allowed: boolean | null;
     executors: schema.MachineExecutors | string | null;
     os: string | null;
   }>(
-    await deps.db.execute(sql`select agents.id, agents.handle, agents.name, agents.owner_user_id,
-        agents.mission_command_approval,
+    await deps.db.execute(sql`select agents.id, agents.handle, agents.name,
+        ${ownsAgentSql("agents", sql`${userId}::text`)} as owns, agents.mission_command_approval,
         ${audienceSql("agents", sql`${userId}::text`)} as can_talk,
-        mc.id as machine_id, mc.name as machine_name, mc.online, mc.last_seen_at, mc.protocol,
+        ${managesAgentSql("agents", sql`${userId}::text`)} as manages,
+        mc.id as machine_id, mc.name as machine_name, mc.online, mc.last_seen_at, mc.kind, mc.standby_at,
+        mc.wake_wanted_at, mc.protocol,
         mc.exec_allowed, mc.executors, mc.os
       from ${schema.agents} agents
       left join ${machines} mc on mc.id = agents.machine_id and mc.org_id = agents.org_id and mc.deleted_at is null
       where agents.org_id = ${orgId}::uuid and agents.archived_at is null
+        and ${listsAgentSql("agents", sql`${userId}::text`, membership)}
       order by agents.name`),
   );
   const list = rows.map((r): EligibleAgent => {
-    const canManage = admin || (r.owner_user_id != null && r.owner_user_id === userId);
+    // Its owner, or who holds its owner role (ADR 0085, addendum of 2026-11-21), or who manages it.
+    const canManage = r.manages === true || r.owns === true;
     const machine = r.machine_id
       ? {
           id: r.machine_id,
           name: r.machine_name ?? "",
-          online: machineOnline({
+          online: shownOnline({
             online: Boolean(r.online),
             lastSeenAt: r.last_seen_at ? new Date(r.last_seen_at) : null,
             deletedAt: null,
+            kind: r.kind ?? "connected",
+            standbyAt: r.standby_at ? new Date(r.standby_at) : null,
+            wakeWantedAt: r.wake_wanted_at ? new Date(r.wake_wanted_at) : null,
           }),
         }
       : null;
@@ -3394,11 +3426,10 @@ export async function eligibleMissionAgents(deps: Pick<MissionDeps, "db">, userI
         ready: false,
         executors: [],
         defaultExecutor: null,
-        codexTooOld: false,
       };
     }
     const found = typeof r.executors === "string" ? (JSON.parse(r.executors) as schema.MachineExecutors) : r.executors;
-    const { available, codexTooOld } = missionExecutors({ protocol, execAllowed: true, executors: found, os: r.os });
+    const { available } = missionExecutors({ protocol, execAllowed: true, executors: found, os: r.os });
     return {
       ...base,
       eligible: true,
@@ -3406,7 +3437,6 @@ export async function eligibleMissionAgents(deps: Pick<MissionDeps, "db">, userI
       ready: Boolean(machine?.online),
       executors: available,
       defaultExecutor: defaultExecutor(available),
-      codexTooOld,
     };
   });
   // Eligible first (by name, as the query sorts): the dialog picks the first one.

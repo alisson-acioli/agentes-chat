@@ -21,7 +21,9 @@ import {
 import { getMessage, insertMessage, type Message, messageView } from "./messages";
 import { missionOfThread } from "./missions";
 import { enqueue } from "./outbox";
+import { readThreadOf } from "./outsider";
 import { routineBriefOf } from "./routine-brief";
+import { inChannelRun } from "./run-scope";
 import { standingRefusal } from "./standing";
 import { isPersonalWorkspace } from "./workspace-mode";
 
@@ -143,6 +145,8 @@ export interface AgentMediaDeps {
  */
 const NOT_A_LIGHT_REPLY = [
   "talker",
+  // The line before slow work (ADR 0207): the reply comes after it.
+  "sayNow",
   "notice",
   "noAi",
   "actionCard",
@@ -154,6 +158,7 @@ const NOT_A_LIGHT_REPLY = [
   "issueTaken",
   "missionLink",
   "missionSuggestion",
+  "codeSuggestion",
   "background",
   "routine",
   "viaRoutine",
@@ -166,6 +171,8 @@ const NOT_A_LIGHT_REPLY = [
   "brainInterrupted",
   "canceled",
   "interrupted",
+  // A confidential thread's reply (ADR 0190): no judge reads it, and no GIF search gets words chosen from it.
+  "confidential",
   MEDIA_AFTER_KEY,
 ] as const;
 
@@ -496,9 +503,7 @@ async function conversationSkip(db: Executor, reply: Message, at: Date): Promise
         eq(agentRuns.channelId, reply.channelId),
         inArray(agentRuns.status, ["queued", "running"]),
         eq(agentRuns.background, false),
-        reply.threadId
-          ? eq(agentRuns.threadRootId, reply.threadId)
-          : sql`${agentRuns.threadRootId} = ${agentRuns.triggerMessageId}`,
+        reply.threadId ? eq(agentRuns.threadRootId, reply.threadId) : inChannelRun(sql`${agentRuns}`),
       ),
     )
     .limit(1);
@@ -509,6 +514,16 @@ async function conversationSkip(db: Executor, reply: Message, at: Date): Promise
 const gifAllowed = (deps: AgentMediaDeps, settings: MediaSettings, reply: Message, at: Date) =>
   deps.gifs?.available() && settings.gifs ? peopleSendGifs(deps.db, reply, at) : Promise.resolve(false);
 
+/** The conversation of the reply as its run read it: an agent asked from outside the channel read its thread alone. */
+async function conversationRead(db: Executor, reply: Message) {
+  if (reply.threadId || !reply.agentRunId) return inConversation(reply);
+  const [run] = await db
+    .select()
+    .from(agentRuns)
+    .where(and(eq(agentRuns.orgId, reply.orgId), eq(agentRuns.id, reply.agentRunId)));
+  return inConversation({ channelId: reply.channelId, threadId: run ? await readThreadOf(db, run) : null });
+}
+
 /** Whether people send GIFs in this conversation: a person's GIF among its last messages, lately. */
 async function peopleSendGifs(db: Executor, reply: Message, at: Date): Promise<boolean> {
   const rows = await db
@@ -517,7 +532,7 @@ async function peopleSendGifs(db: Executor, reply: Message, at: Date): Promise<b
     .where(
       and(
         eq(messages.orgId, reply.orgId),
-        inConversation(reply),
+        await conversationRead(db, reply),
         isNull(messages.deletedAt),
         gt(messages.createdAt, new Date(at.getTime() - MEDIA_PEOPLE_GIFS.ms)),
       ),
@@ -546,7 +561,7 @@ async function conversationBefore(db: Executor, reply: Message, at: Date): Promi
     .where(
       and(
         eq(messages.orgId, reply.orgId),
-        inConversation(reply),
+        await conversationRead(db, reply),
         isNull(messages.deletedAt),
         gt(messages.createdAt, new Date(at.getTime() - WEEK_MS)),
         sql`${messages.meta}->'notice' is null`,
@@ -560,7 +575,7 @@ async function conversationBefore(db: Executor, reply: Message, at: Date): Promi
     const media = mediaOf(r.meta);
     return {
       from: r.name ?? (r.authorType === "person" ? "a person" : "an agent"),
-      kind: r.authorType,
+      kind: r.authorType === "agent" ? ("agent" as const) : ("person" as const),
       text: r.body,
       ...(media ? { media: media.kind } : {}),
     };

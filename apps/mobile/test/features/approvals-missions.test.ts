@@ -6,23 +6,21 @@ import {
   approvalCardItems,
   approvalCards,
   approvalLine,
-  approvalRuns,
   approveAllScope,
   approveAlwaysAlso,
   approveAlwaysOn,
   asOfNow,
   cardDeadline,
-  itemOwnWords,
-  runKeys,
+  STALE_HOLD_MS,
 } from "@agenteschat/client/lib/approval-card";
-import { approvalEffects } from "@agenteschat/client/lib/approval-review";
 import { approvalRuleWords, approvalTitle } from "@agenteschat/client/lib/approval-words";
 import {
   approvalAction,
   approvalRisk,
-  approvalSaid,
   approvalTable,
   approvalTraits,
+  approveAlwaysEntry,
+  approveAlwaysGroupEntries,
   approveAlwaysHint,
   approveAlwaysLabel,
   approveAlwaysOffered,
@@ -58,9 +56,7 @@ describe("requests to approve", () => {
     });
     expect(approvalTitle(pt, image)).toBe("Gerar imagem");
     expect(approveAlwaysOffered(image)).toBe(true);
-    expect(approveAlwaysHint(pt, image, "Ada")).toBe(
-      "Cobre Gerar imagem, de agora em diante, com qualquer valor. Para desfazer: Ferramentas e acesso, na página da Ada.",
-    );
+    expect(approveAlwaysHint(pt, image, "Ada")).toBe("Cobre Gerar imagem, de agora em diante, com qualquer valor.");
     expect(approvalRuleWords(pt, { tool: "generate_image", action: "", toolLabel: "Generate image" })).toBe(
       "Gerar imagem",
     );
@@ -118,15 +114,15 @@ describe("Aprovar sempre on the phone", () => {
     expect(approveAlwaysOffered({ ...offered, approveAlways: undefined })).toBe(false);
     expect(approveAlwaysOffered({ ...offered, status: "approved" })).toBe(false);
     // What the server offers shows, whatever the action: a deploy may be approved for good.
-    expect(approveAlwaysOffered({ ...offered, tool: "deploy_production", scope: "vercel:deploy" })).toBe(true);
+    expect(approveAlwaysOffered({ ...offered, tool: "deploy_production" })).toBe(true);
   });
 
-  test("under the button, before the tap: what it approves for good, with any values, and where to undo it", async () => {
+  test("under the button, before the tap: what it approves for good, with any values", async () => {
     expect(approveAlwaysHint(await translator("pt-BR"), offered, "Ada")).toBe(
-      "Cobre Comentar numa issue (GitHub), de agora em diante, com qualquer valor. Para desfazer: Ferramentas e acesso, na página da Ada.",
+      "Cobre Comentar numa issue (GitHub), de agora em diante, com qualquer valor.",
     );
     expect(approveAlwaysHint(await translator("en"), offered, "Theo")).toBe(
-      "Covers Comment on an issue (GitHub) from now on, with any values. To undo: Tools and access, on Theo's page.",
+      "Covers Comment on an issue (GitHub) from now on, with any values.",
     );
   });
 
@@ -141,10 +137,10 @@ describe("Aprovar sempre on the phone", () => {
     expect(approveAlwaysLabel(pt, reads)).toBe("Aprovar sempre leituras");
     expect(approveAlwaysLabel(en, offered)).toBe("Always approve");
     expect(approveAlwaysHint(pt, reads, "Theo")).toBe(
-      "Cobre só leituras de Rodar SQL, neste projeto (project_id=p1), de agora em diante. O que muda dados continua pedindo. Para desfazer: Ferramentas e acesso, na página do Theo.",
+      "Cobre só leituras de Rodar SQL, neste projeto (project_id=p1), de agora em diante. O que muda dados continua pedindo.",
     );
     expect(approveAlwaysHint(en, reads, "Ada")).toBe(
-      "Covers only reads by Run SQL in this project (project_id=p1) from now on. Anything that changes data still asks. To undo: Tools and access, on Ada's page.",
+      "Covers only reads by Run SQL in this project (project_id=p1) from now on. Anything that changes data still asks.",
     );
     const rule = { tool: "execute_sql", action: "sql-read:project_id=p1", toolLabel: "Execute sql" };
     expect(approvalRuleWords(pt, rule)).toBe("Leituras de Execute sql · project_id=p1");
@@ -152,12 +148,65 @@ describe("Aprovar sempre on the phone", () => {
     // A tool that takes only the SQL (the reference Postgres server's query): the connection, no empty project.
     const whole = { ...reads, approveAlways: { tool: "query", actions: ["sql-read:"] } };
     expect(approveAlwaysHint(pt, whole, "Theo")).toBe(
-      "Cobre só leituras de Consultar, nesta conexão, de agora em diante. O que muda dados continua pedindo. Para desfazer: Ferramentas e acesso, na página do Theo.",
+      "Cobre só leituras de Consultar, nesta conexão, de agora em diante. O que muda dados continua pedindo.",
     );
     expect(approveAlwaysHint(en, whole, "Ada")).toBe(
-      "Covers only reads by Query on this connection from now on. Anything that changes data still asks. To undo: Tools and access, on Ada's page.",
+      "Covers only reads by Query on this connection from now on. Anything that changes data still asks.",
     );
     expect(approvalRuleWords(pt, { tool: "query", action: "sql-read:", toolLabel: "Query" })).toBe("Leituras de Query");
+  });
+
+  test("in a card's ⋯: offered, or faint with why to who decides it, never hidden; nothing to who doesn't", async () => {
+    const pt = await translator("pt-BR");
+    expect(approveAlwaysEntry(pt, offered, "Ada")).toEqual({
+      label: "Aprovar sempre",
+      sub: "Cobre Comentar numa issue (GitHub), de agora em diante, com qualquer valor. Também aprova os pedidos que cobre e já esperam.",
+      offered: true,
+    });
+    // Offered, but the server would refuse this person (ADR 0273, addendum of 2026-12-16): faint, with why.
+    expect(approveAlwaysEntry(pt, { ...offered, approveAlwaysOff: "cover" }, "Ada")).toEqual({
+      label: "Aprovar sempre",
+      sub: "Cobrindo alguém, você aprova só desta vez.",
+      offered: false,
+    });
+    const always = { ...offered, approveAlways: null, approveAlwaysOff: "level" as const };
+    expect(approveAlwaysEntry(pt, always, "Ada")?.sub).toBe("Ada está em Sempre perguntar.");
+    // A server from before the reason: not offered reads as this time only.
+    expect(approveAlwaysEntry(pt, { ...offered, approveAlways: null }, "Ada")?.sub).toBe(
+      "Este pedido vale só desta vez.",
+    );
+    expect(approveAlwaysEntry(pt, { ...offered, canDecide: false }, "Ada")).toBeNull();
+    expect(approveAlwaysEntry(pt, { ...offered, status: "approved" }, "Ada")).toBeNull();
+  });
+
+  test("in a card of several's ⋯: an entry per kind and how many it approves now, faint with why if none", async () => {
+    const pt = await translator("pt-BR");
+    const goal = approval({
+      id: "g1",
+      tool: "goal_upsert",
+      scope: "",
+      title: "Goal upsert",
+      approveAlways: { tool: "goal_upsert", actions: [] },
+    });
+    const items = [{ ...offered, id: "c1" }, { ...offered, id: "c2" }, goal];
+    const title = (a: { id: string }) => a.id;
+    expect(approveAlwaysGroupEntries(pt, items, "Ada", title).map((e) => [e.label, e.sub, e.also, e.offered])).toEqual([
+      ["Aprovar sempre: c1", "Aprova os 2 e os próximos, com qualquer valor.", ["c2"], true],
+      ["Aprovar sempre: g1", "Aprova este e os próximos, com qualquer valor.", [], true],
+    ]);
+    // A kind offered to someone else is no entry: only what this person may keep.
+    const covering = [{ ...offered, id: "c1", approveAlwaysOff: "cover" as const }, goal];
+    expect(approveAlwaysGroupEntries(pt, covering, "Ada", title).map((e) => e.label)).toEqual(["Aprovar sempre: g1"]);
+    const mail = items.map((a) => ({ ...a, approveAlways: null, approveAlwaysOff: "mail" as const }));
+    expect(approveAlwaysGroupEntries(pt, mail, "Ada", title)).toMatchObject([
+      {
+        label: "Aprovar sempre",
+        sub: "E-mail pede o ok toda vez. Mude nas configurações da caixa, em Apps.",
+        offered: false,
+        approval: { id: "c1" },
+      },
+    ]);
+    expect(approveAlwaysGroupEntries(pt, [{ ...goal, canDecide: false }], "Ada", title)).toEqual([]);
   });
 
   test("its toast: it won't ask again, and where to undo it, in both languages", async () => {
@@ -169,7 +218,7 @@ describe("Aprovar sempre on the phone", () => {
     expect(approveAlwaysToast(pt, "Theo").subtitle).toBe("Para desfazer, abra o perfil dele, em Aprovado sempre.");
     expect(approveAlwaysToast(await translator("en"), "Ada")).toEqual({
       title: "Approved. Ada won't ask for this again.",
-      subtitle: "To undo it, open her profile, in Always approved.",
+      subtitle: "To undo it, go to Always approved on their profile.",
     });
   });
 
@@ -183,7 +232,7 @@ describe("Aprovar sempre on the phone", () => {
     };
     expect(approveAlwaysOffered(routine)).toBe(true);
     expect(approveAlwaysLabel(pt, routine)).toBe("Sempre nesta rotina");
-    expect(approveAlwaysHint(pt, routine, "Ada")).toContain("Para desfazer: configurações da rotina.");
+    expect(approveAlwaysHint(pt, routine, "Ada")).toContain("Fora desta rotina continua pedindo.");
     expect(approveAlwaysToast(pt, "Ada", "Resumo da semana")).toEqual({
       title: "Aprovado. Resumo da semana não pede mais para isso.",
       subtitle: "Para desfazer, vá nas configurações da rotina.",
@@ -222,12 +271,8 @@ describe("git requests on the phone", () => {
     );
     expect(approvalTitle(pt, push)).toBe("Enviar para ana/fix em acme/app (24 h, sem force push)");
     expect(approvalTitle(en, push)).toBe("Push to ana/fix in acme/app (24 h, no force push)");
-    expect(approveAlwaysHint(pt, push, "Ada")).toBe(
-      "Cobre enviar para ana/fix em acme/app, de agora em diante. Para desfazer: Ferramentas e acesso, na página da Ada.",
-    );
-    expect(approveAlwaysHint(en, push, "Theo")).toBe(
-      "Covers push to ana/fix in acme/app from now on. To undo: Tools and access, on Theo's page.",
-    );
+    expect(approveAlwaysHint(pt, push, "Ada")).toBe("Cobre enviar para ana/fix em acme/app, de agora em diante.");
+    expect(approveAlwaysHint(en, push, "Theo")).toBe("Covers push to ana/fix in acme/app from now on.");
     expect(approvalRuleWords(pt, rule)).toBe("enviar para ana/fix em acme/app");
     expect(approvalRuleWords(en, rule)).toBe("push to ana/fix in acme/app");
   });
@@ -249,28 +294,6 @@ describe("git requests on the phone", () => {
     ]);
     expect(approvalTable(remove, 3, () => "GitHub").at(-1)?.value).toBe(branches.join(", "));
   });
-
-  test("the profile lists what it runs without asking, × for its owner and whoever decides approvals", async () => {
-    // The screens are components the tests can't render: what they wire in, as text.
-    const screen = await Bun.file(
-      new URL("../../src/features/agents/AgentProfileScreen.tsx", import.meta.url).pathname,
-    ).text();
-    expect(screen).toContain(
-      '<AlwaysApproved agentId={id} name={name} mayRemove={mine || can(org, "approve_actions")} />',
-    );
-    expect(screen).toContain("const rules = useApprovalRules(orgId, agentId);");
-    expect(screen).toContain("const what = approvalRuleWords(t, rule);");
-    expect(screen).toContain("mayRemove ? (");
-    expect(screen).toContain("remove.mutate(rule.id, {");
-    const pt = await translator("pt-BR");
-    expect(pt("agentPage.access.always.title")).toBe("Aprovado sempre");
-    expect(pt("agentPage.access.always.remove", { what: approvalRuleWords(pt, rule) })).toBe(
-      "Voltar a pedir: enviar para ana/fix em acme/app",
-    );
-    expect((await translator("en"))("agentPage.access.always.removed", { name: "Ada" })).toBe(
-      "Ada will ask for this again.",
-    );
-  });
 });
 
 describe("missions", () => {
@@ -286,6 +309,19 @@ describe("missions", () => {
   test("the plan as cells (dropped left out, waiting moves)", () => {
     expect(trackCells(items)).toEqual(["done", "done", "run", "run", "todo"]);
     expect(planRows(items).map((i) => i.id)).toEqual(["1", "2", "3", "4", "6"]);
+  });
+
+  test("work can start before the first plan and dropped items do not leave a progress bar", () => {
+    const empty = mission({
+      id: "m",
+      runningTasks: 1,
+      plan: { version: 1, done: 0, total: 0, waiting: 0, doing: 0, items: [] },
+    });
+    expect(planProgress(empty)).toBeNull();
+    expect(missionTrack(empty)).toEqual([]);
+    const dropped = { ...empty, plan: { ...empty.plan, total: 1, items: items.filter((i) => i.status === "dropped") } };
+    expect(planProgress(dropped)).toBeNull();
+    expect(missionTrack(dropped)).toEqual([]);
   });
 
   test("progress from the items, or from the counts on older servers", () => {
@@ -356,6 +392,7 @@ describe("the exact request", () => {
   test("a tool run by name: its arguments in words, without the name; objects one level in", () => {
     const a = approval({
       id: "s",
+      tool: "sentry_execute_sentry_tool",
       connector: "custom:sentry",
       params: { name: "get_event_stacktrace", arguments: { issueId: "ACME-177", eventId: "abc" }, files: ["a"] },
     });
@@ -370,27 +407,6 @@ describe("the exact request", () => {
     expect(approvalTable(approval({ id: "l", params: { query: long } }), 6, undefined, true)).toEqual([
       { label: "Query", value: long },
     ]);
-  });
-
-  test("what the agent said before: its why, else the last turn", () => {
-    expect(approvalSaid(approval({ id: "a", why: " Os testes passaram. " }))).toBe("Os testes passaram.");
-    expect(
-      approvalSaid(
-        approval({
-          id: "b",
-          why: null,
-          trail: [
-            { text: "Primeiro", at: "2026-10-18T10:00:00Z" },
-            { text: "Por último", at: "2026-10-18T10:01:00Z" },
-          ],
-        }),
-      ),
-    ).toBe("Por último");
-    expect(approvalSaid(approval({ id: "c", why: null }))).toBeNull();
-    expect(approvalSaid(approval({ id: "d", why: "Os **testes** passaram." }))).toBe("Os testes passaram.");
-    expect(
-      approvalSaid(approval({ id: "e", why: null, trail: [{ text: "`deploy` feito", at: "2026-10-18T10:01:00Z" }] })),
-    ).toBe("deploy feito");
   });
 });
 
@@ -423,14 +439,6 @@ describe("several requests on one card", () => {
     expect(asOfNow(goal("late", { expiresAt: at(-1) }), now).status).toBe("expired");
     expect(cardDeadline(items)).toBe(at(20));
     expect(cardDeadline([goal("done", { status: "refused" })])).toBeNull();
-    // A request's own why and origin show where they differ from the card's lead.
-    const lead = goal("g1", { why: "Pedido do time" });
-    expect(itemOwnWords(goal("g22", { why: "Pedido do time" }), lead)).toEqual({ why: null, origin: null });
-    expect(itemOwnWords(goal("g22", { why: "Branch velha" }), lead).why).toBe("Branch velha");
-    expect(itemOwnWords(goal("g22", { origin: { kind: "unattended" } }), lead).origin?.key).toBe(
-      "approval.originShort.unattended",
-    );
-    expect(itemOwnWords(lead, lead)).toEqual({ why: null, origin: null });
     // "Aprovar sempre": once per kind, on the first request offering it.
     const kind = { tool: "goal_upsert", actions: [] };
     const other = { tool: "branch_delete", actions: [] };
@@ -449,20 +457,29 @@ describe("several requests on one card", () => {
     ]);
   });
 
-  test("a card's line: an approved action waits for what was asked before it, and runs from when that settled", () => {
-    // Run r1 asked g1, run r2 asked g22 later on the same card.
+  test("a card's line: an approved action waits for what its run was told already waited, and runs from when that settled", () => {
+    // Run r1 asked g1; run r2, started while it waited and told so, asked g22 later.
     const r1 = goal("g1", { runId: "r1" });
-    const r2 = goal("g22", { runId: "r2", status: "approved", decidedAt: at(-1) });
+    const r2 = goal("g22", { runId: "r2", status: "approved", decidedAt: at(-1), afterIds: ["g1"] });
     // Approved first, while the one asked before it still waits: in line behind it.
-    let line = approvalLine([r1, r2]);
+    let line = approvalLine([r1, r2], undefined, now);
     expect(line.get("g22")).toMatchObject({ position: 2, count: 2, waitsOnAt: 1, freeSince: null });
     expect(line.get("g22")?.waitsOn?.id).toBe("g1");
     expect(line.get("g1")).toMatchObject({ position: 1, waitsOn: null });
+    // Not told about it: another conversation's request holds nothing.
+    const untold = { ...r2, afterIds: [] };
+    expect(approvalLine([r1, untold], undefined, now).get("g22")?.waitsOn).toBeNull();
+    // Waiting for a person longer than the hold limit: it holds nothing any more.
+    expect(approvalLine([r1, r2], undefined, now + STALE_HOLD_MS).get("g22")?.waitsOn).toBeNull();
+    // On another card, found among the requests at hand.
+    const elsewhere = { ...r1, messageId: "card-2" };
+    line = approvalLine([r2], [elsewhere, r2], now);
+    expect(line.get("g22")).toMatchObject({ waitsOn: { id: "g1" }, waitsOnAt: null });
     // The earlier one approved, or claimed by its run, but with no result yet: still before it.
     const approved = goal("g1", { runId: "r1", status: "approved", decidedAt: at(-30) });
-    expect(approvalLine([approved, r2]).get("g22")?.waitsOn?.id).toBe("g1");
+    expect(approvalLine([approved, r2], undefined, now).get("g22")?.waitsOn?.id).toBe("g1");
     const claimed = goal("g1", { runId: "r1", status: "approved", decidedAt: at(-0.5), executedAt: at(-0.4) });
-    expect(approvalLine([claimed, r2]).get("g22")?.waitsOn?.id).toBe("g1");
+    expect(approvalLine([claimed, r2], undefined, now).get("g22")?.waitsOn?.id).toBe("g1");
     // Done: free since it ran.
     const ran = goal("g1", {
       runId: "r1",
@@ -471,27 +488,22 @@ describe("several requests on one card", () => {
       executedAt: at(-0.2),
       result: { ok: true, text: "ok" },
     });
-    line = approvalLine([ran, r2]);
+    line = approvalLine([ran, r2], undefined, now);
     expect(line.get("g22")).toMatchObject({ waitsOn: null, freeSince: at(-0.2) });
     // Its own run's other request, wherever it sits, holds it too: the run goes on once all of its are decided.
     const sibling = goal("g333", { runId: "r2" });
-    expect(approvalLine([ran, r2, sibling]).get("g22")).toMatchObject({ waitsOn: { id: "g333" }, waitsOnAt: 3 });
-    // Held by both, it names the first in the line.
-    expect(approvalLine([r1, r2, sibling]).get("g22")?.waitsOn?.id).toBe("g1");
-    // Interleaved runs: a run's place is its earliest action still to do, so r1's later one goes with its first.
-    const a1 = goal("g1", { runId: "r1", status: "approved", decidedAt: at(-1) });
-    const a3 = goal("g333", { runId: "r1", status: "approved", decidedAt: at(-1) });
-    line = approvalLine([a1, r2, a3]);
-    expect(line.get("g333")?.waitsOn).toBeNull();
-    expect(line.get("g22")?.waitsOn?.id).toBe("g1");
+    expect(approvalLine([ran, r2, sibling], undefined, now).get("g22")).toMatchObject({
+      waitsOn: { id: "g333" },
+      waitsOnAt: 3,
+    });
     // Approved ahead and a mission's requests stand outside the line.
     const ahead = goal("g1", { runId: "r1", runAt: at(120) });
-    expect(approvalLine([ahead, r2]).get("g22")?.waitsOn).toBeNull();
+    expect(approvalLine([ahead, r2], undefined, now).get("g22")?.waitsOn).toBeNull();
     const mission = goal("g1", { runId: null });
-    expect(approvalLine([mission, r2]).get("g22")?.waitsOn).toBeNull();
+    expect(approvalLine([mission, r2], undefined, now).get("g22")?.waitsOn).toBeNull();
   });
 
-  test("waiting requests of one kind in a row come together as one run, and Aprovar sempre takes the run's like ones", () => {
+  test("Aprovar sempre on a card takes the like requests waiting beside it, never another connection's", () => {
     const sql = { tool: "supabase_execute_sql", title: "Executar sql" };
     const reads = { tool: "supabase_execute_sql", actions: ["sql-read:project_id=p1"] };
     const items = [
@@ -499,27 +511,7 @@ describe("several requests on one card", () => {
       goal("s22", { ...sql, approveAlways: reads }),
       goal("s333", { ...sql, approveAlways: null }),
       goal("m4444"),
-      goal("s55555", { ...sql, status: "approved" }),
-      goal("s666666", sql),
-      goal("s7777777", { ...sql, agentId: "a2" }),
     ];
-    // A decided one, another tool, another agent or another "Aprovar sempre" kind (the write among reads) ends the run.
-    expect(approvalRuns(items).map((run) => run.map((a) => a.id))).toEqual([
-      ["s1", "s22"],
-      ["s333"],
-      ["m4444"],
-      ["s55555"],
-      ["s666666"],
-      ["s7777777"],
-    ]);
-    expect(approvalRuns([])).toEqual([]);
-    // Only one of a run this person may decide: no "Aprovar todos" for one, each stands alone.
-    expect(
-      approvalRuns([goal("s1", sql), goal("s22", { ...sql, canDecide: false })]).map((run) => run.map((a) => a.id)),
-    ).toEqual([["s1"], ["s22"]]);
-    expect(
-      approvalRuns([goal("s1", { ...sql, canDecide: false }), goal("s22", { ...sql, canDecide: false })]),
-    ).toHaveLength(1);
     // The write among the reads keeps asking; so do one this person can't decide and the same server tool on another
     // connection (another agent tool name: the rule is per connection).
     const card = [
@@ -529,73 +521,28 @@ describe("several requests on one card", () => {
     ];
     expect(approveAlwaysAlso(card, card[0] ?? goal("x"))).toEqual(["s22"]);
     expect(approveAlwaysAlso(card, card[2] ?? goal("x"))).toEqual([]);
-    // A run keeps its key while its requests are decided one by one, so it stays unfolded.
-    const three = [goal("t1", sql), goal("t22", sql), goal("t333", sql)];
-    const [kind] = runKeys(approvalRuns(three));
-    expect(kind).not.toBe("t1");
-    expect(runKeys(approvalRuns([goal("t1", { ...sql, status: "approved" }), ...three.slice(1)]))).toEqual([
-      "t1",
-      kind,
-    ]);
-  });
-
-  test("its words in both languages", async () => {
-    const pt = await translator("pt-BR");
-    const en = await translator("en");
-    expect(pt("approval.all.approve")).toBe("Aprovar tudo");
-    expect(en("approval.all.approve")).toBe("Approve all");
-    expect(pt("approval.all.refuse")).toBe("Agora não para todos");
-    expect(en("approval.all.refuse")).toBe("Not now for all");
-    expect(pt("approval.askMany", { count: 4 })).toBe("Preciso do seu ok para seguir com estes 4:");
-    expect(en("approval.askMany", { count: 4 })).toBe("I need your OK for these 4 to go on:");
-    expect(pt("approval.all.partial", { mine: 3, count: 4, who: "Bia" })).toBe(
-      "Você pode decidir 3 de 4: Aprovar tudo vale só para esses. Os outros esperam Bia.",
-    );
-    expect(en("approval.all.partial", { mine: 3, count: 4, who: "Bia" })).toBe(
-      "You can decide 3 of 4: Approve all covers only those. The rest wait for Bia.",
-    );
   });
 });
 
-describe("a request's sheet on the phone", () => {
-  const read = (path: string) => readFileSync(join(import.meta.dir, "../../src/features", path), "utf8");
+describe("hold to approve inside a message", () => {
+  const root = join(import.meta.dir, "../../../..");
+  const read = (path: string) => readFileSync(join(root, path), "utf8");
 
-  test("whether it can be undone is a chip after the title, not a line in the foot; what it touches stays there", () => {
-    const sheet = read("approvals/ApprovalSheet.tsx");
-    const who = sheet.slice(sheet.indexOf("const who = ("), sheet.indexOf("body = refusing"));
-    // The title, then the chip on its last line while it fits (a wrapping line), never cut.
-    expect(who.indexOf("<ApprovalUndoChip approval={a} />")).toBeGreaterThan(who.indexOf("approvalTitleText(t, a)"));
-    expect(who).not.toContain("numberOfLines");
-    expect(sheet).toContain('titleLine: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 8');
-    // Where and the fuse go under the face and the title at the sheet's width: never a column beside them.
-    expect(who.indexOf("<View style={styles.whereRow}>")).toBeGreaterThan(who.indexOf("</View>\n        </View>"));
-    expect(sheet).toContain(".filter((tr) => tr !== undo)");
-    const parts = read("approvals/parts.tsx");
-    expect(parts).toContain("const { undo } = approvalEffects(a);");
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: the component's own template, read as source text
-    expect(parts).toContain("label={t(`mobile.approval.trait.${undo}`)}");
-  });
-
-  test("Aprovar sempre's switch says what it covers behind its ⓘ: no paragraph under it, the sheet ends on its buttons", () => {
-    const sheet = read("approvals/ApprovalSheet.tsx");
-    const next = sheet.slice(sheet.indexOf('t("mobile.approval.sheet.nextTime")'), sheet.indexOf("{pending ? ("));
-    expect(next).toContain("toggle={always}");
-    expect(next).toContain('text: approveAlwaysHint(t, a, name || t("channel.unknownAgent"))');
-    expect(next).not.toContain("GroupedFooter");
-  });
-
-  test("the undo trait it shows: a merge can be undone, a delete can't, and the foot keeps what it touches", () => {
-    const merge = approval({ id: "m" });
-    expect(approvalEffects(merge).undo).toBe("reversible");
-    const drop = approval({ id: "d", tool: "github_delete_branch", scope: "github:refs.delete" });
-    expect(approvalEffects(drop).undo).toBe("irreversible");
-    const deploy = approval({ id: "p", tool: "vercel_deploy", scope: "vercel:deploy" });
-    expect(approvalTraits(deploy).filter((tr) => tr !== approvalEffects(deploy).undo)).toEqual(["production"]);
-  });
-
-  test("an approval's values in the card draw their code as code", () => {
-    const parts = read("approvals/parts.tsx");
-    const details = parts.slice(parts.indexOf("export function ApprovalDetails("));
-    expect(details).toContain("<Spans inline={parseInline(r.value)} />");
+  test("on iOS the message's menu doesn't start on a hold of its own, so the hold fills instead of opening the menu", () => {
+    const hold = read("apps/mobile/src/ui/HoldButton.tsx");
+    expect(hold).toContain('export const OWN_HOLD = "own-hold";');
+    expect(hold).toContain("testID={OWN_HOLD}");
+    // The menu's view returns no menu for such a hold, and gives a press's touches up only once the system has taken
+    // the press for the menu: given up when it asks for one, a tap a little slower than most opened nothing.
+    const patch = read("patches/expo-router@58.0.23.patch");
+    expect(patch).toContain('current.accessibilityIdentifier == "own-hold"');
+    expect(patch).toMatch(/\+\s+if startsOnOwnHold\(interaction, at: location\) \{\n\+\s+return nil\n\+\s+\}/);
+    expect(patch).toMatch(/\n-\s+cancelReactNativeTouches\(\)\n/);
+    expect(patch).toMatch(/\+\s+isPressMenus = true\n\+\s+cancelReactNativeTouches\(\)/);
+    expect(JSON.parse(read("package.json")).patchedDependencies["expo-router@58.0.23"]).toBe(
+      "patches/expo-router@58.0.23.patch",
+    );
+    // The version patched is the one installed: a newer expo-router has to carry the patch over.
+    expect(read("bun.lock")).toContain('"expo-router": ["expo-router@58.0.23"');
   });
 });

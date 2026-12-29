@@ -10,6 +10,7 @@ import type {
   NoticePrefs,
   NotificationCounts,
   NotificationFilter,
+  TalkAsk,
 } from "@agenteschat/client";
 import { compareNotifications, matchesFilter, NOTIFICATION_FILTERS } from "@agenteschat/client/lib/notifications";
 import { MockNotFoundError } from "./context";
@@ -18,13 +19,22 @@ export interface FakeInbox {
   items: AppNotification[];
   /** The person's choices (`/notification-prefs`); the server's defaults when absent. */
   prefs?: NoticePrefs;
+  /** "Pedir para falar" asks (`…/talk-asks`), as the server lists them to the person. */
+  talkAsks?: TalkAsk[];
+  /** What a new ask takes from the workspace: its message's conversation, who asks and whom it goes to. */
+  newTalkAsk?: (input: {
+    messageId: string;
+    agentId: string;
+  }) => Pick<TalkAsk, "channelId" | "requesterUserId" | "sentTo">;
 }
 
 const DEFAULT_PREFS: NoticePrefs = {
   categories: [
     { id: "waiting", on: true },
+    { id: "waitingEmail", on: true },
     { id: "replies", on: true },
     { id: "mentions", on: true },
+    { id: "agentMentions", on: true },
     { id: "threads", on: false },
     { id: "tasks", on: false },
     { id: "routines", on: true },
@@ -158,6 +168,34 @@ export function createFakeNotifications(
     askAdmins: async (orgId, ask) => {
       log("notifications.askAdmins", orgId, ask);
       return { sent: 1 };
+    },
+    talkAsks: async (orgId, channelId) => {
+      log("notifications.talkAsks", orgId, channelId);
+      return { asks: inbox.talkAsks?.filter((a) => a.channelId === channelId) ?? [] };
+    },
+    askToTalk: async (orgId, input) => {
+      log("notifications.askToTalk", orgId, input);
+      const ask: TalkAsk = {
+        id: `ask-${input.messageId}-${input.agentId}`,
+        ...input,
+        channelId: "",
+        requesterUserId: "",
+        sentTo: [],
+        ...inbox.newTalkAsk?.(input),
+        status: "pending",
+        decidedByUserId: null,
+        canDecide: false,
+        createdAt: new Date().toISOString(),
+      };
+      inbox.talkAsks = [...(inbox.talkAsks ?? []), ask];
+      return ask;
+    },
+    decideTalkAsk: async (orgId, askId, decision) => {
+      log("notifications.decideTalkAsk", orgId, askId, decision);
+      const ask = inbox.talkAsks?.find((a) => a.id === askId);
+      if (!ask) throw new MockNotFoundError("Ask not found");
+      ask.status = decision;
+      return { ...ask, canDecide: false };
     },
   };
 }

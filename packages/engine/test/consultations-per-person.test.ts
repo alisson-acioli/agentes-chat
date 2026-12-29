@@ -21,6 +21,7 @@ async function addInfra() {
       role: "Infrastructure",
       instructions: "You run the servers.",
       credentialId: f.credential.id,
+      audienceMode: "everyone",
     },
     { model: "claude-sonnet-5-5" },
   );
@@ -108,7 +109,7 @@ describe("tell_agent", () => {
         .where(sql`${schema.messages.meta} ? 'agentNote'`);
 
     expect(await invoke(ctx, "tell_agent", { agent: "@infra", message: "Deploy finished on staging." })).toMatchObject({
-      output: { content: expect.stringContaining("Handed to @infra; it's on it, and the people here can see that.") },
+      output: { content: expect.stringContaining("Handed to @infra; it's on it") },
     });
     const again = await invoke(ctx, "tell_agent", { agent: "@infra", message: "deploy  finished on Staging!" });
     expect(again).toMatchObject({

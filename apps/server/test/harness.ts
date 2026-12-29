@@ -11,6 +11,7 @@ import {
   createMemoryPubSub,
   createMemoryRateLimiter,
   createPostgresSearchResolver,
+  createProductAnalyticsSender,
   type DatabaseDriver,
   type ErrorReporter,
   type GifProvider,
@@ -20,12 +21,14 @@ import {
   noPlatformCredentials,
   type S3Fetch,
   TURNSTILE_SCRIPT_URL,
+  type VoiceService,
   type WebPushSender,
 } from "@agenteschat/adapters";
-import { testConfig } from "@agenteschat/config";
+import { productAnalyticsOf, testConfig } from "@agenteschat/config";
 import { eq, isNotNull, like, rowsOf, schema, sql, tracingLogger } from "@agenteschat/db";
 import { createTestDatabase } from "@agenteschat/db/testing";
 import {
+  CHANNEL_JOINED_JOB,
   createFakeJudge,
   createFakeScheduleReader,
   createGifKey,
@@ -34,6 +37,7 @@ import {
   type EmailArt,
   type FakeScheduleAnswers,
   type FetchAppDocument,
+  type IntentWriter,
   type McpConnect,
   type ResolveHost,
   type ToolSource,
@@ -45,9 +49,11 @@ import { type AppleTokenRevoker, createAuth } from "../src/auth";
 import { buildEngine } from "../src/engine";
 import { createHumanCheck } from "../src/http/human-check";
 import { createLogger } from "../src/logger";
+import { createLiveSockets } from "../src/realtime/live";
 import { createMachineSockets } from "../src/realtime/machines";
 import { createStreamSockets } from "../src/realtime/streams";
 import { createRealtime, type SocketData } from "../src/realtime/ws";
+import type { AppDeps } from "../src/routes/app/context";
 
 export const ORIGIN = "http://localhost:3000";
 
@@ -80,8 +86,13 @@ export async function createTestServer(
     resolveHost?: ResolveHost;
     /** Fake GitHub (git smart HTTP and REST) for the git proxy. */
     github?: { gitUrl: string; apiUrl: string; fetch: typeof fetch };
-    /** Answers of the fake judge (judge.ts). Default: every Noul 0, but an agent's mention needs nothing. */
-    judge?: Parameters<typeof createFakeJudge>[0];
+    /** The working line's first words at a run's start (`intent-line.ts`). Default: none. */
+    intents?: IntentWriter;
+    /**
+     * Answers of the fake judge (judge.ts). Default: every Noul 0, but an agent's mention needs nothing. Null: the
+     * server's own judge (Jev through `jevFetch`).
+     */
+    judge?: Parameters<typeof createFakeJudge>[0] | null;
     /** The fake schedule reader's table (phrase → answer), on top of `TEST_SCHEDULES`. */
     schedules?: FakeScheduleAnswers;
     /** Fake Apple token revocation (account deletion). */
@@ -123,9 +134,26 @@ export async function createTestServer(
      * password reset). Flipping `t.email.delivers` later reaches only the routes that read it on each request.
      */
     emailDelivers?: boolean;
+    /**
+     * `true`: new accounts keep the address they signed up with unconfirmed, as until its link is opened. By default a
+     * test's accounts start confirmed: on a server that sends email, one never confirmed makes no workspace (ADR 0006,
+     * addendum 2026-11-22), and most tests are about what comes after.
+     */
+    unconfirmedSignUps?: boolean;
+    /** The built web app to serve, as `WEB_DIR` does (`scripts/geometry/shifts.ts` opens it in Chrome). */
+    webDir?: string;
+    /** Whether the process counts as overloaded (`watchLoad`); absent = never. */
+    overloaded?: () => string | null;
+    /** The apps' reads worked on at once (`readsInLine`); absent: no line. */
+    readsAtOnce?: number;
+    /** Product analytics' collector (`ANALYTICS_API_URL` in `env`): a fake fetch; absent = every call fails. */
+    analyticsFetch?: typeof fetch;
+    /** The voice service for calls (ADR 0298), as `createFakeVoiceService`; absent = no calls. */
+    voice?: VoiceService;
   } = {},
 ) {
   const { db, close } = await createTestDatabase();
+  if (!options.unconfirmedSignUps) for (const statement of CONFIRMED_SIGN_UPS) await db.execute(sql.raw(statement));
   const config = testConfig({
     PUBLIC_URL: ORIGIN,
     AGENT_MAX_OUTPUT_TOKENS: "1000",
@@ -156,7 +184,6 @@ export async function createTestServer(
     presence: createMemoryPresence(),
     rateLimiter: createMemoryRateLimiter(),
     keyWrapper,
-    legacyKeyWrappers: [],
     platformCredentials: noPlatformCredentials,
     email,
     platformBlobs,
@@ -166,6 +193,14 @@ export async function createTestServer(
     databases: options.databases ?? null,
     humanCheck: options.humanCheck ?? null,
     gifs,
+    voice: options.voice ?? null,
+    productAnalytics: createProductAnalyticsSender(
+      productAnalyticsOf(config),
+      options.analyticsFetch ??
+        ((async () => {
+          throw new Error("no network in tests");
+        }) as unknown as typeof fetch),
+    ),
   };
   const provider = createFakeProvider(options.reply);
   const embeddings = createFakeEmbeddings();
@@ -183,8 +218,9 @@ export async function createTestServer(
     speechFetch: options.speechFetch,
     resolveHost: options.resolveHost,
     github: options.github,
-    judge: createFakeJudge(options.judge),
+    judge: options.judge === null ? undefined : createFakeJudge(options.judge),
     schedules: createFakeScheduleReader({ ...TEST_SCHEDULES, ...options.schedules }),
+    intents: options.intents ?? null,
     toolsOnDemand: false,
     emailArt: options.emailArt,
     jevFetch: options.jevFetch,
@@ -204,42 +240,63 @@ export async function createTestServer(
     humanCheck: adapters.humanCheck,
     pubsub: adapters.pubsub,
   });
+  const services: AppDeps = {
+    db,
+    auth,
+    config,
+    adapters,
+    extras: {
+      http: options.http,
+      mcpConnect: options.mcpConnect,
+      resolveHost: options.resolveHost,
+      embed: engine.gateway.embed,
+      storage: engine.storage,
+      artifacts: engine.artifacts,
+      context: engine.context,
+      sandbox: engine.sandbox,
+      gitProxy: engine.gitProxy,
+      desktopFetch: options.desktopFetch,
+      browserLive: engine.browserLive,
+      // Read at each call, so a test can spy on it.
+      warmWhileTyping: (where) => engine.warmWhileTyping(where),
+      router: engine.router,
+      streams: engine.streams,
+      jevKey: engine.jevKey,
+      gifKey,
+      githubApp: engine.githubApp,
+      speech: engine.speech,
+      speechLocal: engine.speechLocal,
+      voice: engine.voice,
+      calls: engine.calls,
+      live: engine.live,
+      liveDeps: engine.liveDeps,
+    },
+    log,
+  };
   const app = createApp({
     edition: "selfhost",
     version: "test",
     modules: [],
     pingDatabase: async () => {},
+    overloaded: options.overloaded,
+    readsAtOnce: options.readsAtOnce,
     appsFetchDocument:
       options.appsFetchDocument ??
       (async () => {
         throw new Error("no network in tests");
       }),
-    services: {
-      db,
-      auth,
-      config,
-      adapters,
-      extras: {
-        http: options.http,
-        mcpConnect: options.mcpConnect,
-        resolveHost: options.resolveHost,
-        embed: engine.gateway.embed,
-        storage: engine.storage,
-        artifacts: engine.artifacts,
-        context: engine.context,
-        sandbox: engine.sandbox,
-        gitProxy: engine.gitProxy,
-        desktopFetch: options.desktopFetch,
-        browserLive: engine.browserLive,
-        router: engine.router,
-        streams: engine.streams,
-        jevKey: engine.jevKey,
-        gifKey,
-        githubApp: engine.githubApp,
-        speech: engine.speech,
-        voice: engine.voice,
-      },
-    },
+    services,
+    log,
+    webDir: options.webDir,
+  });
+  const live = createLiveSockets({
+    db,
+    auth,
+    config,
+    pubsub: adapters.pubsub,
+    rateLimiter: adapters.rateLimiter,
+    docs: engine.live,
+    artifacts: engine.artifacts,
     log,
   });
   const realtime = createRealtime({
@@ -251,12 +308,19 @@ export async function createTestServer(
     machines: createMachineSockets(engine.machineHub),
     browserLive: engine.browserLive,
     streams: createStreamSockets({ db, auth, config, broker: engine.streams }),
+    live,
+    overloaded: options.overloaded,
+    // Read at each frame, so a test can spy on it.
+    onTyping: (where) => engine.warmWhileTyping(where),
+    onIntent: (signal, where) => engine.noteWakeIntent(signal, where),
   });
   return {
     db,
     close: async () => {
       await engine.machineHub.stop();
       engine.streams.stop();
+      live.stop();
+      await engine.live.stop();
       await close();
     },
     config,
@@ -272,8 +336,12 @@ export async function createTestServer(
     gifKey,
     app,
     auth,
+    /** What the routes get, for an app served apart (the chat surface bridge). */
+    services,
     realtime,
-    drain: () => drainOutbox(db, handlers),
+    // A join's line comes 5 s of real time later: a test that runs that long on a busy runner would find it among its
+    // messages, so no test here meets it (its own are in the engine's channel-joined.test.ts).
+    drain: () => drainOutbox(db, { ...handlers, [CHANNEL_JOINED_JOB]: async () => {} }),
   };
 }
 
@@ -282,9 +350,15 @@ export type TestServer = Awaited<ReturnType<typeof createTestServer>>;
 /**
  * How the database would run the last statement `read` made on `table`, with its values written in. Nothing in a
  * test is big enough for the planner to prefer an index on its own, so reading a table whole is off, and whatever
- * else `off` names.
+ * else `off` names. `generic`: the plan for any values, as a prepared statement may be run with (its values unread).
  */
-export async function planOfLast(t: TestServer, table: string, read: () => Promise<unknown>, off: string[] = []) {
+export async function planOfLast(
+  t: TestServer,
+  table: string,
+  read: () => Promise<unknown>,
+  off: string[] = [],
+  generic = false,
+) {
   const seen: [string, unknown[]][] = [];
   const counts = tracingLogger.logQuery;
   tracingLogger.logQuery = (query = "", params: unknown[] = []) => {
@@ -297,12 +371,23 @@ export async function planOfLast(t: TestServer, table: string, read: () => Promi
     tracingLogger.logQuery = counts;
   }
   const [statement = "", params = []] = seen.filter(([query]) => query.includes(`from "${table}"`)).at(-1) ?? [];
-  const written = statement.replace(/\$(\d+)/g, (_, n) => `'${params[Number(n) - 1]}'`);
+  const values = params.map((v) => `'${v}'`);
+  const written = statement.replace(/\$(\d+)/g, (_, n) => values[Number(n) - 1] ?? "");
   return t.db.transaction(async (tx) => {
     for (const setting of ["enable_seqscan", ...off]) await tx.execute(sql.raw(`set local ${setting} = off`));
-    return rowsOf<{ "QUERY PLAN": string }>(await tx.execute(sql.raw(`explain (costs off) ${written}`)))
-      .map((row) => row["QUERY PLAN"])
-      .join("\n");
+    let explain = written;
+    if (generic) {
+      await tx.execute(sql.raw("set local plan_cache_mode = force_generic_plan"));
+      await tx.execute(sql.raw(`prepare plan_of_last as ${statement}`));
+      explain = `execute plan_of_last(${values.join(", ")})`;
+    }
+    try {
+      return rowsOf<{ "QUERY PLAN": string }>(await tx.execute(sql.raw(`explain (costs off) ${explain}`)))
+        .map((row) => row["QUERY PLAN"])
+        .join("\n");
+    } finally {
+      if (generic) await tx.execute(sql.raw("deallocate plan_of_last"));
+    }
   });
 }
 
@@ -331,7 +416,13 @@ export async function upgradeStatus(url: string, headers: Record<string, string>
 }
 
 /** Minimal browser over `app.request`: keeps cookies and sends our Origin. */
-export function browser(t: TestServer) {
+/** Every new account starts with its address confirmed (`unconfirmedSignUps`). */
+const CONFIRMED_SIGN_UPS = [
+  "create function test_confirmed_sign_up() returns trigger language plpgsql as $$ begin new.email_verified := true; return new; end $$",
+  "create trigger test_confirmed_sign_up before insert on users for each row execute function test_confirmed_sign_up()",
+];
+
+export function browser(t: TestServer, origin = ORIGIN) {
   let cookie = "";
   const request = async (
     path: string,
@@ -347,7 +438,7 @@ export function browser(t: TestServer) {
     // The tests' people read Portuguese, as before English became the default (a browser that says none reads English).
     if (!headers.has("accept-language")) headers.set("accept-language", "pt-BR");
     if (cookie) headers.set("cookie", cookie);
-    if (init.origin !== null) headers.set("origin", init.origin ?? ORIGIN);
+    if (init.origin !== null) headers.set("origin", init.origin ?? origin);
     if (init.json !== undefined) headers.set("content-type", "application/json");
     const res = await t.app.request(path, {
       method: init.method ?? (init.json !== undefined ? "POST" : "GET"),
@@ -505,6 +596,11 @@ export async function deletionsDue(t: TestServer) {
   await t.drain();
 }
 
+/** The account at `email` as it is until its link is opened: the address never confirmed (`unconfirmedSignUps`). */
+export async function unconfirm(t: TestServer, email: string) {
+  await t.db.update(schema.users).set({ emailVerified: false }).where(eq(schema.users.email, email));
+}
+
 export async function signUp(b: Browser, email: string) {
   const res = await b("/api/auth/sign-up/email", {
     json: { email, password: "correct horse battery", name: email.split("@")[0] },
@@ -523,7 +619,7 @@ export async function joinByInvitation(
   admin: Browser,
   orgId: string,
   email: string,
-  options: { role?: "member" | "admin"; as?: Browser } = {},
+  options: { role?: "member" | "admin"; as?: Browser; origin?: string } = {},
 ) {
   // `admin`: invited with the workspace's role that holds `administrator` (its "Admin", ADR 0085).
   let roleIds: string[] = [];
@@ -540,7 +636,7 @@ export async function joinByInvitation(
   });
   if (invited.status !== 201) throw new Error(`invite failed: ${invited.status} ${await invited.text()}`);
   const token = ((await invited.json()) as { url: string }).url.split("/invite/")[1] ?? "";
-  const b = options.as ?? browser(t);
+  const b = options.as ?? browser(t, options.origin);
   if (!options.as) await signUp(b, email);
   const accepted = await b(`/api/app/invitations/${token}/accept`, { json: {} });
   if (accepted.status !== 200) throw new Error(`accept failed: ${accepted.status} ${await accepted.text()}`);
@@ -577,7 +673,7 @@ export async function pairComputer(
   return (await token.json()) as { machineId: string; token: string; name: string; org: { id: string; name: string } };
 }
 
-/** Owner with an organization, a credential and an agent `@dev` in #general (a fixed model, not Automático). */
+/** Owner with an organization, a credential and an agent `@dev` in #general that answers everyone (a fixed model). */
 export async function seedOrg(b: Browser) {
   const created = (await (
     await b("/api/app/organizations", { json: { name: "Acme", context: "Acme builds rockets." } })
@@ -586,6 +682,8 @@ export async function seedOrg(b: Browser) {
     generalChannelId: string;
   };
   const orgId = created.organization.id;
+  // The tests' workspace asks for what is risky, as every workspace from before new ones started at `never` does.
+  await b(`/api/app/organizations/${orgId}/approvals-level`, { method: "PUT", json: { level: "risky" } });
   const credential = (await (
     await b(`/api/app/organizations/${orgId}/credentials`, {
       json: { provider: "anthropic", label: "main", apiKey: "sk-ant-api-secret-9876" },
@@ -599,6 +697,7 @@ export async function seedOrg(b: Browser) {
         model: "claude-sonnet-5-5",
         credentialId: credential.id,
         monthlyBudgetUsd: 50,
+        audience: { mode: "everyone", userIds: [], consultable: true },
       },
     })
   ).json()) as { id: string };

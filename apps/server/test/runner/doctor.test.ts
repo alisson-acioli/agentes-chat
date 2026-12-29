@@ -1,9 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { cpuName } from "@agenteschat/adapters/host-stats";
+import { CHROME_LINUX_COMMAND } from "@agenteschat/adapters/machine-protocol";
 import { createTerm } from "@agenteschat/setup/src/term";
-import { connections, cpuName, type DoctorPhone, type DoctorSources, runDoctor } from "../../runner/doctor";
+import { connections, type DoctorPhone, type DoctorSources, runDoctor, withUnopened } from "../../runner/doctor";
 import { acquireLock } from "../../runner/lock";
+import { keepAfterLogout, lingerOn, systemdUnitPath, userUnitLinger } from "../../runner/service";
 import { removeDirs, tempDir } from "./helpers";
 
 const dirs: string[] = [];
@@ -93,6 +96,30 @@ test("doctor: this Mac, its apps, toolchains and phones, the fix for what needs 
   expect(lines.at(-1)).toBe("1 thing needs you");
 });
 
+test("doctor: a Claude Code or Codex that is installed but doesn't start needs the person", async () => {
+  const claude = { version: "2.1.4 (Claude Code)", loggedIn: true };
+  const broken = { codex: "/opt/homebrew/bin/codex: Bad CPU type in executable" };
+  const r = await doctor(mac({ apps: async () => ({ claude, broken }) }, [[PIXEL]]));
+  expect(r.code).toBe(1);
+  expect(r.text).toContain("■  Codex is installed but doesn't start\n   Install Codex again.\n");
+  expect(r.text).toContain(broken.codex);
+  expect(r.text.trimEnd().split("\n").at(-1)).toBe("1 thing needs you");
+  expect(r.text).not.toContain("Every check passed");
+});
+
+test("doctor: a file that is there and gave no version is broken; what is absent, or answered, isn't", () => {
+  const files = { claude: "/usr/local/bin/claude", codex: null };
+  const fileOf = (name: "claude" | "codex") => files[name];
+  expect(withUnopened({}, fileOf)).toEqual({
+    broken: { claude: "/usr/local/bin/claude --version gave no version" },
+  });
+  const works = { claude: { version: "2.1.4" } };
+  expect(withUnopened(works, fileOf)).toBe(works);
+  // The look's own reason says more.
+  const known = { broken: { claude: "exit 1: missing library" } };
+  expect(withUnopened(known, fileOf)).toEqual(known);
+});
+
 test("doctor --wait: says what it waits for, shows the fix landing, and ends by itself", async () => {
   const fixed = { ...IPHONE, state: "ready" as const, reason: undefined };
   const r = await doctor(
@@ -155,7 +182,7 @@ test("doctor: a connection that isn't running says how to start it; Linux shows 
   );
   expect(r.text).toContain("https://app.example.com · each agent works here as a user of its own");
   expect(r.text).toContain(
-    "○  No agent apps here (Claude Code, Codex, Cursor, OpenCode, Grok Build, Antigravity CLI (Gemini))\n",
+    "○  No agent apps here (Claude Code, Codex, Cursor, OpenCode, Grok Build, Antigravity CLI (Gemini), Devin CLI)\n",
   );
   expect(r.text).toContain("○  Not found: JDK, Android SDK, adb, Maestro, scrcpy, Node\n");
 
@@ -238,3 +265,57 @@ test("agentes-runner doctor --json on a computer never connected: exit 1, and th
   expect(out.ok).toBe(false);
   expect(out.checks[0]).toMatchObject({ key: "computer", status: "needs" });
 }, 60_000);
+
+test("doctor: a runner that is this user's systemd unit with linger off says it stops at logout, with the command", async () => {
+  const linux = (linger: boolean | null) => mac({ platform: "linux", user: "sam", linger: () => linger }, [[]]);
+  const off = await doctor(linux(false));
+  expect(off.code).toBe(1);
+  expect(off.text).toContain("■  The runner stops when you log out\n   Keep it running after you log out:\n");
+  expect(off.text).toContain("sudo loginctl enable-linger sam");
+  for (const linger of [true, null]) {
+    const r = await doctor(linux(linger));
+    expect(r.text).not.toContain("log out");
+    expect(r.code).toBe(0);
+  }
+});
+
+test("doctor: Google Chrome, which the agents' browsers run on: its version, else the way to get it", async () => {
+  const found = await doctor(mac({ chrome: () => ({ version: "159.0.8154.113" }) }, [[]]));
+  expect(found.text).toContain(
+    "◇  Google Chrome 159.0.8154.113\n   The agents' browsers run on it; it updates itself\n",
+  );
+  const macMissing = await doctor(mac({ chrome: () => null }, [[]]));
+  expect(macMissing.code).toBe(1);
+  expect(macMissing.text).toContain("■  Google Chrome isn't installed\n   The runner installs it from Google");
+  const linuxMissing = await doctor(mac({ platform: "linux", chrome: () => null }, [[]]));
+  expect(linuxMissing.text).toContain("Google Chrome isn't installed, so agents have no browser here");
+  expect(linuxMissing.text).toContain(CHROME_LINUX_COMMAND);
+});
+
+test("linger: read from loginctl, turned on when off, unknown when loginctl can't say or there is no user unit", () => {
+  const calls: string[][] = [];
+  let state = "no";
+  const run = (file: string, args: string[]) => {
+    calls.push([file, ...args]);
+    if (args[0] === "enable-linger") state = "yes";
+    return { code: 0, output: `Linger=${state}` };
+  };
+  expect(lingerOn("sam", run)).toBe(false);
+  expect(keepAfterLogout("sam", run)).toBe(true);
+  expect(calls).toContainEqual(["loginctl", "enable-linger", "sam"]);
+  expect(keepAfterLogout("sam", run)).toBe(true);
+  expect(calls.filter((c) => c[1] === "enable-linger")).toHaveLength(1);
+
+  const refused = (_file: string, args: string[]) =>
+    args[0] === "enable-linger" ? { code: 1, output: "Access denied" } : { code: 0, output: "Linger=no" };
+  expect(keepAfterLogout("sam", refused)).toBe(false);
+  expect(lingerOn("sam", () => ({ code: 127, output: "spawnSync loginctl ENOENT" }))).toBeNull();
+
+  const home = tempDir();
+  dirs.push(home);
+  expect(userUnitLinger({ platform: "linux", home, user: "sam" }, run)).toBeNull();
+  mkdirSync(path.dirname(systemdUnitPath(home)), { recursive: true });
+  writeFileSync(systemdUnitPath(home), "[Unit]\n");
+  expect(userUnitLinger({ platform: "linux", home, user: "sam" }, run)).toBe(true);
+  expect(userUnitLinger({ platform: "darwin", home, user: "sam" }, run)).toBeNull();
+});

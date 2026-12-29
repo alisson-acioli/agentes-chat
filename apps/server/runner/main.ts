@@ -6,13 +6,13 @@
  *   bun build --compile --target=bun-darwin-arm64 apps/server/runner/main.ts --outfile agentes-runner
  */
 import { spawnSync } from "node:child_process";
-import { mkdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   type AgentScope,
-  browserNeeded,
+  CHROME_NEEDED,
   MACHINE_PROTOCOL_VERSION,
   type RunnerTools,
 } from "@agenteschat/adapters/machine-protocol";
@@ -28,7 +28,8 @@ import {
   TOOL_LABELS,
   TOOL_NAMES,
 } from "./access";
-import { type AgentUser, AgentUsers, agentGid, denySchedulers, systemLauncher } from "./agent-users";
+import { type AgentUser, AgentUsers, agentGid, denySchedulers, madeUsers, systemLauncher } from "./agent-users";
+import { appPrograms, appProgramsHome } from "./app-programs";
 import { findChrome } from "./browser";
 import {
   POLICY_NOT_IN_FORCE_EXIT,
@@ -38,6 +39,7 @@ import {
 } from "./browser-bind-check";
 import { ensureBrowserBindPolicy, prepareAgents } from "./browser-bind-policy";
 import { browserPortsForUid } from "./browser-ports";
+import { scriptCheck } from "./command-gate";
 import { computerNow } from "./computer-now";
 import {
   accessToStore,
@@ -63,17 +65,26 @@ import { runControl } from "./control";
 import { configFromGrant, deviceInfo, prepareWorkspace, previousMachineFor, RunnerDaemon } from "./daemon";
 import { DesktopManager } from "./desktop";
 import { runDesktopBrowser } from "./desktop-browser";
-import { DesktopSessions, type DesktopSessionsOptions, runnerUser, systemDesktopUser } from "./desktop-session";
+import {
+  DesktopSessions,
+  type DesktopSessionsOptions,
+  runnerUser,
+  systemDesktopUser,
+  taskRoomNow,
+} from "./desktop-session";
 import { localSources, runDoctor } from "./doctor";
 import { RUNNER_VERSION } from "./errors";
+import { askFolderOnMac } from "./folder-ask";
 import { defaultHostState, HostComputer, readTokenFile, runnerChild } from "./host";
 import { writeJson } from "./json-file";
 import { hasBunTerminal, runningCompiled, thisRunner } from "./launch";
-import { acquireLock, lockedMessage, pidAlive, readLock } from "./lock";
+import { acquireLock, lockedMessage, readLock, stillHeld } from "./lock";
 import { RotatingFile } from "./logfile";
-import { adoptLoginPath } from "./login-path";
+import { addUsualDirs, adoptLoginPath } from "./login-path";
 import { LoopbackGuard, loopbackEndpoints, runnerEndpoints } from "./loopback-guard";
 import { MCP_TOKEN_FILE, mcpSocketPath, runMcpRelay, runMcpServer } from "./mcp";
+import { runMigrate } from "./migrate";
+import { machineModel } from "./model";
 import {
   type DeviceGrant,
   devicePair,
@@ -89,7 +100,7 @@ import { askPark, parkDone } from "./park";
 import { agentWorkspace } from "./paths";
 import { connectVnc, type VncConnection, vncInit } from "./rfb";
 import { installService, installSystemService, removeOwnService, serviceStatus, uninstallService } from "./service";
-import { askStandby, STANDBY_DEFAULT_MINUTES, STANDBY_MAX_MINUTES, standbyAcked } from "./standby";
+import { askStandby, STANDBY_DEFAULT_MINUTES, STANDBY_MAX_MINUTES, standbyAnswer } from "./standby";
 import type { DataListener, DataSocket } from "./streams";
 import { runTaskWrapper } from "./tasks";
 import { runnerTerminalUser, systemTerminalUser, Terminals, type TerminalsOptions } from "./terminal";
@@ -133,6 +144,9 @@ Usage:
       --rotate   asks for a new token for that organization's connection (the server refused its own)
   agentes-runner service install --host --server <url> --token-file <path> [--state <dir>] [--no-exec] [--no-start]
       Runs host as this computer's service: the root unit from boot on Linux, at login on macOS.
+  agentes-runner migrate [--from <app>] [--out <folder>] [--json] [--no-files]
+      Reads the agents another app keeps on this computer (openbot, openmausbot, hermes, openclaw,
+      paperclip) and writes one .zip to drop on the import screen. It only reads, and sends nothing.
   agentes-runner update
       Downloads the latest runner from the server and restarts the service (keeps the pairing).
   agentes-runner standby [--minutes <n>]
@@ -156,7 +170,7 @@ Usage:
       Agents run it before something heavy.
   agentes-runner folders [list | allow <path> [--agent <handle>]... | remove <path> [--agent <handle>]...] [--org <id | name>]
       Folders agents may use besides their own (an agent's handle, as on the site).
-  agentes-runner tools [list | enable <tool> | disable <tool>] [--org <id | name>]
+  agentes-runner tools [list | enable <tool>… | disable <tool>…] [--org <id | name>]
       Turns claude (Claude Code), codex (Codex), commands, browser, desktop or terminal on or off on
       this computer.
   agentes-runner services [list | allow <tcp|udp>/<port> | remove <tcp|udp>/<port>]
@@ -180,9 +194,10 @@ Usage:
 Every command takes --home <dir> (default $AGENTES_RUNNER_HOME or ~/.agentes-runner).
 On the server's own computer each organization has its own connection in <home>/orgs: folders and tools
 take --org <id | name> to pick one when it serves several.
-Config: <home>/config.json, mode 600. For background tasks, optional "maxConcurrentTasks" (default 3)
-and "taskMaxSeconds" (default 14400). For agents thinking with Claude Code, optional "brainIdleMinutes"
-(default 20 on Linux, 3 elsewhere) and "brainMaxProcesses" (default 2 on Linux, 1 elsewhere). Changes apply while it runs.
+Config: <home>/config.json, mode 600. For background tasks, optional "maxConcurrentTasks" (default: one
+per 1.5 GiB of memory past 4 GiB, at least 3, at most 20; also in the app's computer page) and "taskMaxSeconds"
+(default 14400). For agents thinking with Claude Code, optional "brainIdleMinutes" (default 60 on Linux,
+30 elsewhere) and "brainMaxProcesses" (default 8 on Linux, 1 elsewhere). Changes apply while it runs.
 Background tasks keep running when the runner restarts. Their logs are in tasks/.
 Commands run as the user that runs the runner. Consider a dedicated OS user.`;
 
@@ -198,6 +213,10 @@ interface Parsed {
 
 const VALUE_FLAGS = new Set([
   "server",
+  "from",
+  "out",
+  "data",
+  "company",
   "dir",
   "name",
   "task",
@@ -214,6 +233,8 @@ const VALUE_FLAGS = new Set([
   "link",
   "minutes",
   "org",
+  // `mcp --relay-local <name>`: as a switch the name is lost and `mcp` serves the runner's own tools under that name.
+  "relay-local",
 ]);
 const LIST_FLAGS = new Set(["agent", "rotate"]);
 
@@ -276,9 +297,11 @@ function storedOrNull(home = runnerHome()): StoredConfig | null {
 /**
  * Whether this home is the server's own computer (`agentes-runner host`): its top-level config is the machine's
  * (`mode: "system"`), never a connection's, so it has no token — the connections are the organizations', one per home
- * (`hostOrgHomes`). A runner of someone's own is a system-mode home too, and always paired: its token is here.
+ * (`hostOrgHomes`). On a Mac the service runs as the person, in `<home>/host`, and leaves no top-level config.
+ * A runner of someone's own is a system-mode home too, and always paired: its token is here.
  */
-const isHostComputer = (stored: StoredConfig | null) => stored?.mode === "system" && !stored.token;
+const isHostComputer = (stored: StoredConfig | null, home = runnerHome()) =>
+  stored ? stored.mode === "system" && !stored.token : existsSync(path.join(home, "host", "orgs"));
 
 /**
  * The device-code connection from a terminal (ADR 0036 §5): prints a code and a link, waits for the site.
@@ -347,7 +370,7 @@ async function pair(p: Parsed): Promise<number> {
       grant = await devicePair(
         server,
         {
-          ...deviceInfo(name, p.flags.has("new") ? undefined : previousMachineFor(prev, server)),
+          ...deviceInfo(name, p.flags.has("new") ? undefined : previousMachineFor(prev, server), await machineModel()),
           ...(link ? { link } : {}),
         },
         (code) => {
@@ -400,7 +423,16 @@ async function pair(p: Parsed): Promise<number> {
     grant,
     workspace: workspaceReal,
     ...(name ? { name } : {}),
-    tools: { claude: exec, codex: exec, cursor: exec, opencode: exec, grok: exec, antigravity: exec, commands: exec },
+    tools: {
+      claude: exec,
+      codex: exec,
+      cursor: exec,
+      opencode: exec,
+      grok: exec,
+      antigravity: exec,
+      devin: exec,
+      commands: exec,
+    },
     desktop: false,
   });
   writeConfig(next, home);
@@ -457,7 +489,20 @@ async function start(): Promise<number> {
     console.error(lockedMessage(home, lock.holder));
     return serviceSafe(4);
   }
-  const daemon = new RunnerDaemon({ home, mode: "start", log, print: (line) => console.log(line) });
+  // Before anything starts a CLI: a service's PATH is the installing shell's (the daemon adds them again per look).
+  if (process.platform !== "win32" && config.mode !== "system") addUsualDirs();
+  const daemon = new RunnerDaemon({
+    home,
+    mode: "start",
+    log,
+    print: (line) => console.log(line),
+    // Its person's own session: a system service has no screen, and asks with the command alone.
+    ...(process.platform === "darwin" && config.mode !== "system" ? { askFolder: askFolderOnMac } : {}),
+    cliCopies: true,
+    // Not on a computer with no browser (the installer's `--no-browser`: too small for one, so for a screen too).
+    installDesktops: () => findChrome() !== null,
+    taskRoom: taskRoomNow,
+  });
   const stop = () => void daemon.stop();
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
@@ -534,7 +579,13 @@ async function app(): Promise<number> {
       input: process.stdin,
       output: process.stdout,
       locked: lock.ok ? null : lock.holder,
-      daemon: { log: write, logFile, refreshPath: () => adoptLoginPath() },
+      daemon: {
+        log: write,
+        logFile,
+        refreshPath: () => adoptLoginPath(),
+        taskRoom: taskRoomNow,
+        cliCopies: { preparedHome: appProgramsHome() },
+      },
       signal: ac.signal,
     });
   } finally {
@@ -670,6 +721,7 @@ async function host(p: Parsed): Promise<number> {
           ...runnerEndpoints(),
           ...loopbackEndpoints([flags.server]),
         ],
+        ownServices: () => computer.egressProxies(),
         log,
       })
     : null;
@@ -685,7 +737,7 @@ async function host(p: Parsed): Promise<number> {
         denySchedulers(user.user);
         ensureBrowserBindPolicy(user, thisRunner(), policy);
       };
-      prepareAgents(computer.agentUsers(), prepare, policy, log);
+      prepareAgents(madeUsers(computer.agentUsers()), prepare, policy, log);
     }
     await computer.run();
     log("stopped");
@@ -803,12 +855,17 @@ async function standby(p: Parsed, on: boolean): Promise<number> {
   }
   const ask = askStandby(home, minutes);
   const holder = readLock(home);
-  if (!holder || !pidAlive(holder.pid)) {
+  if (!holder || !stillHeld(holder)) {
     console.log(on ? "No runner is running here: one that starts now stays in standby." : "No runner is running here.");
     return 0;
   }
   for (const until = Date.now() + STANDBY_ANSWER_MS; Date.now() < until; await sleep(100)) {
-    if (!standbyAcked(home, ask.id)) continue;
+    const answer = standbyAnswer(home, ask.id);
+    if (!answer) continue;
+    if (answer.refused) {
+      console.error(answer.refused);
+      return 1;
+    }
     console.log(
       on
         ? `In standby for ${minutes} min of running time: no link to the server, everything else runs.`
@@ -830,7 +887,7 @@ const PARK_ANSWER_MS = 85_000;
 async function park(): Promise<number> {
   const home = runnerHome();
   const holder = readLock(home);
-  if (!holder || !pidAlive(holder.pid)) {
+  if (!holder || !stillHeld(holder)) {
     console.log(JSON.stringify({ desktops: 0, browsers: 0 }));
     return 0;
   }
@@ -881,9 +938,8 @@ async function update(): Promise<number> {
   }
   writeFileSync(`${script}.new`, text, { mode: 0o755 });
   renameSync(`${script}.new`, script);
-  // Runners from ADR 0133 on drive the computer's own Google Chrome (Chromium on Linux on ARM, ADR 0153), which this
-  // user can't install.
-  const chrome = findChrome() ? undefined : browserNeeded();
+  // The runner installs Google Chrome itself where it can; on Linux without root, the person does.
+  const chrome = process.platform !== "linux" || findChrome() ? undefined : CHROME_NEEDED;
   if (!serviceStatus()) {
     return printed(
       term,
@@ -911,8 +967,9 @@ function status(): number {
   // The version worth reporting is the one of the runner serving this home, which keeps in the lock what it puts
   // in its `hello`. This command may be another install's shim: its own constant is only the answer when no runner
   // reports one, and then the line says whose version it is.
-  const holder = readLock(home);
-  const running = holder && pidAlive(holder.pid) ? holder : null;
+  // The setup's service on a Mac holds the lock of `<home>/host`, where its connections are.
+  const holder = readLock(home) ?? (orgs.length ? readLock(path.join(home, "host")) : null);
+  const running = holder && stillHeld(holder) ? holder : null;
   const version = running?.version ?? RUNNER_VERSION;
   const protocol = running?.protocol ?? MACHINE_PROTOCOL_VERSION;
   const here = `agentes-runner ${version} (protocol ${protocol})`;
@@ -1135,22 +1192,41 @@ function safeReal(p: string) {
 
 /** `agentes-runner tools …`. */
 function tools(p: Parsed): number {
-  const paired = pairedOrExit(p, runnerHome());
+  const [, sub = "list", ...names] = p.positional;
+  const home = runnerHome();
+  const stored = storedOrNull(home);
+  // Not connected yet (the installer's `--no-pair --no-desktop`): the desktop's "off" is kept in this home's config,
+  // and `pair` keeps it (`configFromGrant`), so the runner never installs the desktops itself.
+  if (
+    sub === "disable" &&
+    names.length === 1 &&
+    names[0] === "desktop" &&
+    !stored?.token &&
+    hostOrgHomes(home).length === 0
+  ) {
+    updateConfig((c) => ({ ...c, access: setTool(effectiveAccess(c), "desktop", false) }), home);
+    console.log(`${TOOL_LABELS.desktop} off.`);
+    return 0;
+  }
+  const paired = pairedOrExit(p, home);
   if (!paired) return 1;
-  const [, sub = "list", tool] = p.positional;
   const access = effectiveAccess(paired.stored);
   if (sub === "list") {
     for (const t of TOOL_NAMES) console.log(`${t.padEnd(9)} ${access.tools[t] ? "on " : "off"}  ${TOOL_LABELS[t]}`);
     return 0;
   }
-  if ((sub === "enable" || sub === "disable") && tool && (TOOL_NAMES as readonly string[]).includes(tool)) {
-    const t = tool as keyof RunnerTools;
-    saveAccess(paired.home, setTool(access, t, sub === "enable"));
-    console.log(`${TOOL_LABELS[t]} ${sub === "enable" ? "on" : "off"}.`);
+  const picked = names.filter((n): n is keyof RunnerTools => (TOOL_NAMES as readonly string[]).includes(n));
+  if ((sub === "enable" || sub === "disable") && picked.length > 0 && picked.length === names.length) {
+    const on = sub === "enable";
+    saveAccess(
+      paired.home,
+      picked.reduce((a, t) => setTool(a, t, on), access),
+    );
+    for (const t of picked) console.log(`${TOOL_LABELS[t]} ${on ? "on" : "off"}.`);
     return 0;
   }
   console.error(
-    `Usage: agentes-runner tools [list | enable <tool> | disable <tool>] (tools: ${TOOL_NAMES.join(", ")})`,
+    `Usage: agentes-runner tools [list | enable <tool>… | disable <tool>…] (tools: ${TOOL_NAMES.join(", ")})`,
   );
   return 1;
 }
@@ -1483,6 +1559,9 @@ async function main(argv: string[]): Promise<number> {
       return start();
     case "app":
       return app();
+    case "app-programs":
+      console.log(JSON.stringify(await appPrograms(p.positional.slice(1))));
+      return 0;
     case "status":
       return status();
     case "doctor": {
@@ -1517,10 +1596,11 @@ async function main(argv: string[]): Promise<number> {
         console.error("Usage: agentes-runner mcp --task <taskId> | --run <runId>");
         return 1;
       }
-      if (p.flags.has("relay")) {
+      const local = flagString(p, "relay-local");
+      if (p.flags.has("relay") || local) {
         const { AGENTES_MCP_SOCKET: socketPath, AGENTES_MCP_TOKEN: token } = process.env;
         if (!socketPath || !token) return 1;
-        return runMcpRelay({ taskId, socketPath, token });
+        return runMcpRelay({ taskId, socketPath, token, ...(local ? { local } : {}) });
       }
       return runMcpServer({
         taskId,
@@ -1549,6 +1629,19 @@ async function main(argv: string[]): Promise<number> {
       runTaskWrapper(path.resolve(sub));
       return new Promise<number>(() => {});
     }
+    case "script-check":
+      // A long script's check, for the runner that started it (command-gate.ts).
+      return scriptCheck(process.stdin, process.stdout);
+    case "migrate":
+      // Reads another app's agents on this computer into a file for the import page; it needs no connection.
+      return runMigrate({
+        from: flagString(p, "from"),
+        out: flagString(p, "out"),
+        data: flagString(p, "data"),
+        company: flagString(p, "company"),
+        json: p.flags.has("json"),
+        noFiles: p.flags.has("no-files"),
+      });
     case "update":
       return update();
     case "standby":

@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { Button } from "./Button";
+import { CloseButton } from "./CloseButton";
 import { Dialog, DialogBody, DialogFooter } from "./Dialog";
 import { Locked } from "./Field";
 import { SearchSelect } from "./SearchSelect";
@@ -35,7 +36,6 @@ export interface AccessDialogLabels {
   /** Accessible name of the list of who can be added. */
   addList: string;
   addSearch: string;
-  noResults: string;
   /** Accessible name of the button that takes someone out ("Remover Ana"). */
   removeOf: (name: string) => string;
   /** Accessible name of a row's level ("O que Ana pode fazer"). */
@@ -62,6 +62,10 @@ export interface AccessDialogProps<L extends string = string> {
   labels: AccessDialogLabels;
   /** Before the buttons: another way to go ("Definir para a pasta…"). */
   footerStart?: ReactNode;
+  /** Other ways to share with their own controls, just below the list. */
+  afterList?: ReactNode;
+  /** Who may only look: the list as it is, no way to add or change anyone, and Fechar alone. */
+  readOnly?: boolean;
   saving?: boolean;
   onSave: () => void;
   onClose: () => void;
@@ -75,6 +79,8 @@ function AccessRow({
   onChange,
   onRemove,
   removeLabel,
+  readOnly,
+  slot,
 }: {
   subject: AccessSubject;
   value: string;
@@ -83,21 +89,37 @@ function AccessRow({
   onChange: (value: string) => void;
   onRemove?: () => void;
   removeLabel?: string;
+  /** Only to look at: the level as words, with no select and no slot to take anyone out. */
+  readOnly?: boolean;
+  /** Some row can be taken out: every row keeps the × 's place, so the levels line up. */
+  slot?: boolean;
 }) {
   return (
-    <div className="ac-access__row ac-actrow">
-      <span className="ac-access__lead">{subject.lead}</span>
-      <span className="ac-access__who ac-actrow__text">
-        <span className="ac-access__name">{subject.name}</span>
-        {subject.detail && <span className="ac-access__detail">{subject.detail}</span>}
+    <div className="ac-access__row ac-mediarow ac-mediarow--row">
+      <span className="ac-mediarow__face">{subject.lead}</span>
+      <span className="ac-mediarow__head">
+        <b className="ac-access__name">{subject.name}</b>
+        {subject.detail && <span className="ac-mediarow__meta">{subject.detail}</span>}
       </span>
-      <Select size="sm" aria-label={label} value={value} onValueChange={onChange} options={options} />
-      {/* A slot in every row, so the levels line up whether or not this one can be taken out. */}
-      <span className="ac-access__remove">
-        {onRemove && (
-          <Button size="sm" variant="ghost" iconOnly icon="close" aria-label={removeLabel} onClick={onRemove} />
-        )}
-      </span>
+      {readOnly ? (
+        <span className="ac-mediarow__end ac-access__level">{options.find((o) => o.value === value)?.label}</span>
+      ) : (
+        <span className="ac-mediarow__end">
+          <Select
+            size="sm"
+            aria-label={label}
+            value={value}
+            onValueChange={onChange}
+            options={options}
+            disabled={options.length < 2}
+          />
+          {onRemove ? (
+            <CloseButton label={removeLabel} onClick={onRemove} />
+          ) : (
+            slot && <span className="ac-access__slot" />
+          )}
+        </span>
+      )}
     </div>
   );
 }
@@ -118,6 +140,8 @@ export function AccessDialog<L extends string = string>({
   onLevelChange,
   labels,
   footerStart,
+  afterList,
+  readOnly,
   saving,
   onSave,
   onClose,
@@ -128,40 +152,41 @@ export function AccessDialog<L extends string = string>({
   return (
     <Dialog
       open
-      onOpenChange={(o) => !o && onClose()}
+      onOpenChange={(o) => !o && !saving && onClose()}
       title={title}
       description={description}
       closeLabel={labels.close}
-      width={560}
+      closeDisabled={saving}
     >
       <Locked when={Boolean(saving)}>
         <DialogBody className="ac-access">
           {note && <p className="ac-access__note">{note}</p>}
-          <SearchSelect
-            value={undefined}
-            placeholder={labels.add}
-            aria-label={labels.add}
-            labels={{
-              search: labels.addSearch,
-              searchPlaceholder: labels.addSearch,
-              noResults: labels.noResults,
-              list: labels.addList,
-            }}
-            options={() =>
-              addable.map((s) => ({
-                value: s.id,
-                label: s.name,
-                description: s.detail,
-                leading: s.lead,
-                group: s.group,
-              }))
-            }
-            onValueChange={(id) => {
-              const subject = addable.find((s) => s.id === id);
-              const level = subject && levelsFor(subject).at(-1);
-              if (subject && level) onLevelChange(subject, level.value);
-            }}
-          />
+          {!readOnly && (
+            <SearchSelect
+              value={undefined}
+              placeholder={labels.add}
+              aria-label={labels.add}
+              labels={{
+                search: labels.addSearch,
+                searchPlaceholder: labels.addSearch,
+                list: labels.addList,
+              }}
+              options={() =>
+                addable.map((s) => ({
+                  value: s.id,
+                  label: s.name,
+                  description: s.detail,
+                  leading: s.lead,
+                  group: s.group,
+                }))
+              }
+              onValueChange={(id) => {
+                const subject = addable.find((s) => s.id === id);
+                const level = subject && levelsFor(subject).at(-1);
+                if (subject && level) onLevelChange(subject, level.value);
+              }}
+            />
+          )}
           <div className="ac-access__list">
             {base.map((b) => (
               <AccessRow
@@ -171,6 +196,8 @@ export function AccessDialog<L extends string = string>({
                 options={b.levels}
                 label={labels.levelOf(b.name)}
                 onChange={(v) => b.onChange(v as L)}
+                readOnly={readOnly}
+                slot={listed.length > 0}
               />
             ))}
             {listed.map((s) => (
@@ -183,17 +210,29 @@ export function AccessDialog<L extends string = string>({
                 onChange={(v) => onLevelChange(s, v as L)}
                 onRemove={() => onLevelChange(s, null)}
                 removeLabel={labels.removeOf(s.name)}
+                readOnly={readOnly}
               />
             ))}
           </div>
+          {afterList}
         </DialogBody>
       </Locked>
       {/* Another way to go is the footer's note: Cancelar and Salvar stay one group, never split by it. */}
       <DialogFooter note={footerStart || undefined}>
-        <Button onClick={onClose}>{labels.cancel}</Button>
-        <Button variant="primary" loading={saving} disabled={saving} onClick={onSave}>
-          {labels.save}
-        </Button>
+        {readOnly ? (
+          <Button variant="primary" onClick={onClose}>
+            {labels.close}
+          </Button>
+        ) : (
+          <>
+            <Button disabled={saving} onClick={onClose}>
+              {labels.cancel}
+            </Button>
+            <Button variant="primary" loading={saving} disabled={saving} onClick={onSave}>
+              {labels.save}
+            </Button>
+          </>
+        )}
       </DialogFooter>
     </Dialog>
   );

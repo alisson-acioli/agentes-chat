@@ -1,14 +1,17 @@
 import type { Actor, Issue, IssueColumn, IssuePriority } from "@agenteschat/client";
-import { useIssueAction, useIssueProjects, useStartAgentOnTask } from "@agenteschat/client";
+import { useIssueAction, useIssueProjects, useMaxFileBytes, useStartAgentOnTask } from "@agenteschat/client";
+import { approvalsLevelOf, asksLine } from "@agenteschat/client/lib/approvals-level";
 import { errorText } from "@agenteschat/client/lib/errors";
 import { FIELD_LIMITS } from "@agenteschat/client/lib/field-limits";
-import { MAX_UPLOAD_MB } from "@agenteschat/client/lib/files";
+import { formatBytes } from "@agenteschat/client/lib/files";
 import { agentGrammar } from "@agenteschat/client/lib/grammar";
 import { NO_PROJECT, pickableProjects } from "@agenteschat/client/lib/issue-projects";
 import { type AudienceChoice, EVERYONE } from "@agenteschat/client/lib/who-sees";
 import {
   Button,
+  CloseButton,
   ColorDot,
+  ComposerFiles,
   cx,
   DatePicker,
   DetailsSection,
@@ -25,6 +28,7 @@ import {
   MenuSeparator,
   modKey,
   overLimit,
+  pastedFiles,
   Spinner,
   Switch,
   useAutoGrow,
@@ -32,12 +36,12 @@ import {
 import { type ClipboardEvent, type KeyboardEvent, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useActors } from "@/components/actors";
-import { useFileDrop } from "@/components/drive/DriveUploads";
 import { PendingTile } from "@/components/IssueFiles";
 import { useOrg } from "@/components/org-context";
 import { WhoSeesButton, WhoSeesDialog } from "@/components/WhoSees";
 import { useComposerFiles } from "@/hooks/useComposerFiles";
 import { useEdited } from "@/hooks/useEdited";
+import { useFileDrop } from "@/hooks/useFileDrop";
 import { usePersonalView } from "@/hooks/usePersonalView";
 import { useTextLimit } from "@/hooks/useTextLimit";
 import { columnIdOf, columnsOf, PRIORITIES, splitCriteria, useColumnTitle } from "@/lib/issues";
@@ -72,6 +76,7 @@ export function NewIssueDialog({
 }) {
   const { t, i18n } = useTranslation();
   const { org } = useOrg();
+  const maxFileBytes = useMaxFileBytes();
   const toast = useToast();
   const columnTitle = useColumnTitle();
   const todoColumns = columnsOf(columns, "todo");
@@ -214,7 +219,7 @@ export function NewIssueDialog({
   };
   // A print pasted anywhere in the form (title, text, criteria) becomes an attachment.
   const onPaste = (e: ClipboardEvent) => {
-    const pasted = Array.from(e.clipboardData?.files ?? []);
+    const pasted = pastedFiles(e.clipboardData);
     if (pasted.length === 0) return;
     e.preventDefault();
     files.onFiles(pasted);
@@ -230,10 +235,13 @@ export function NewIssueDialog({
     <p className="issue-agent-note ac-iconline">
       <Icon name="shield" size={14} />
       <span>
-        {t(
-          files.items.length > 0 || wide ? "issues.form.agentStartsAll" : "issues.form.agentStarts",
-          agentGrammar(agent.name),
-        )}
+        {t("common.joinSentences", {
+          a: t(
+            files.items.length > 0 || wide ? "issues.form.agentStartsAll" : "issues.form.agentStarts",
+            agentGrammar(agent.name),
+          ),
+          b: asksLine(t, t("issues.form.asks"), approvalsLevelOf(agent), agent),
+        })}
       </span>
     </p>
   );
@@ -333,7 +341,7 @@ export function NewIssueDialog({
       <span className="issue-new__drop-in">
         <Icon name="upload" />
         <b>{t("issues.form.drop")}</b>
-        <span>{t("issues.form.dropText", { max: MAX_UPLOAD_MB })}</span>
+        <span>{t("issues.form.dropText", { max: formatBytes(i18n.language, maxFileBytes) })}</span>
       </span>
     </div>
   );
@@ -349,7 +357,7 @@ export function NewIssueDialog({
       subtitle={wide && chosenColumn ? t("issues.newIn", { column: columnTitle(chosenColumn) }) : undefined}
       closeLabel={t("common.close")}
       unsaved={unsaved}
-      width={wide ? 1040 : 640}
+      size={wide ? "lg" : "md"}
       className={cx("issue-new", wide && "issue-new--wide")}
       actions={
         <Button
@@ -440,12 +448,8 @@ export function NewIssueDialog({
                           }}
                           aria-label={t("issues.criteria")}
                         />
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          iconOnly
-                          icon="close"
-                          aria-label={t("issues.form.removeCriterion")}
+                        <CloseButton
+                          label={t("issues.form.removeCriterion")}
                           onClick={() => setCriteria((all) => all.filter((_, j) => j !== i))}
                         />
                       </li>
@@ -506,9 +510,7 @@ export function NewIssueDialog({
                 aria-label={t("issues.form.description")}
               />
               <LimitLine id="ni-text-limit" value={text} limit={limit} />
-              {files.attachments && (
-                <div className="ac-composer__attachments issue-new__files">{files.attachments}</div>
-              )}
+              {files.attachments && <ComposerFiles>{files.attachments}</ComposerFiles>}
               {quickCriteria.length > 0 && (
                 <p className="issue-new__hint small muted" aria-live="polite">
                   <Icon name="checks" size={14} />

@@ -18,27 +18,28 @@ import { isPersonal } from "@agenteschat/client/lib/workspace-mode";
 import * as Device from "expo-device";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Linking, StyleSheet, TextInput, View } from "react-native";
+import { Linking, StyleSheet, View } from "react-native";
 import { useOrg } from "@/providers/org";
 import {
   Button,
   CodeInput,
-  fieldText,
-  GroupedField,
   GroupedFooter,
   GroupedHeader,
   GroupedList,
   GroupedRow,
+  GroupedTextField,
   Icon,
   InkOrbit,
   Locked,
+  SkeletonList,
   Text,
   useTheme,
   useToast,
 } from "@/ui";
 import { router } from "@/ui/navigation";
 import { Note, OpenPage, Step, StepsCard, StepText } from "../ai/parts";
-import { Gap, SettingsPage } from "../settings/parts";
+import { Gap, NEXT_FIELD, SettingsPage } from "../settings/parts";
+import { LoadFailed } from "../shared/FirstUse";
 import { useMeId, useNow } from "../shared/hooks";
 import { pickOne } from "../shared/PickerSheet";
 import { goBack } from "../shared/parts";
@@ -114,8 +115,6 @@ export function AndroidSetupScreen({ machineId }: { machineId?: string }) {
   const waiting = Boolean(host) && !wifi && !hostDown && cable.kind === "looking" && steps.now === "plug";
   const [since, setSince] = useState<number | null>(null);
   if (waiting !== (since !== null)) setSince(waiting ? Date.now() : null);
-  const now = useNow(waiting ? 1000 : 60_000);
-  const slow = since !== null && Math.max(now, Date.now()) - since >= ANDROID_SLOW_MS;
   useLookForPhones(org?.id ?? "", host?.id ?? null, Boolean(org) && !wifi && !hostDown && stage !== "done");
   if (host && phone && stage === "done") return <AndroidDone phone={phone} hostName={hostName} />;
 
@@ -178,6 +177,8 @@ export function AndroidSetupScreen({ machineId }: { machineId?: string }) {
     <SettingsPage
       title={t("mobile.devices.android.title")}
       subtitle={host ? t("mobile.devices.android.connecting", { host: hostName }) : undefined}
+      // The address and the code: the bar over the keyboard walks them, and closes the code's number pad.
+      toolbar={wifi && byCode}
     >
       {hosts.length > 1 ? (
         <>
@@ -191,6 +192,11 @@ export function AndroidSetupScreen({ machineId }: { machineId?: string }) {
             />
           </GroupedList>
         </>
+      ) : null}
+      {!host && list.isError ? (
+        <LoadFailed error={list.error} onRetry={() => void list.refetch()} />
+      ) : !host && list.isPending ? (
+        <SkeletonList rows={4} />
       ) : null}
       {!host && list.isSuccess ? (
         <View style={styles.block}>
@@ -212,7 +218,7 @@ export function AndroidSetupScreen({ machineId }: { machineId?: string }) {
               {...fold("devOptions")}
               side={
                 shown("devOptions") ? (
-                  <>
+                  <View style={styles.pair}>
                     <Button
                       size="sm"
                       variant="secondary"
@@ -221,7 +227,7 @@ export function AndroidSetupScreen({ machineId }: { machineId?: string }) {
                       onPress={() => open("about")}
                     />
                     {mark("devOptions")}
-                  </>
+                  </View>
                 ) : undefined
               }
             >
@@ -234,7 +240,7 @@ export function AndroidSetupScreen({ machineId }: { machineId?: string }) {
               {...fold("usbDebugging")}
               side={
                 shown("usbDebugging") ? (
-                  <>
+                  <View style={styles.pair}>
                     <Button
                       size="sm"
                       variant="secondary"
@@ -243,7 +249,7 @@ export function AndroidSetupScreen({ machineId }: { machineId?: string }) {
                       onPress={() => open("usb")}
                     />
                     {mark("usbDebugging")}
-                  </>
+                  </View>
                 ) : undefined
               }
             />
@@ -258,8 +264,9 @@ export function AndroidSetupScreen({ machineId }: { machineId?: string }) {
               ) : steps.states.plug === "done" ? null : (
                 <>
                   {liveLine}
-                  {slow ? (
-                    <NotShowing
+                  {since !== null ? (
+                    <SlowHelp
+                      since={since}
                       os={host.os}
                       onUsbDebugging={() => setAsked({ step: "usbDebugging", at: cable.kind })}
                     />
@@ -293,6 +300,7 @@ export function AndroidSetupScreen({ machineId }: { machineId?: string }) {
                   size="sm"
                   variant="secondary"
                   icon="out"
+                  wide
                   label={t("mobile.devices.android.openDev")}
                   onPress={() => open("wifi")}
                 />
@@ -352,6 +360,16 @@ function DriverLinks() {
   );
 }
 
+/**
+ * `NotShowing` once the cable step has waited `ANDROID_SLOW_MS` with no phone seen. Its own clock, so only this part
+ * repaints each second while it waits, never the whole guide.
+ */
+function SlowHelp({ since, os, onUsbDebugging }: { since: number; os: string; onUsbDebugging: () => void }) {
+  const now = useNow(1000);
+  if (Math.max(now, Date.now()) - since < ANDROID_SLOW_MS) return null;
+  return <NotShowing os={os} onUsbDebugging={onUsbDebugging} />;
+}
+
 /** Why a plugged phone may not show up, under the cable step after 30 s: the driver only on a Windows computer. */
 function NotShowing({ os, onUsbDebugging }: { os: string; onUsbDebugging: () => void }) {
   const { t } = useTranslation();
@@ -389,7 +407,6 @@ function PairByCode({
   mac: boolean;
 }) {
   const { t } = useTranslation();
-  const { colors: c } = useTheme();
   const [address, setAddress] = useState("");
   const [code, setCode] = useState("");
   const p = pairing.pairing;
@@ -406,21 +423,18 @@ function PairByCode({
         <View>
           <GroupedHeader>{t("mobile.devices.android.codeHead")}</GroupedHeader>
           <GroupedList>
-            <GroupedField label={t("devices.wifiPair.address")}>
-              <TextInput
-                value={address}
-                onChangeText={setAddress}
-                placeholder={t("devices.wifiPair.addressExample")}
-                placeholderTextColor={c.faint}
-                keyboardType="numbers-and-punctuation"
-                autoCapitalize="none"
-                autoCorrect={false}
-                spellCheck={false}
-                maxLength={80}
-                accessibilityLabel={t("devices.wifiPair.address")}
-                style={[fieldText("callout"), styles.input, { color: c.ink }]}
-              />
-            </GroupedField>
+            <GroupedTextField
+              label={t("devices.wifiPair.address")}
+              value={address}
+              onChangeText={setAddress}
+              placeholder={t("devices.wifiPair.addressExample")}
+              keyboardType="numbers-and-punctuation"
+              autoCapitalize="none"
+              autoCorrect={false}
+              spellCheck={false}
+              maxLength={80}
+              {...NEXT_FIELD}
+            />
           </GroupedList>
         </View>
         <View>
@@ -542,12 +556,13 @@ function AndroidDone({ phone: p, hostName }: { phone: PhoneDevice; hostName: str
 const styles = StyleSheet.create({
   block: { paddingHorizontal: 4, paddingTop: 16, gap: 12, alignItems: "flex-start" },
   links: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 4 },
+  // A step's two buttons stay side by side (a step's actions are a column).
+  pair: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   help: { marginTop: 8, gap: 6 },
   helpTitle: { fontWeight: "600" },
   helpItem: { gap: 4 },
   steps: { paddingTop: 12 },
   code: { gap: 16 },
-  input: { flex: 1, minWidth: 0, paddingVertical: 12, paddingHorizontal: 0 },
   dialog: { marginTop: 8, borderRadius: 20, paddingTop: 16, paddingHorizontal: 16, paddingBottom: 8, gap: 4 },
   check: {
     flexDirection: "row",

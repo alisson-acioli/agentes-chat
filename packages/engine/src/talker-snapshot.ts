@@ -1,12 +1,14 @@
 import { and, type Database, desc, eq, inArray, isNull, schema, sql } from "@agenteschat/db";
 import type { Agent } from "./agents";
 import { runBrainOf } from "./brains/select";
+import type { SteerHandling } from "./judge";
 import type { Message } from "./messages";
 import { latestPlan, missionOfThread, planMark } from "./missions";
-import { type AgentRun, replyThreadOf } from "./runs";
+import { readThreadOf } from "./outsider";
+import type { AgentRun } from "./runs";
 import type { WaitMessageOutcome } from "./waits";
 
-const { agentRunSteps, agentQuestions, agentConsultations, browserHandoffs, messages, users, agents } = schema;
+const { agentRunSteps, agentConsultations, browserHandoffs, messages, users, agents } = schema;
 
 /** Recent steps of the task shown to the talker. */
 const SNAPSHOT_STEPS = 12;
@@ -47,6 +49,8 @@ export interface TalkerSnapshot {
   conversation: { from: string; text: string; you?: true }[];
   /** The message to answer or pass on. */
   message: { from: string; text: string };
+  /** A separate request the agent takes up right after the current task (the triage's `queue`). */
+  afterTask?: true;
 }
 
 export const ago = (now: Date, at: Date) => {
@@ -69,11 +73,27 @@ export function stepLine(kind: string, data: Record<string, unknown>): string | 
     case "approval":
       return "asked for an approval";
     case "error":
+      // A wait in line for a busy computer, as older runs kept it: no problem, and `waitsOf` tells the live one.
+      if (data.reason === "brain_unavailable" && data.code === "busy") return null;
       if (data.reason === "usage_wait")
         return data.code === "budget" ? "ran out of its monthly budget" : "hit its plan's limit";
+      // Its computer stopped a CLI that went quiet: sent again from where it was, or (the second time) ended.
+      if (data.reason === "brain_stalled")
+        return data.resumed === true
+          ? "a step stopped responding on its computer and was started again from where it was"
+          : "a step stopped responding on its computer twice, so that work stopped";
+      if (data.reason === "brain_refused")
+        return `its AI on its computer refused to run ${typeof data.tool === "string" ? data.tool : "a step"}`;
       return typeof data.reason === "string" ? `hit a problem: ${data.reason}` : "hit a problem";
-    case "context":
+    case "context": {
+      // A call of the brain's own in a code session (ADR 0215): which and on what, never what it gave back.
+      const cli = data.cliTool as { name?: unknown; target?: unknown; ok?: unknown } | undefined;
+      if (typeof cli?.name === "string") {
+        const on = typeof cli.target === "string" && cli.target ? ` (${clip(cli.target, 120)})` : "";
+        return `ran its own tool ${cli.name}${on}${cli.ok === false ? ", which failed" : ""}`;
+      }
       return Array.isArray(data.steeredMessageIds) ? "read new messages from people" : null;
+    }
     default:
       return null;
   }
@@ -95,14 +115,9 @@ async function waitsOf(db: Database, run: AgentRun): Promise<string[]> {
         : "its computer to come back online (it is offline)",
     );
   }
-  // An approval or a secret never gets here: the talker says nothing for a run that holds messages.
+  // An approval, a secret or an open question never gets here: the talker says nothing for a run that holds messages.
   if (run.status !== "waiting_input") return out;
-  const [questions, handoffs, consults] = await Promise.all([
-    db
-      .select({ text: agentQuestions.text, person: users.name })
-      .from(agentQuestions)
-      .leftJoin(users, eq(users.id, agentQuestions.requestedForUserId))
-      .where(and(eq(agentQuestions.runId, run.id), eq(agentQuestions.status, "open"))),
+  const [handoffs, consults] = await Promise.all([
     db
       .select({ instructions: browserHandoffs.instructions, status: browserHandoffs.status })
       .from(browserHandoffs)
@@ -113,8 +128,6 @@ async function waitsOf(db: Database, run: AgentRun): Promise<string[]> {
       .innerJoin(agents, eq(agents.id, agentConsultations.targetAgentId))
       .where(and(eq(agentConsultations.askerRunId, run.id), eq(agentConsultations.status, "open"))),
   ]);
-  for (const q of questions)
-    out.push(`an answer${q.person ? ` from ${q.person}` : ""} to its question "${clip(q.text, 200)}"`);
   for (const h of handoffs) {
     out.push(
       `a person to help in its browser: "${clip(h.instructions, 200)}" (${h.status === "active" ? "a person has control now" : "nobody opened it yet"})`,
@@ -157,11 +170,13 @@ export async function loadTalkerSnapshot(
     message: Message;
     live: boolean;
     waited: WaitMessageOutcome | null;
+    /** How the triage said the agent takes the message (`TalkerInput.handling`). */
+    handling?: SteerHandling | null;
     now: Date;
   },
 ): Promise<TalkerSnapshot> {
   const { run, agent, message, now } = input;
-  const thread = replyThreadOf(run);
+  const thread = await readThreadOf(db, run);
   const conversationWhere = thread
     ? and(eq(messages.channelId, run.channelId), sql`(${messages.threadId} = ${thread} or ${messages.id} = ${thread})`)
     : and(eq(messages.channelId, run.channelId), isNull(messages.threadId));
@@ -216,5 +231,6 @@ export async function loadTalkerSnapshot(
         ...(m.authorAgentId === run.agentId ? { you: true as const } : {}),
       })),
     message: { from: author, text: clip(message.body, 2000) },
+    ...(input.handling === "queue" ? { afterTask: true as const } : {}),
   };
 }

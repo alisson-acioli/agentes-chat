@@ -1,13 +1,18 @@
 import type { BlobStoreResolver, PubSub } from "@agenteschat/adapters";
 import { and, type Database, desc, eq, gt, inArray, isNull, lt, or, rowsOf, schema, sql } from "@agenteschat/db";
 import { recordAgentActions } from "../agent-actions";
+import { getAgent } from "../agents";
+import { editsAgent, isPrivateAgent, REACH_COLUMNS } from "../audience";
 import { runCalls } from "../continuation";
 import { dmPeople } from "../dms";
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from "../errors";
+import { publishAgentsChanged } from "../events";
 import type { Judge } from "../judge";
 import { notifySkillUpdate } from "../notification-producers";
 import { requirePermission } from "../organizations";
 import { enqueue } from "../outbox";
+import { firstIn, productEvent } from "../product-events";
+import { queueSkillDescribe } from "../skill-library";
 import { restoreSkillSnapshot, type SkillSnapshot } from "../skill-updates";
 import {
   agentSkillByName,
@@ -23,12 +28,14 @@ import {
   type SkillRow,
   skillFilesOf,
   skillFolderFiles,
+  skillPersonMayChange,
   skillsOf,
   validateSkill,
   writeSkillBody,
   writeSkillChange,
 } from "../skills";
 import type { ToolContext } from "../tools/types";
+import { checkAsked, typedFor } from "./asked";
 import {
   type ContextItem,
   changesPermissions,
@@ -36,9 +43,11 @@ import {
   insertContextItem,
   looksLikeSecret,
   mergeEvidence,
+  requireAsRead,
+  skipChanged,
 } from "./items";
 import { overlap } from "./judgments";
-import { proposeSkillChange } from "./proposals";
+import { askedWords, proposeSkillChange } from "./proposals";
 import { type ContextDeps, judgeOf, resolveSummaryModel } from "./summaries";
 
 const { skills, agentSkills, contextItems, contextUsage, outcomes, agentRuns, agentActions, routines, channels } =
@@ -65,6 +74,7 @@ export interface SkillChange {
   proposalIds: string[];
   scripts: string[];
   why?: "outside" | "person" | "locked";
+  personal?: boolean;
 }
 
 /**
@@ -140,12 +150,15 @@ async function readsInRun(ctx: RunCtx & { db: Database }, name: string) {
  * `load_skill`. Credentials and permission rules never go in.
  * Applied at once as a new version, with a `skill.updated` receipt (Desfazer): its own agent-made, unlocked skill,
  * and a skill a person made while "Agentes melhoram as skills sozinhos" is on for it (`agentsImproveSkill`), its
- * author told. Otherwise each part becomes a proposal a person who manages agents accepts. A file that runs (a
- * script, an executable: `runsCode`) is always a proposal, whatever the setting.
+ * author told. Otherwise each part becomes a proposal the review weighs and applies (ADR 0219). A file that runs (a
+ * script, an executable: `runsCode`) is always a proposal, whatever the setting. A person's word on the skill stands:
+ * locked, or with that setting off, agents don't change it at all.
  * `trust` is the run's (`learnTrust`): after outside content (the web, mail, a connected app) nothing applies at
  * once, since skills load as trusted instructions and can be shared with other agents. `asked`: who is behind the run
  * and, with `decides`, that they asked in their own words and may decide it (`ownWords`, ADR 0092 §5): it applies at
  * once whatever the setting or a lock, a file that runs aside.
+ * A skill not on for this agent is one `asked.person` may change (`skillPersonMayChange`): the agent manages it for
+ * them (another agent's), applied at once only when they decide it, else a proposal.
  */
 export async function changeSkillAsAgent(
   deps: { db: Database; pubsub?: PubSub; judge?: Judge; blobs?: BlobStoreResolver },
@@ -153,7 +166,7 @@ export async function changeSkillAsAgent(
   slug: string,
   change: string | { body?: string; files?: SkillFileEdit[] },
   trust: "high" | "low",
-  asked?: { person: string | null; decides: boolean },
+  asked?: { person: string | null; decides: boolean; words?: string | null },
 ): Promise<SkillChange> {
   const name = slug.trim().toLowerCase();
   const { body: rawBody, files = [] } = typeof change === "string" ? { body: change } : change;
@@ -163,15 +176,28 @@ export async function changeSkillAsAgent(
     throw new ValidationError("Give the skill's new body or the files to change.");
   for (const t of [text ?? "", ...edits.map((e) => e.content)])
     if (looksLikeSecret(t)) throw new ValidationError("This looks like a credential, so it can't go in a skill.");
+  if (!asked?.person) {
+    const [self] = await ctx.db
+      .select({ learns: schema.agents.learnsSkills })
+      .from(schema.agents)
+      .where(and(eq(schema.agents.id, ctx.agentId), eq(schema.agents.orgId, ctx.orgId)));
+    if (self && !self.learns)
+      throw new ForbiddenError(
+        "A person set you not to change skills on your own: say what you'd change, and change it only when someone asks.",
+      );
+  }
   const reads = await readsInRun(ctx, name);
   if (!reads.loaded) throw new ValidationError(`Load the skill ${name} with load_skill first, then change it.`);
-  const skill = await agentSkillByName(ctx.db, ctx.orgId, ctx.agentId, name, ctx.runId);
+  const mine = await agentSkillByName(ctx.db, ctx.orgId, ctx.agentId, name, ctx.runId);
+  // Not one of its own: a skill the person behind the run may change, which they manage through it (other agents').
+  const skill = mine ?? (asked?.person ? await skillPersonMayChange(ctx.db, ctx.orgId, name, asked.person) : null);
   if (!skill) throw new NotFoundError(`No skill named ${name} is enabled for you.`);
-  const own = skill.origin === "agent";
-  if (own) {
-    if (skill.ownerAgentId !== ctx.agentId) throw new ForbiddenError("That skill belongs to another agent.");
-    if (skill.locked) throw new ForbiddenError("A person locked this skill, so it can't be changed.");
-  }
+  const managed = !mine;
+  const own = skill.origin === "agent" && skill.ownerAgentId === ctx.agentId;
+  if (skill.origin === "agent" && !own && !managed) throw new ForbiddenError("That skill belongs to another agent.");
+  if (own && skill.locked) throw new ForbiddenError("A person locked this skill, so it can't be changed.");
+  // Their own personal skill, asked in their own words: theirs to decide, as on its page.
+  const decides = asked?.decides || (managed && !!skill.ownerUserId && skill.ownerUserId === asked?.words);
   const existing = new Map((await skillFilesOf(ctx.db, skill)).map((f) => [f.path, f]));
   const kept =
     edits.length > 0 && deps.blobs
@@ -209,18 +235,18 @@ export async function changeSkillAsAgent(
     return { action: "unchanged", proposalIds: [], scripts: [] };
   await assertSkillChangeRoom(ctx.db, ctx, skill.id);
 
-  const why =
-    trust === "low"
-      ? "outside"
-      : own || asked?.decides
-        ? undefined
-        : skill.locked
-          ? "locked"
-          : (await agentsImproveSkill(ctx.db, skill))
-            ? undefined
-            : "person";
-  // A proposal shows the skill's text to who reviews it: a personal skill's is its person's alone.
-  if (skill.ownerUserId && (why || scripts.length > 0))
+  // A person's own word on the skill stands (ADR 0219): locked, or "Agentes melhoram as skills sozinhos" off, agents
+  // don't change it, so nothing goes to the review either.
+  if (!own && !decides && !managed) {
+    if (skill.locked)
+      throw new ForbiddenError("A person locked this skill, so agents don't change it: tell them what to change.");
+    if (!(await agentsImproveSkill(ctx.db, skill)))
+      throw new ForbiddenError(
+        "Agents don't change this skill on their own (a person turned that off for it): tell them what to change.",
+      );
+  }
+  const why = trust === "low" ? "outside" : own || decides ? undefined : managed ? "person" : undefined;
+  if (skill.ownerUserId && scripts.length > 0)
     throw new ValidationError(
       "This is a personal skill, and this change would need someone else's review. Show the person the change to make in their Skills.",
     );
@@ -228,7 +254,16 @@ export async function changeSkillAsAgent(
   const propose = async (body: string, file?: { path: string; text: string }) => {
     const p = await proposeSkillChange(
       { db: ctx.db, pubsub: deps.pubsub },
-      { orgId: ctx.orgId, agentId: ctx.agentId, skill, body, file, requesterId: asked?.person },
+      {
+        orgId: ctx.orgId,
+        agentId: ctx.agentId,
+        skill,
+        body,
+        file,
+        requesterId: asked?.person,
+        origin: why === "outside" ? "outside" : decides ? "asked" : asked?.person ? "asked_other" : "agent",
+        words: await askedWords(ctx.db, ctx, asked?.person),
+      },
     );
     if (p) proposalIds.push(p.id);
   };
@@ -267,6 +302,8 @@ export async function changeSkillAsAgent(
         .returning();
       return marked ?? row;
     });
+    // Open screens read the skill again.
+    await publishAgentsChanged(deps.pubsub, ctx.orgId);
     if (!own && deps.pubsub)
       await notifySkillUpdate(
         { db: ctx.db, pubsub: deps.pubsub },
@@ -286,6 +323,7 @@ export async function changeSkillAsAgent(
     proposalIds,
     scripts: scripts.map((f) => f.path),
     ...(why ? { why } : {}),
+    ...(skill.ownerUserId ? { personal: true } : {}),
   };
 }
 
@@ -296,18 +334,23 @@ export async function changeSkillAsAgent(
 export const SKILL_CREATE_LIMITS = { perRun: 2, perDay: 6 };
 
 /**
- * A person asks an agent to turn what it did into a skill (ADR 0120, addendum of 2026-11-14): the skill is the
- * agent's own, as one promoted from its how-tos (`origin agent`, `owner_agent_id`, on for that agent only, archived when
- * unused), at once, with a `skill.created` receipt (Desfazer) that says a person asked. People give it to other agents
- * in Skills. Only a person's run that read nothing from outside (`learnTrust` high): a skill loads as trusted
- * instructions. The body alone, its text files later through `update_skill`; never credentials or permission rules.
- * Where skills are the team's and each person's (`personalSkillsOn`), it is the personal skill of `person`, who asked.
+ * A skill made on request belongs to the person or the team they chose. Anyone may contribute to the library.
+ * Only an editor may give the agent new instructions for other people's runs. As before, after outside reads
+ * the personal or single-user skill is made off and a settings proposal checks turning it on.
  */
 export async function createSkillAsAgent(
-  deps: { db: Database; judge?: Judge },
-  ctx: RunCtx & { db: Database },
-  input: { name: string; description: string; body: string; person?: string | null },
-): Promise<SkillRow> {
+  deps: { judge?: Judge; context?: ContextDeps },
+  ctx: ToolContext,
+  input: {
+    name: string;
+    description: string;
+    body: string;
+    person: string;
+    scope: "personal" | "team";
+    split: boolean;
+    trusted: boolean;
+  },
+) {
   const name = input.name.trim().toLowerCase();
   const description = input.description.trim();
   const body = input.body.trim();
@@ -315,7 +358,9 @@ export async function createSkillAsAgent(
   validateSkill({ name, description, body });
   if (looksLikeSecret(`${description}\n${body}`))
     throw new ValidationError("This looks like a credential, so it can't go in a skill.");
-  const owner = input.person && (await personalSkillsOn(ctx.db, ctx.orgId)) ? input.person : null;
+  const membership = await requirePermission(ctx.db, input.person, ctx.orgId, "read");
+  const owner = input.scope === "personal" ? input.person : null;
+  const shared = !owner && input.split;
   const [taken] = await ctx.db
     .select({ id: skills.id, deletedAt: skills.deletedAt })
     .from(skills)
@@ -324,7 +369,7 @@ export async function createSkillAsAgent(
     throw new ConflictError(
       taken.deletedAt
         ? `A removed skill keeps the name ${name}: pick another name.`
-        : `A skill named ${name} already exists here: load it and fix it with update_skill, or pick another name.`,
+        : `A skill named ${name} already exists here. Pick another name. Never overwrite it to create a new skill.`,
     );
   if (await changesPermissions(deps.judge, ctx.orgId, `${description}\n${body}`))
     throw new ValidationError("A skill can't change permissions or approvals.");
@@ -346,7 +391,24 @@ export async function createSkillAsAgent(
     throw new ValidationError("You already made skills in this turn: put the rest in one of them with update_skill.");
   if ((made?.day ?? 0) >= SKILL_CREATE_LIMITS.perDay)
     throw new ValidationError("You made enough skills today: save this one with save_how_to and make it tomorrow.");
-  return ctx.db.transaction(async (tx) => {
+  // For the team, even saving it off would already publish the text. Check the person's intent before that write.
+  if (shared && !input.trusted) {
+    const asked = await checkAsked(deps.context, {
+      ...ctx,
+      person: input.person,
+      said: await typedFor(ctx, input.person),
+      change: `Create skill ${name} for the entire workspace, visible to every member.\n${description}\n${body}`,
+      adds: `${description}\n${body}`,
+    });
+    if (asked !== "yes")
+      throw new ForbiddenError(
+        "Nothing was shared. The request to publish this content to everyone could not be verified. Have the person review it first.",
+      );
+  }
+  const agent = shared ? await getAgent(ctx.db, ctx.orgId, ctx.agentId) : null;
+  const enabled = shared ? !!agent && editsAgent(agent, input.person, membership) : input.trusted;
+  const review = !shared && !enabled;
+  const created = await ctx.db.transaction(async (tx) => {
     const db = tx as unknown as Database;
     const [skill] = await db
       .insert(skills)
@@ -360,21 +422,35 @@ export async function createSkillAsAgent(
         origin: "agent",
         ownerAgentId: ctx.agentId,
         ownerUserId: owner,
+        createdByUserId: input.person,
       })
+      .onConflictDoNothing()
       .returning();
-    if (!skill) throw new Error("skill insert returned nothing");
-    await db.insert(agentSkills).values({ orgId: ctx.orgId, agentId: ctx.agentId, skillId: skill.id, enabled: true });
-    await recordAgentActions(db, ctx, [
-      {
-        kind: "skill.created",
-        target: { type: "skill", id: skill.id, title: name },
-        params: { name, asked: true },
-        before: null,
-        after: { skillId: skill.id, noteIds: [] },
-      },
-    ]);
+    if (!skill) throw new ConflictError(`A skill named ${name} already exists here. Pick another name.`);
+    if (enabled || review)
+      await db.insert(agentSkills).values({ orgId: ctx.orgId, agentId: ctx.agentId, skillId: skill.id, enabled });
+    await queueSkillDescribe(db, ctx.orgId, skill.id);
+    if (!review)
+      await recordAgentActions(db, ctx, [
+        {
+          kind: "skill.created",
+          target: { type: "skill", id: skill.id, title: name },
+          params: { name, asked: true, ...(input.split || owner ? { scope: input.scope } : {}) },
+          before: null,
+          after: { skillId: skill.id, noteIds: [] },
+        },
+      ]);
     return skill;
   });
+  // Product analytics: under the person who asked for it; none (the agent on its own), nothing is sent.
+  await productEvent(ctx.db, {
+    orgId: ctx.orgId,
+    userId: input.person,
+    event: "skill_added",
+    props: { source: "agent", personal: owner !== null },
+    first: { event: "first_skill_added", is: firstIn.skill(ctx.orgId) },
+  });
+  return { skill: created, enabled, review };
 }
 
 /**
@@ -397,6 +473,7 @@ export async function revertSkillChange(db: Database, actorId: string, orgId: st
         eq(agentActions.orgId, orgId),
         eq(agentActions.kind, "skill.updated"),
         eq(agentActions.targetId, skill.id),
+        skill.scopeChangedAt ? gt(agentActions.createdAt, skill.scopeChangedAt) : undefined,
         isNull(agentActions.undoneAt),
       ),
     )
@@ -467,6 +544,16 @@ export async function promoteHowTos(deps: ContextDeps, orgId: string, skillAfter
         sql`${contextItems.agentId} is not null`,
       ),
     );
+  // An agent a person set not to learn on its own ("Learns on its own" off) keeps its how-tos as they are.
+  const still = new Set(
+    (
+      await db
+        .select({ id: schema.agents.id })
+        .from(schema.agents)
+        .where(and(eq(schema.agents.orgId, orgId), eq(schema.agents.learnsSkills, false)))
+    ).map((a) => a.id),
+  );
+  if (still.size > 0) notes.splice(0, notes.length, ...notes.filter((n) => !n.agentId || !still.has(n.agentId)));
   if (notes.length === 0) return 0;
   const ids = sql.join(
     notes.map((n) => sql`${n.id}::uuid`),
@@ -525,8 +612,15 @@ export async function promoteHowTos(deps: ContextDeps, orgId: string, skillAfter
 /**
  * Whose skill how-tos make: the one person they were all learned with, when each came only from DMs between that
  * person and agents, and skills here are the team's and each person's (`personalSkillsOn`). Else the team's (null).
+ * What a private agent learned is never the team's: its owner's, or nobody's (undefined: no skill is made).
  */
-async function learnedFor(db: Database, orgId: string, cluster: ContextItem[]) {
+async function learnedFor(db: Database, orgId: string, agentId: string, cluster: ContextItem[]) {
+  const [agent] = await db
+    .select(REACH_COLUMNS)
+    .from(schema.agents)
+    .where(and(eq(schema.agents.orgId, orgId), eq(schema.agents.id, agentId)));
+  if (agent && isPrivateAgent(agent))
+    return (await personalSkillsOn(db, orgId)) ? (agent.ownerUserId ?? undefined) : undefined;
   const ids = [...new Set(cluster.flatMap((n) => n.channelIds))];
   if (ids.length === 0 || cluster.some((n) => n.channelIds.length === 0)) return null;
   const rows = await db
@@ -542,6 +636,8 @@ async function learnedFor(db: Database, orgId: string, cluster: ContextItem[]) {
 
 async function promoteCluster(deps: ContextDeps, orgId: string, agentId: string, cluster: ContextItem[]) {
   const { db } = deps;
+  const owner = await learnedFor(db, orgId, agentId, cluster);
+  if (owner === undefined) return false;
   const notesText = cluster.map((n, i) => `n${i + 1} ${n.title ? `${n.title}: ` : ""}${n.content}`).join("\n\n");
   const result = await deps.gateway.complete({
     orgId,
@@ -570,7 +666,6 @@ async function promoteCluster(deps: ContextDeps, orgId: string, agentId: string,
     .slice(0, 56);
   if (!SKILL_NAME.test(name) || !body || !description || looksLikeSecret(`${description}\n${body}`)) return false;
   if (await changesPermissions(judgeOf(deps), orgId, body)) return false;
-  const owner = await learnedFor(db, orgId, cluster);
   const taken = await db
     .select({ slug: skills.slug })
     .from(skills)
@@ -595,6 +690,7 @@ async function promoteCluster(deps: ContextDeps, orgId: string, agentId: string,
     .orderBy(desc(contextUsage.createdAt))
     .limit(1);
   await db.transaction(async (tx) => {
+    await requireAsRead(tx, orgId, cluster);
     const [skill] = await tx
       .insert(skills)
       .values({
@@ -611,6 +707,7 @@ async function promoteCluster(deps: ContextDeps, orgId: string, agentId: string,
       .returning();
     if (!skill) throw new Error("skill insert returned nothing");
     await tx.insert(agentSkills).values({ orgId, agentId, skillId: skill.id, enabled: true });
+    await queueSkillDescribe(tx, orgId, skill.id);
     await tx
       .update(contextItems)
       .set({ status: "archived", updatedAt: new Date() })
@@ -677,7 +774,8 @@ export async function shareAcrossAgents(deps: ContextDeps, orgId: string) {
   for (const group of groups.values()) {
     if (new Set(group.map((g) => g.agentId)).size < 2) continue;
     const newest = [...group].sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())[0] as ContextItem;
-    await db.transaction(async (tx) => {
+    const done = db.transaction(async (tx) => {
+      await requireAsRead(tx, orgId, group);
       const item = await insertContextItem(tx, {
         orgId,
         kind: newest.kind,
@@ -705,8 +803,9 @@ export async function shareAcrossAgents(deps: ContextDeps, orgId: string) {
         );
       for (const g of group)
         await enqueue(tx, { orgId, kind: "search.index", payload: { kind: "context_item", sourceId: g.id } });
+      return true;
     });
-    shared++;
+    if (await done.catch(skipChanged)) shared++;
   }
   return shared;
 }

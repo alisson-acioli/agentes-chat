@@ -1,7 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import type { DirectMessage } from "@agenteschat/client";
+import type { Agent, DirectMessage } from "@agenteschat/client";
+import { createsRoutinesFor } from "@agenteschat/client/lib/audience";
 import { buildConversations } from "../../src/features/chats/logic";
-import { AGENT_NAMES, askTargets, chatMatches, createItems, suggestAgentName } from "../../src/features/new/logic";
+import {
+  AGENT_NAMES,
+  askTargets,
+  chatDirectory,
+  createItems,
+  recipientPage,
+  suggestAgentName,
+  talkTargets,
+} from "../../src/features/new/logic";
 import { agent, at } from "./fixtures";
 
 const dm = (channelId: string, who: { type: "agent" | "person"; id: string }, minutesAgo: number | null) =>
@@ -42,6 +51,23 @@ describe("New: the agents in its row", () => {
   });
 });
 
+describe("New: the faces to talk to", () => {
+  const theo = agent({ id: "theo", name: "Theo" });
+  const ada = agent({ id: "ada", name: "Ada" });
+  const people = new Map([["u-carla", { name: "Carla Souza" }]]);
+  const last = rows([
+    dm("d1", { type: "agent", id: "theo" }, 120),
+    dm("d2", { type: "person", id: "u-carla" }, 5),
+    dm("d3", { type: "person", id: "u-saiu" }, 1),
+    dm("d4", { type: "agent", id: "arquivado" }, 2),
+  ]);
+
+  test("who you talked to last first, people and agents together, then the agents not talked to yet; whoever left is out", () => {
+    expect(talkTargets([theo, ada], people, last, 12).map((who) => who.name)).toEqual(["Carla Souza", "Theo", "Ada"]);
+    expect(talkTargets([theo, ada], people, last, 2).map((who) => who.id)).toEqual(["u-carla", "theo"]);
+  });
+});
+
 describe("New: the search for a person or an agent", () => {
   const theo = agent({ id: "theo", name: "Theo", role: "Vendas" });
   const ada = agent({ id: "ada", name: "Ada", role: "Dev", handle: "ada-dev" });
@@ -52,17 +78,47 @@ describe("New: the search for a person or an agent", () => {
     { userId: "u3", name: "Bruno Reis" },
   ];
 
+  const find = chatDirectory([theo, quiet, ada], people, "me");
+
   test("no words: every agent that talks to you and every other person, each by name", () => {
-    const found = chatMatches("", [theo, quiet, ada], people, "me");
+    const found = find("");
     expect(found.agents.map((a) => a.id)).toEqual(["ada", "theo"]);
     expect(found.people.map((p) => p.userId)).toEqual(["u3", "u2"]);
   });
 
   test("agents match by name, role or handle; people by name, ignoring case and accents", () => {
-    expect(chatMatches("vendas", [theo, ada], people, "me").agents.map((a) => a.id)).toEqual(["theo"]);
-    expect(chatMatches("ADA-D", [theo, ada], people, "me").agents.map((a) => a.id)).toEqual(["ada"]);
-    expect(chatMatches("sóuza", [theo, ada], people, "me").people.map((p) => p.userId)).toEqual(["u2"]);
-    expect(chatMatches("lima", [theo, ada], people, "me").people).toEqual([]);
+    expect(find("vendas").agents.map((a) => a.id)).toEqual(["theo"]);
+    expect(find("ADA-D").agents.map((a) => a.id)).toEqual(["ada"]);
+    expect(find("sóuza").people.map((p) => p.userId)).toEqual(["u2"]);
+    expect(find("lima").people).toEqual([]);
+  });
+  test("a single directory survives clears and repeated matches without changing the source order", () => {
+    const same = { ...ada, id: "other" };
+    const source = [theo, same, quiet, ada];
+    const search = chatDirectory(source, people.values(), "me");
+    expect(search("  ADA  ").agents).toEqual([same, ada]);
+    expect(search("vendas").agents).toEqual([theo]);
+    expect(search(" ").agents).toEqual([same, ada, theo]);
+    expect(search("BIA").agents).toEqual([]);
+    expect(search("bruno").people).toEqual([people[2]]);
+    expect(search("Lima").people).toEqual([]);
+    expect(source).toEqual([theo, same, quiet, ada]);
+  });
+
+  test("only the visible batch is mounted, and a query can still reach the last person", () => {
+    const large = Array.from({ length: 1000 }, (_, i) => ({
+      userId: String(i),
+      name: `User ${String(i).padStart(3, "0")}`,
+    }));
+    const search = chatDirectory([], large, null);
+    const rows = search("").people;
+    const first = recipientPage(rows, 1);
+    expect(first.shown.length).toBe(16);
+    expect(first.remaining).toBe(984);
+    expect(recipientPage(rows, 2).shown.slice(0, 16)).toEqual(first.shown);
+    expect(recipientPage(rows, 63)).toEqual({ shown: rows, remaining: 0 });
+    expect(recipientPage(search("999").people, 1)).toEqual({ shown: [large[999]], remaining: 0 });
+    expect(recipientPage([], 1)).toEqual({ shown: [], remaining: 0 });
   });
 });
 
@@ -70,10 +126,11 @@ describe("New: what its Create list offers", () => {
   const all = ["create_agents", "create_channels", "post", "manage_routines", "edit_wiki", "invite_people"] as const;
 
   test("everything, in order, for who may do it all", () => {
-    expect(createItems({ permissions: all }, { ownsAgent: false })).toEqual([
+    expect(createItems({ permissions: all }, { createsRoutines: true })).toEqual([
       "agent",
       "channel",
       "task",
+      "event",
       "routine",
       "wiki",
       "invite",
@@ -81,17 +138,38 @@ describe("New: what its Create list offers", () => {
   });
 
   test("nothing without its permission (a conversation starts from the search, not from this list)", () => {
-    expect(createItems({ permissions: [] }, { ownsAgent: false })).toEqual([]);
-    expect(createItems(null, { ownsAgent: false })).toEqual([]);
+    expect(createItems({ permissions: [] }, { createsRoutines: false })).toEqual([]);
+    expect(createItems(null, { createsRoutines: false })).toEqual([]);
   });
 
-  test("a routine also for the owner of an agent", () => {
-    expect(createItems({ permissions: ["post"] }, { ownsAgent: true })).toEqual(["task", "routine"]);
+  test("a routine for who may make one for some agent (its owner's too), never for the permission alone", () => {
+    expect(createItems({ permissions: ["post"] }, { createsRoutines: true })).toEqual(["task", "event", "routine"]);
+    // "Create routines" reaches only the agents whose audience takes the person (ADR 0085 addendum of 2026-11-17).
+    expect(createItems({ permissions: all }, { createsRoutines: false })).toEqual([
+      "agent",
+      "channel",
+      "task",
+      "event",
+      "wiki",
+      "invite",
+    ]);
+  });
+
+  test("a routine asks its agent on its creator's behalf: setting up its routines without talking to it makes none", () => {
+    // A named editor of an agent that doesn't answer them sets up its routines (ADR 0085 addendum of 2026-11-17), yet
+    // the server makes a routine only for who it answers (`createsRoutinesFor`).
+    const editorOnly = agent({ id: "nina", name: "Nina", canManageRoutines: true, canTalk: false });
+    const answers = agent({ id: "theo", name: "Theo", canManageRoutines: true });
+    // What New and Routines read from the directory.
+    const offered = (agents: Agent[]) =>
+      createItems({ permissions: ["post"] }, { createsRoutines: agents.some((a) => createsRoutinesFor(a)) });
+    expect(offered([editorOnly])).toEqual(["task", "event"]);
+    expect(offered([editorOnly, answers])).toEqual(["task", "event", "routine"]);
   });
 
   test("no new agent in a workspace being deleted, as on the web", () => {
     const deletion = { dueAt: null, requestedAt: null, requestedBy: null };
-    expect(createItems({ permissions: all, deletion }, { ownsAgent: false })).not.toContain("agent");
+    expect(createItems({ permissions: all, deletion }, { createsRoutines: true })).not.toContain("agent");
   });
 });
 

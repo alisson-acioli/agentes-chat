@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { createTestDatabase } from "@agenteschat/db/testing";
-import type { PGlite } from "@electric-sql/pglite";
+import { createTestDatabase, pgliteNotifier } from "@agenteschat/db/testing";
 import {
   createMemoryPresence,
   createMemoryPubSub,
@@ -13,18 +12,6 @@ import {
   type PubSub,
   type RealtimeEvent,
 } from "../src";
-
-function pgliteNotifier(pg: PGlite): PgNotifier {
-  return {
-    async listen(channel, onPayload) {
-      const unsub = await pg.listen(channel, onPayload);
-      return async () => unsub();
-    },
-    async notify(channel, payload) {
-      await pg.query("select pg_notify($1, $2)", [channel, payload]);
-    },
-  };
-}
 
 const tick = () => new Promise((r) => setTimeout(r, 20));
 
@@ -63,6 +50,21 @@ function contract(name: string, make: () => Promise<{ pubsub: PubSub; close: () 
       await tick();
       expect(got.map((e) => e.type)).toEqual(["one"]);
     });
+
+    test("an event's id is the same for every subscriber, and two that say the same have two", async () => {
+      const ctx = await make();
+      close = ctx.close;
+      const [a, b]: (string | undefined)[][] = [[], []];
+      ctx.pubsub.subscribe("t", (_, id) => a?.push(id));
+      ctx.pubsub.subscribe("t", (_, id) => b?.push(id));
+      await ctx.pubsub.publish("t", { type: "same" });
+      await tick();
+      await ctx.pubsub.publish("t", { type: "same" });
+      await tick();
+      expect(a).toEqual([expect.any(String), expect.any(String)]);
+      expect(new Set(a).size).toBe(2);
+      expect(b).toEqual(a as string[]);
+    });
   });
 }
 
@@ -99,15 +101,21 @@ test("memory presence tracks connections per user", async () => {
   expect(await p.online("other")).toEqual([]);
 });
 
-test("memory rate limiter uses fixed windows", async () => {
+test("memory rate limiter uses fixed windows; a take given back counts no more, in its window only", async () => {
   let t = 0;
   const rl = createMemoryRateLimiter(() => t);
   const rule = { limit: 2, windowMs: 1000 };
   expect((await rl.consume("k", rule)).allowed).toBe(true);
   expect((await rl.consume("k", rule)).allowed).toBe(true);
+  await rl.release("k");
+  expect((await rl.consume("k", rule)).allowed).toBe(true);
   expect((await rl.consume("k", rule)).allowed).toBe(false);
   expect((await rl.consume("other", rule)).allowed).toBe(true);
   t = 1000;
+  await rl.release("k");
+  expect((await rl.consume("k", rule)).remaining).toBe(1);
+  await rl.release("k");
+  await rl.release("k");
   expect((await rl.consume("k", rule)).remaining).toBe(1);
 });
 
@@ -131,7 +139,8 @@ test("postgres pub/sub: publish doesn't wait for the database; a tick's events g
   });
   const got: unknown[] = [];
   pubsub.subscribe("t", (e) => got.push(e.n));
-  for (const n of [1, 2, 3]) await pubsub.publish("t", { type: "x", n });
+  // Two equal ones in a tick are one, as in Postgres.
+  for (const n of [1, 2, 2, 3]) await pubsub.publish("t", { type: "x", n });
   expect(statements).toEqual([]); // nothing sent yet: publishing never waited
   await pubsub.close?.();
   expect(statements).toHaveLength(1);
@@ -187,7 +196,7 @@ test("postgres pub/sub: a LISTEN gone deaf is made again, and once it hears its 
   await until(() => state.listens === 2);
   expect(state.listens).toBe(2);
   await until(() => resumed.length > 0);
-  expect(resumed).toEqual([{ type: "pubsub.resumed" }]);
+  expect(resumed).toEqual([{ type: "pubsub.resumed", full: true }]);
   await pubsub.publish("t", { type: "x", n: 1 });
   await until(() => got.length > 0);
   expect(got).toEqual([1]);
@@ -205,7 +214,7 @@ test("postgres pub/sub: postgres.js listening again after its connection came ba
   await pubsub.publish("t", { type: "x", n: 1 });
   await until(() => got.length > 0);
   expect(got).toEqual([1]);
-  expect(resumed).toEqual([{ type: "pubsub.resumed" }]);
+  expect(resumed).toEqual([{ type: "pubsub.resumed", full: true }]);
   await pubsub.close?.();
 });
 

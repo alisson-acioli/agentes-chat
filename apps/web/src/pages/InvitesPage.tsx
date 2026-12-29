@@ -17,10 +17,11 @@ import {
 import { errorCode } from "@agenteschat/client/lib/errors";
 import { formatShortDate, joinNames, relativeTime, timeLeft } from "@agenteschat/client/lib/format";
 import { approvalCargos, linkNeedsAttention } from "@agenteschat/client/lib/invite-start";
-import { approvalNews, JOIN_REASON_MAX, sendsEmail } from "@agenteschat/client/lib/join-requests";
-import { membersFull } from "@agenteschat/client/lib/limits";
+import { approvalNews, JOIN_REASON_MAX, sendsEmail, waitsForRoom } from "@agenteschat/client/lib/join-requests";
+import { approveWaitsText, membersFull } from "@agenteschat/client/lib/limits";
 import { sortRoles } from "@agenteschat/client/lib/roles";
 import {
+  AffixInput,
   Alert,
   Avatar,
   Button,
@@ -32,37 +33,40 @@ import {
   FilterChip,
   fold,
   GroupHeading,
-  Input,
   List,
   Locked,
-  Menu,
   MenuItem,
   MenuNote,
+  MoreMenu,
   overLimit,
-  PageHeader,
   SearchField,
   SwapLabel,
   Textarea,
+  Tip,
   Toolbar,
 } from "@agenteschat/ui";
 import { useSearch } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { usePlanHold } from "@/components/ai/ConnectAiSteps";
+import { usePlanHold } from "@/components/ai/plan-hold";
 import { useFilterCopy } from "@/components/filters";
 import { useCopied } from "@/components/invite/copied";
 import { EditInvitationDialog, EditLinkDialog } from "@/components/invite/EditDialogs";
 import { useInviteDialog } from "@/components/invite/InviteDialog";
 import { MarkOf } from "@/components/invite/InviteFields";
 import { givesText, State, Who, whenWords } from "@/components/invite/InviteRows";
-import { MembersFull } from "@/components/Limits";
+import { LocalOnlyInvites } from "@/components/invite/LocalOnlyInvites";
+import { MembersFull, MembersRoomButton, useBillingAccess } from "@/components/Limits";
 import { useOrg } from "@/components/org-context";
 import { RolesPicker } from "@/components/roles/RolesPicker";
+import { SettingsHeadActions } from "@/components/SettingsHead";
+import { useSupportChat } from "@/components/SupportChat";
 import { useDirectory } from "@/hooks/useDirectory";
 import { useTextLimit } from "@/hooks/useTextLimit";
 import { copyText } from "@/lib/context-menu";
 import { TOAST_MS, useToast } from "@/lib/toast";
 import "./members.css";
+import { ErrorState } from "@/components/Loading";
 
 /**
  * How long a cancelled invitation waits for Desfazer before it's revoked: as long as the toast that offers it stays
@@ -94,7 +98,6 @@ export function InvitesPage() {
   const invitations = useAllInvitations(org.id);
   const roles = useRoles(org.id).data?.roles ?? [];
   const channels = useChannels(org.id).data ?? [];
-  const invite = useInviteDialog();
   const [query, setQuery] = useState("");
   const [kinds, setKinds] = useState<Kind[]>([]);
   const filterCopy = useFilterCopy();
@@ -110,7 +113,7 @@ export function InvitesPage() {
   const allLinks = links.data ?? [];
   const allInvitations = invitations.data ?? [];
   const shownRequests = wants("requests")
-    ? allRequests.filter((r) => hit(r.name, r.email, roleNames(r.link?.roleIds), r.suggestedBy))
+    ? allRequests.filter((r) => hit(r.name, r.email, roleNames(r.link?.roleIds), r.suggestedBy, r.outsideOf))
     : [];
   const shownLinks = wants("links")
     ? allLinks.filter((l) => hit(roleNames(l.roleIds) || t("roles.member"), l.createdBy))
@@ -120,16 +123,15 @@ export function InvitesPage() {
     : [];
   const total = allRequests.length + allLinks.length + allInvitations.length;
   const loaded = requests.isSuccess && links.isSuccess && invitations.isSuccess;
+  const failed = [requests, links, invitations].find((q) => q.isError && !q.data);
   const filtered = q !== "" || kinds.length > 0;
   const kindLabel = t("invites.type");
   return (
     <div className="settings__section members-page invites-page">
-      <PageHeader
-        level={2}
-        title={t("settings.section.invites")}
-        meta={t("settings.sectionText.invites")}
-        actions={<InviteActions />}
-      />
+      <SettingsHeadActions>
+        <InviteActions />
+      </SettingsHeadActions>
+      <LocalOnlyInvites />
       {total > SEARCH_FROM && (
         <Toolbar
           size="sm"
@@ -163,16 +165,10 @@ export function InvitesPage() {
       )}
       <div className="ac-groups">
         <MembersFull />
+        {failed && <ErrorState error={failed.error} onRetry={() => void failed.refetch()} />}
         {loaded && total === 0 && (
           <List>
-            <div className="ac-list__row members-empty">
-              <span className="muted">{t("members.invitations.empty")}</span>
-              {invite && (
-                <Button variant="ghost" size="sm" onClick={() => invite.open()}>
-                  {t("members.inviteTitle")}
-                </Button>
-              )}
-            </div>
+            <div className="ac-list__row muted">{t("members.invitations.empty")}</div>
           </List>
         )}
         {loaded &&
@@ -181,7 +177,7 @@ export function InvitesPage() {
           shownRequests.length + shownLinks.length + shownInvitations.length === 0 && (
             <List>
               <div className="ac-list__row members-empty">
-                <span className="muted">{t("invites.noMatch", { query: query.trim() })}</span>
+                <span className="muted">{t("common.noMatch", { q: query.trim() })}</span>
                 <Button
                   variant="ghost"
                   size="sm"
@@ -233,13 +229,13 @@ export function InviteActions() {
   const invite = useInviteDialog();
   const links = useInviteLinks(org.id);
   const make = useMakeInviteLink(org.id);
-  const [copied, copy] = useCopied();
+  const toast = useToast();
   // Nobody joins on a billing hold: the invite dialog says so, and a link would open on a refusal.
   const held = usePlanHold() !== null;
   const copyLink = async () => {
     const shown = links.data?.find((l) => l.url !== null && l.plain !== false)?.url;
     const url = shown ?? (await make.mutateAsync().catch(() => null))?.url;
-    if (url) copy("link", url);
+    if (url) await copyText(url, () => toast.show(t("common.copied")));
   };
   const copyAsked = () => {
     if (invite) invite.ask(() => void copyLink());
@@ -247,21 +243,18 @@ export function InviteActions() {
   };
   return (
     <>
-      {!held && (
-        <Button loading={make.isPending} onClick={copyAsked}>
-          <SwapLabel
-            icon="link"
-            altIcon="check"
-            label={t("members.copyInviteLink")}
-            alt={t("common.copied")}
-            showAlt={copied !== null}
-          />
-        </Button>
-      )}
       {invite && (
         <Button variant="primary" icon="plus" onClick={() => invite.open()}>
           {t("members.inviteTitle")}
         </Button>
+      )}
+      {/* The link is the second way in: behind the ⋯, beside Invite people. */}
+      {!held && (
+        <MoreMenu>
+          <MenuItem icon="link" disabled={make.isPending} onSelect={copyAsked}>
+            {t("members.copyInviteLink")}
+          </MenuItem>
+        </MoreMenu>
       )}
     </>
   );
@@ -270,8 +263,9 @@ export function InviteActions() {
 /**
  * Esperando você (ADR 0068, 0090, 0184): who asked through a link and whom members suggested, oldest first, each
  * approved with its cargos (starting on the link's the approver may give) or turned down with a reason. Approving
- * gives the link's channels and agents too, as far as the approver may give them. `focus` (from the admins' email):
- * that request in view with Aprovar focused, which the admin still presses, or its Recusar dialog open.
+ * gives the link's channels and agents too, as far as the approver may give them. An outside collaborator's request
+ * (ADR 0191) says who they work for, and takes no seat: a full workspace still approves it. `focus` (from the admins'
+ * email): that request in view with Aprovar focused, which the admin still presses, or its Recusar dialog open.
  */
 function WaitingRequests({
   requests,
@@ -290,7 +284,11 @@ function WaitingRequests({
   const list = useJoinRequests(org.id);
   const approve = useApproveJoinRequest(org.id);
   const deny = useDenyJoinRequest(org.id);
-  const full = membersFull(useWorkspaceLimits(org.id).data) !== null;
+  const limits = useWorkspaceLimits(org.id).data;
+  const full = membersFull(limits) !== null;
+  const billing = useBillingAccess();
+  const chat = useSupportChat().chat !== null;
+  const roomText = approveWaitsText(t, limits, billing, org.standing, chat);
   const cargos = useRoles(org.id);
   const orgRoles = cargos.data?.roles ?? [];
   // A request starts on the link's cargos the approver may give: until those load it would read as none. A failed
@@ -307,19 +305,22 @@ function WaitingRequests({
   const opened = useRef<string | null>(null);
   const shown = useShown(requests);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Approve's card is drawn from `requests`, maybe a render after the list
   useEffect(() => {
     if (!focus || opened.current === focus || !list.data || !cargosLoaded) return;
-    opened.current = focus;
     const request = list.data.find((r) => r.id === focus);
+    const button = request && approveButtons.current.get(request.id);
+    // Its card may come a render after the list does: Approve is focused once it's drawn.
+    if (request && action !== "deny" && !button) return;
+    opened.current = focus;
     if (!request) return setGone(true);
     if (action === "deny") {
       setReason("");
       return setDenying(request);
     }
-    const button = approveButtons.current.get(request.id);
     button?.scrollIntoView({ block: "center" });
     button?.focus();
-  }, [focus, action, list.data, cargosLoaded]);
+  }, [focus, action, list.data, cargosLoaded, requests]);
 
   // Approving gives what the approver picks (ADR 0184 §8): a link's cargo above theirs starts out, and the row says so.
   const rolesOf = (r: JoinRequest) => roles[r.id] ?? approvalCargos(orgRoles, r.link?.roleIds ?? []).given;
@@ -367,14 +368,18 @@ function WaitingRequests({
                 (deny.isPending && deny.variables?.id === r.id);
               const when = whenWords(t, i18n.language, r.createdAt);
               const by = r.suggestedBy ?? null;
-              const how = by
-                ? t("members.requests.suggested", { name: by, when })
-                : r.link?.createdBy
-                  ? t("invites.viaLinkOf", { name: r.link.createdBy, when })
-                  : t("members.requests.viaLink", { when });
+              const outsideOf = r.outsideOf ?? null;
+              const how = outsideOf
+                ? t("members.requests.outside", { outsideOf, when })
+                : by
+                  ? t("members.requests.suggested", { name: by, when })
+                  : r.link?.createdBy
+                    ? t("invites.viaLinkOf", { name: r.link.createdBy, when })
+                    : t("members.requests.viaLink", { when });
               const link = r.link;
-              const gives = link ? givesText(t, link, { ...look, general: false }) : "";
+              const gives = link ? givesText(t, link, look) : "";
               const linkIsFull = link?.full === true;
+              const waits = waitsForRoom(r, full);
               const above = approvalCargos(orgRoles, link?.roleIds ?? []).leftOut;
               return (
                 // biome-ignore lint/a11y/useSemanticElements: a row of the list, named for who it is about
@@ -390,7 +395,7 @@ function WaitingRequests({
                   }
                 >
                   <Who face={<Avatar size="md" name={r.name} />} name={r.name} sub={r.email}>
-                    <State icon={by ? "person" : "link"}>{how}</State>
+                    <State icon={outsideOf ? "globe" : by ? "person" : "link"}>{how}</State>
                     {/* Nobody proved the address: approving can't let them in at once (ADR 0072). */}
                     {!r.verified && !by && (
                       <span className="members-row__flag">
@@ -398,6 +403,11 @@ function WaitingRequests({
                       </span>
                     )}
                   </Who>
+                  {r.note && (
+                    <p className="ac-mediarow__body members-row__note">
+                      {t("members.requests.note", { note: r.note })}
+                    </p>
+                  )}
                   <span className="ac-mediarow__end ac-mediarow__end--wrap members-row__acts">
                     <RolesPicker
                       size="sm"
@@ -407,19 +417,21 @@ function WaitingRequests({
                       label={t("members.requests.roleOf", { name: r.name })}
                       disabled={answering || !cargosLoaded}
                     />
-                    <Button
-                      ref={(el) => {
-                        if (el) approveButtons.current.set(r.id, el);
-                        else approveButtons.current.delete(r.id);
-                      }}
-                      size="sm"
-                      variant="primary"
-                      disabled={answering || full || linkIsFull || !cargosLoaded}
-                      loading={approve.isPending && approve.variables?.id === r.id}
-                      onClick={() => approveOne(r)}
-                    >
-                      {t("members.requests.approve")}
-                    </Button>
+                    <Tip tip={waits ? roomText : null} look="ac-msg__note-tip ac-glass" align="end" button>
+                      <Button
+                        ref={(el) => {
+                          if (el) approveButtons.current.set(r.id, el);
+                          else approveButtons.current.delete(r.id);
+                        }}
+                        size="sm"
+                        variant="primary"
+                        disabled={answering || waits || linkIsFull || !cargosLoaded}
+                        loading={approve.isPending && approve.variables?.id === r.id}
+                        onClick={() => approveOne(r)}
+                      >
+                        {t("members.requests.approve")}
+                      </Button>
+                    </Tip>
                     <Button
                       size="sm"
                       variant="ghost"
@@ -432,8 +444,14 @@ function WaitingRequests({
                       {t("members.requests.deny")}
                     </Button>
                   </span>
-                  {(gives || linkIsFull || above.length > 0) && (
+                  {(gives || linkIsFull || waits || above.length > 0 || outsideOf) && (
                     <span className="ac-mediarow__body members-row__more">
+                      {waits && (
+                        <State icon="alert" tone="soon">
+                          {roomText} {billing && <MembersRoomButton variant="link" />}
+                        </State>
+                      )}
+                      {outsideOf && <State icon="info">{t("members.requests.outsideSeat")}</State>}
                       {gives && <span className="small muted">{t("invites.withLink", { gives })}</span>}
                       {above.length > 0 && (
                         <State icon="lock">
@@ -447,11 +465,6 @@ function WaitingRequests({
                       )}
                     </span>
                   )}
-                  {r.note && (
-                    <p className="ac-mediarow__body members-row__note">
-                      {t("members.requests.note", { note: r.note })}
-                    </p>
-                  )}
                 </div>
               );
             })}
@@ -464,7 +477,7 @@ function WaitingRequests({
         onOpenChange={(open) => !open && setDenying(null)}
         title={t("members.requests.denyTitle", { name: denying?.name ?? "" })}
         closeLabel={t("common.close")}
-        width={440}
+        size="sm"
       >
         <Locked when={deny.isPending}>
           <DialogBody>
@@ -493,26 +506,30 @@ function WaitingRequests({
         title={t("members.requests.copyTitle", { name: handOff?.name ?? "" })}
         description={t("members.requests.copyText")}
         closeLabel={t("common.close")}
-        width={440}
+        size="sm"
       >
         <DialogBody>
-          <div className="invite-link__row">
-            <Input
-              readOnly
-              value={handOff?.url ?? ""}
-              aria-label={t("members.requests.copyTitle", { name: handOff?.name ?? "" })}
-              onFocus={(e) => e.currentTarget.select()}
-            />
-            <Button onClick={() => handOff && void copyText(handOff.url, () => setCopied(true))}>
-              <SwapLabel
-                icon="copy"
-                altIcon="check"
-                label={t("common.copy")}
-                alt={t("common.copied")}
-                showAlt={copied}
-              />
-            </Button>
-          </div>
+          <AffixInput
+            readOnly
+            value={handOff?.url ?? ""}
+            aria-label={t("members.requests.copyTitle", { name: handOff?.name ?? "" })}
+            onFocus={(e) => e.currentTarget.select()}
+            action={
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => handOff && void copyText(handOff.url, () => setCopied(true))}
+              >
+                <SwapLabel
+                  icon="copy"
+                  altIcon="check"
+                  label={t("common.copy")}
+                  alt={t("common.copied")}
+                  showAlt={copied}
+                />
+              </Button>
+            }
+          />
         </DialogBody>
       </Dialog>
     </>
@@ -545,7 +562,8 @@ function InviteLinks({ links, look }: { links: readonly InviteLink[]; look: Look
       <List>
         {shown.rows.map((l) => {
           const cargos = sortRoles(look.roles.filter((r) => (l.roleIds ?? []).includes(r.id))).map((r) => r.name);
-          const title = cargos.length ? joinNames(cargos, t) : t("roles.member");
+          const gives = cargos.length ? joinNames(cargos, t) : t("roles.member");
+          const title = t("invites.linkTitle", { name: gives });
           const left = l.neverExpires ? null : timeLeft(t, l.expiresAt);
           const soon = linkNeedsAttention(l);
           const uses = l.uses ?? 0;
@@ -557,7 +575,7 @@ function InviteLinks({ links, look }: { links: readonly InviteLink[]; look: Look
           ]
             .filter(Boolean)
             .join(" · ");
-          const more = t("invites.linkMore", { name: title });
+          const more = t("invites.linkMore", { name: gives });
           if (l.url === null)
             return (
               // biome-ignore lint/a11y/useSemanticElements: a row of the list, named for the link
@@ -579,20 +597,17 @@ function InviteLinks({ links, look }: { links: readonly InviteLink[]; look: Look
                   }
                 />
                 <span className="ac-mediarow__end ac-mediarow__end--wrap members-row__acts ac-acts">
-                  <Button variant="ghost" size="sm" className="ac-btn--danger" onClick={() => setClosing(l)}>
-                    {t("members.link.turnOff")}
-                  </Button>
+                  <MoreMenu label={more}>
+                    <MenuItem icon="trash" danger onSelect={() => setClosing(l)}>
+                      {t("invites.turnOff")}
+                    </MenuItem>
+                  </MoreMenu>
                 </span>
               </div>
             );
           return (
             // biome-ignore lint/a11y/useSemanticElements: a row of the list, named for the link
-            <div
-              key={l.id}
-              className="ac-list__row members-row ac-mediarow"
-              role="group"
-              aria-label={t("invites.linkLabel", { name: title })}
-            >
+            <div key={l.id} className="ac-list__row members-row ac-mediarow" role="group" aria-label={title}>
               <Who
                 face={<MarkOf roles={look.roles} ids={l.roleIds ?? []} size={32} />}
                 name={title}
@@ -612,11 +627,7 @@ function InviteLinks({ links, look }: { links: readonly InviteLink[]; look: Look
                     showAlt={copied === l.id}
                   />
                 </Button>
-                <Menu
-                  align="end"
-                  label={more}
-                  trigger={<Button variant="ghost" size="sm" iconOnly icon="more" aria-label={more} />}
-                >
+                <MoreMenu label={more}>
                   <MenuItem
                     icon="edit"
                     onSelect={() => {
@@ -629,7 +640,7 @@ function InviteLinks({ links, look }: { links: readonly InviteLink[]; look: Look
                   <MenuItem icon="trash" danger onSelect={() => setClosing(l)}>
                     {t("invites.turnOff")}
                   </MenuItem>
-                </Menu>
+                </MoreMenu>
               </span>
             </div>
           );
@@ -671,7 +682,7 @@ function TurnOffLink({
       title={t("members.link.turnOffTitle")}
       description={t("members.link.turnOffText", { count: link?.waiting ?? 0 })}
       closeLabel={t("common.close")}
-      width={440}
+      size="sm"
     >
       <DialogFooter>
         <Button disabled={turnOff.isPending} onClick={onClose}>
@@ -813,7 +824,11 @@ function EmailInvitations({
                 name={inv.email}
                 sub={sub}
               >
-                {again && !off ? (
+                {inv.undelivered && !off ? (
+                  <State icon="alert" tone="soon">
+                    {t(`members.invitations.undelivered.${inv.undelivered}`)}
+                  </State>
+                ) : again && !off ? (
                   <State icon="check" tone="ok">
                     {t("members.invitations.resentState", { date: date(again) })}
                   </State>
@@ -833,9 +848,11 @@ function EmailInvitations({
                     <Button size="sm" icon="refresh" loading={sending} onClick={() => sendAgain(inv, true)}>
                       {t("members.invitations.renew")}
                     </Button>
-                    <Button variant="ghost" size="sm" disabled={sending} onClick={() => takeOff(inv, "dropped")}>
-                      {t("members.invitations.drop")}
-                    </Button>
+                    <MoreMenu label={t("members.invitations.more", { email: inv.email })} disabled={sending}>
+                      <MenuItem icon="trash" danger onSelect={() => takeOff(inv, "dropped")}>
+                        {t("members.invitations.drop")}
+                      </MenuItem>
+                    </MoreMenu>
                   </>
                 ) : (
                   <>
@@ -861,26 +878,13 @@ function EmailInvitations({
                       variant="ghost"
                       size="sm"
                       icon="send"
-                      disabled={!!again}
+                      disabled={!!again && !inv.undelivered}
                       loading={sending}
                       onClick={() => sendAgain(inv, false)}
                     >
                       {t("members.resend")}
                     </Button>
-                    <Menu
-                      align="end"
-                      label={t("members.invitations.more", { email: inv.email })}
-                      trigger={
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          iconOnly
-                          icon="more"
-                          disabled={sending}
-                          aria-label={t("members.invitations.more", { email: inv.email })}
-                        />
-                      }
-                    >
+                    <MoreMenu label={t("members.invitations.more", { email: inv.email })} disabled={sending}>
                       <MenuItem
                         icon="edit"
                         onSelect={() => {
@@ -895,7 +899,7 @@ function EmailInvitations({
                       </MenuItem>
                       {/* Sending again keeps a lasting link: one that reached the wrong person stops only here. */}
                       {inv.url && <MenuNote>{t("members.invitations.linkStays")}</MenuNote>}
-                    </Menu>
+                    </MoreMenu>
                   </>
                 )}
               </span>

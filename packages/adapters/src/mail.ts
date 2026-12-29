@@ -4,7 +4,8 @@
  *
  * - `MailConnector.open` gives a `MailProvider` for one account: Gmail and
  *   Outlook through Composio (`via = composio`), anything else over IMAP/SMTP
- *   (`via = imap`).
+ *   (`via = imap`); a server without Composio also reaches Gmail that way, with
+ *   an app password (ADR 0038 addendum of 2026-11-20).
  * - `MailPoller` (IMAP) lists messages that arrived since the last check.
  * - `ComposioClient` is the Composio-specific part (connect links, connected
  *   accounts, triggers, webhooks).
@@ -34,12 +35,16 @@ export interface MailSummary {
   id: string;
   threadId?: string;
   folder?: string;
+  /** Every folder the message is in, where one message can be in several (Gmail labels); absent = just `folder`. */
+  folders?: string[];
   from: MailAddress | null;
   to: MailAddress[];
   cc: MailAddress[];
   subject: string;
   /** ISO 8601. */
   date: string;
+  /** When the server got it, ISO 8601: `date` may be only what its sender wrote. Absent where the server doesn't say. */
+  receivedAt?: string;
   /** Up to ~200 characters of plain text. */
   snippet: string;
   unread: boolean;
@@ -69,6 +74,8 @@ export interface MailMessage extends MailSummary {
   messageIdHeader?: string;
   references?: string[];
   attachments: MailAttachment[];
+  /** What else a forward carries that `attachment` can't fetch: an email attached to this one, a file set in its text. */
+  attachedToo?: Pick<MailAttachment, "filename" | "size">[];
 }
 
 export interface MailQuery {
@@ -88,6 +95,13 @@ export interface MailQuery {
   limit?: number;
 }
 
+/** A file with its bytes, as an email carries it. */
+export interface MailFile {
+  filename: string;
+  contentType: string;
+  data: Uint8Array;
+}
+
 export interface OutgoingMail {
   /** An address of this mailbox (alias); absent = the mailbox address. */
   from?: string;
@@ -100,16 +114,15 @@ export interface OutgoingMail {
   inReplyTo?: string;
   /** Forward this message (provider id): its text quoted below, its attachments attached. */
   forwardOf?: string;
+  /** Files of ours, beside those of a forwarded message. All of them go, or the email doesn't. */
+  attachments?: MailFile[];
 }
 
 export interface MailProvider {
   listFolders(): Promise<MailFolder[]>;
   search(query: MailQuery): Promise<MailSummary[]>;
   read(id: string): Promise<MailMessage>;
-  attachment(
-    messageId: string,
-    attachmentId: string,
-  ): Promise<{ filename: string; contentType: string; data: Uint8Array }>;
+  attachment(messageId: string, attachmentId: string): Promise<MailFile>;
   /** Saves a draft (never sends). */
   createDraft(mail: OutgoingMail): Promise<{ id: string }>;
   /** Sends, and keeps a copy in the sent folder when the protocol doesn't (IMAP). */
@@ -276,16 +289,36 @@ export interface ComposioClient {
    * `FileTooLargeError` without reading the rest.
    */
   fetchFile(url: string, maxBytes?: number): Promise<Uint8Array>;
+  /**
+   * Puts a file where an action reads it (an argument Composio marks `file_uploadable`): asks Composio where, sends
+   * the bytes there, and returns the argument the action takes.
+   */
+  uploadFile(input: {
+    toolkit: string;
+    slug: string;
+    name: string;
+    mimetype: string;
+    data: Uint8Array;
+  }): Promise<ComposioUploadedFile>;
   /** A "new message" trigger on the account; `query` is a Gmail search (Outlook: filtered on our side). */
   createMailTrigger(input: {
     toolkit: ComposioMailToolkit;
     connectedAccountId: string;
     userId: string;
     query: string | null;
+    /** The watched folder's id (`INBOX`, a Gmail label id, `ALL`); Outlook's trigger ignores it. */
+    folder: string;
   }): Promise<{ triggerId: string }>;
   deleteTrigger(triggerId: string): Promise<void>;
   /** Checks a webhook's signature (Standard Webhooks HMAC) and parses it. */
   verifyWebhook(headers: Headers, rawBody: string): ComposioWebhookEvent;
+}
+
+/** A file Composio holds for an action: what goes in its `file_uploadable` argument. */
+export interface ComposioUploadedFile {
+  name: string;
+  mimetype: string;
+  s3key: string;
 }
 
 export type ComposioWebhookEvent =

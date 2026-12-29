@@ -39,6 +39,11 @@ export const notifications = pgTable(
     doneAt: timestamp({ withTimezone: true }),
     doneByUser: boolean().notNull().default(false),
     snoozedUntil: timestamp({ withTimezone: true }),
+    /**
+     * When it last was news to the person's devices: written, a reminder, a snooze's wake, a call missed again. What
+     * merges into it leaves it. Null: it only waits in the inbox (`quiet`, or they were in a call), or an older row.
+     */
+    alertedAt: timestamp({ withTimezone: true }),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
   },
@@ -55,5 +60,12 @@ export const notifications = pgTable(
     index("notifications_group").on(t.orgId, t.groupKey),
     // Snoozed rows coming back (worker).
     index("notifications_snoozed").on(t.snoozedUntil).where(sql`${t.snoozedUntil} is not null and ${t.doneAt} is null`),
+    // The sweeps that settle open rows of one kind across every workspace, by group key prefix (an approval or a
+    // question that closed, a budget period that ended): without it each scanned every row ever notified. Built
+    // concurrently.
+    index("notifications_open_kind_idx")
+      .on(t.kind, t.groupKey.op("text_pattern_ops"))
+      .where(sql`${t.doneAt} is null`)
+      .concurrently(),
   ],
 );

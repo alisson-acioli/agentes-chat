@@ -1,8 +1,9 @@
 import type { Agent, AgentAudience, Channel, OrgRole, OrgRoles, Person } from "@agenteschat/client";
-import { channelMembersQuery, keys, useApi, useSetRowHolders, useWidenAudience } from "@agenteschat/client";
+import { channelMembersQuery, keys, useApi, useRoles, useSetRowHolders, useWidenAudience } from "@agenteschat/client";
 import { audienceAdmits, audienceOf, audiencePatch } from "@agenteschat/client/lib/audience";
 import { errorText } from "@agenteschat/client/lib/errors";
 import { agentGrammar } from "@agenteschat/client/lib/grammar";
+import { edit, optimistic, patchIn } from "@agenteschat/client/lib/optimistic";
 import type { RolePermission } from "@agenteschat/client/lib/permissions";
 import {
   COMPUTERS_ROW,
@@ -19,7 +20,6 @@ import {
 import {
   Alert,
   Button,
-  Checkbox,
   Dialog,
   DialogBody,
   DialogFooter,
@@ -28,7 +28,6 @@ import {
   type IconName,
   Locked,
   OptionList,
-  RoleMark,
   SearchField,
 } from "@agenteschat/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -38,6 +37,7 @@ import { AudiencePeoplePicker, audienceValid } from "@/components/AgentAudience"
 import { useOrg } from "@/components/org-context";
 import { useWidenAsk } from "@/components/ReachLines";
 import { Names } from "./parts";
+import { RoleChecklist } from "./RoleChecklist";
 
 const isAdmin = (r: OrgRole) => !isEveryone(r) && r.permissions.includes("administrator");
 
@@ -53,7 +53,7 @@ function useOpening<T>(value: T | null) {
 
 /**
  * The cargos to tick in a "Quem…" dialog: a mark, the name and how many hold it. An Administrador cargo is ticked and
- * can't change (it may everything), one above the viewer shows as it is. A search past 8, the list scrolling at 320.
+ * can't change (it may everything), one above the viewer shows as it is. A search past 8.
  */
 function RoleTicks({
   roles,
@@ -86,35 +86,16 @@ function RoleTicks({
           clearLabel={t("filters.clearSearch")}
         />
       )}
-      <div className="roles-ticks__list">
-        {shown.map((r) => {
-          const id = `${idPrefix}-${r.id}`;
-          const f = fixed(r);
-          return (
-            <label key={r.id} htmlFor={id} className="scope-row roles-tick" data-off={f ? "" : undefined}>
-              <Checkbox
-                id={id}
-                checked={f ? f.on : ticked.has(r.id)}
-                disabled={f !== null}
-                onCheckedChange={(on) => onToggle(r.id, on)}
-              />
-              <RoleMark color={r.color} icon={r.icon} size={26} />
-              <span className="scope-row__text">
-                <span>{r.name}</span>
-                <span className="small muted">{t("rolesPage.people", { count: r.people })}</span>
-              </span>
-              {f?.note && <span className="roles-tick__note">{f.note}</span>}
-            </label>
-          );
-        })}
-        {shown.length === 0 && <p className="small muted">{t("rolesPage.noMatch", { q: query.trim() })}</p>}
+      <div>
+        <RoleChecklist roles={shown} picked={ticked} onToggle={onToggle} idPrefix={idPrefix} fixed={fixed} />
+        {shown.length === 0 && <p className="small muted">{t("common.noMatch", { q: query.trim() })}</p>}
       </div>
     </div>
   );
 }
 
-/** A dialog's lines under its choice: what always holds ("Donos sempre podem.") and the live one, its room kept. */
-function Lines({ quiet = [], live }: { quiet?: { icon: IconName; text: ReactNode }[]; live: ReactNode }) {
+/** A dialog's lines under its choice: what always holds ("Donos sempre podem."). */
+function Lines({ quiet }: { quiet: { icon: IconName; text: ReactNode }[] }) {
   return (
     <div className="roles-lines">
       {quiet.map((q, i) => (
@@ -124,11 +105,20 @@ function Lines({ quiet = [], live }: { quiet?: { icon: IconName; text: ReactNode
           <span>{q.text}</span>
         </p>
       ))}
-      <p className="roles-line roles-line--live ac-iconline" aria-live="polite">
-        <Icon name="members" size={16} />
-        <span>{live}</span>
-      </p>
     </div>
+  );
+}
+
+/**
+ * Who the choice moves, said live in the footer beside Save: last in a body that scrolls (a long list of roles or
+ * people), it could be out of sight when Save is pressed.
+ */
+function LiveLine({ children }: { children: ReactNode }) {
+  return (
+    <span className="roles-line roles-line--live ac-iconline" aria-live="polite">
+      <Icon name="members" size={16} />
+      <span>{children}</span>
+    </span>
   );
 }
 
@@ -234,7 +224,7 @@ function WhoCan({
       onOpenChange={(next) => !next && !save.isPending && onClose()}
       title={title}
       closeLabel={t("common.close")}
-      width={480}
+      size="sm"
     >
       <Locked when={save.isPending}>
         <DialogBody>
@@ -274,17 +264,11 @@ function WhoCan({
               },
             ]}
           />
-          <Lines
-            quiet={[
-              ...(step ? [{ icon: "audienceEveryone" as const, text: step }] : []),
-              { icon: "audienceOwner", text: t("rolesPage.who.owners") },
-            ]}
-            live={live}
-          />
+          {step && <Lines quiet={[{ icon: "audienceEveryone", text: step }]} />}
           {save.isError && <Alert>{errorText(t, save.error)}</Alert>}
         </DialogBody>
       </Locked>
-      <DialogFooter bar>
+      <DialogFooter bar note={<LiveLine>{live}</LiveLine>}>
         <Button onClick={onClose} disabled={save.isPending}>
           {t("common.cancel")}
         </Button>
@@ -362,11 +346,14 @@ function WhoSees({
     meta: { silent: true },
     mutationFn: (input: { visibility: "public" | "private"; audienceRoleIds: string[] }) =>
       api.chat.update(org.id, c.id, input),
-    onSettled: () =>
-      Promise.all([
-        qc.invalidateQueries({ queryKey: keys.channels(org.id) }),
-        qc.invalidateQueries({ queryKey: keys.roles(org.id) }),
-      ]),
+    // The list behind shows it at once; the dialog closes on the server's answer (a refusal is said in it).
+    ...optimistic(qc, (input: { visibility: "public" | "private"; audienceRoleIds: string[] }) => [
+      edit<Channel[]>(keys.channels(org.id), patchIn<Channel>(c.id, input)),
+    ]),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: keys.channels(org.id) });
+      void qc.invalidateQueries({ queryKey: keys.roles(org.id) });
+    },
   });
   const members = useQuery(channelMembersQuery(api, org.id, c.id));
   const memberIds = (members.data ?? []).filter((m) => m.type === "person").map((m) => m.id);
@@ -399,7 +386,7 @@ function WhoSees({
       onOpenChange={(o) => !o && !save.isPending && onClose()}
       title={title}
       closeLabel={t("common.close")}
-      width={480}
+      size="sm"
     >
       <Locked when={save.isPending}>
         <DialogBody>
@@ -433,11 +420,10 @@ function WhoSees({
               { value: "private", title: t("rolesPage.sees.private"), description: t("rolesPage.sees.privateDesc") },
             ]}
           />
-          <Lines live={live} />
           {save.isError && <Alert>{errorText(t, save.error)}</Alert>}
         </DialogBody>
       </Locked>
-      <DialogFooter bar>
+      <DialogFooter bar note={<LiveLine>{live}</LiveLine>}>
         <Button onClick={onClose} disabled={save.isPending}>
           {t("common.cancel")}
         </Button>
@@ -507,6 +493,8 @@ function TalksDialog({
   const [failed, setFailed] = useState<unknown>(null);
   const g = agentGrammar(agent.name);
   const owner = people.find((p) => p.userId === agent.ownerUserId);
+  // Or the role that answers for it (ADR 0085, addendum of 2026-11-21): "Only whoever holds Engineering".
+  const ownerRole = useRoles(org.id).data?.roles.find((r) => r.id === agent.ownerRoleId);
   const before = audienceOf(agent);
   const as = (a: AgentAudience): Agent => ({ ...agent, audience: { ...a, consultable: before.consultable } });
   const losing = people.filter(
@@ -515,13 +503,13 @@ function TalksDialog({
       audienceAdmits(agent, p.userId, p.roleIds ?? []) &&
       !audienceAdmits(as(audience), p.userId, p.roleIds ?? []),
   );
-  const valid = audienceValid(audience, agent.ownerUserId);
+  const valid = audienceValid(audience, agent.ownerUserId ?? agent.ownerRoleId);
   const same =
     audience.mode === before.mode &&
     (audience.mode !== "people" ||
       ([...audience.userIds].sort().join() === [...before.userIds].sort().join() &&
         [...(audience.roleIds ?? [])].sort().join() === [...before.roleIds].sort().join()));
-  const title = t("rolesPage.talks.title", { name: agent.name });
+  const title = t("audience.title", g);
   const save = async () => {
     setBusy(true);
     setFailed(null);
@@ -542,7 +530,7 @@ function TalksDialog({
         onOpenChange={(next) => !next && !busy && onClose()}
         title={title}
         closeLabel={t("common.close")}
-        width={480}
+        size="sm"
       >
         <Locked when={busy}>
           <DialogBody>
@@ -561,6 +549,7 @@ function TalksDialog({
                       value={{ userIds: audience.userIds, roleIds: audience.roleIds ?? [] }}
                       onChange={(v) => setAudience((a) => ({ ...a, ...v }))}
                       ownerUserId={agent.ownerUserId}
+                      ownerRoleId={agent.ownerRoleId}
                       idPrefix={`talks-${agent.id}`}
                       everyRole
                     />
@@ -568,24 +557,30 @@ function TalksDialog({
                 },
                 {
                   value: "owner",
-                  title: owner ? t("rolesPage.only", { names: owner.name }) : t("audience.mode.owner"),
+                  title: ownerRole
+                    ? t("audience.mode.ownerRole", { role: ownerRole.name })
+                    : owner
+                      ? t("rolesPage.only", { names: owner.name })
+                      : t("audience.mode.owner"),
                   description: t("rolesPage.talks.ownerDesc", g),
-                  disabled: !agent.ownerUserId,
+                  disabled: !agent.ownerUserId && !agent.ownerRoleId,
                 },
               ]}
             />
-            <Lines
-              live={
-                losing.length > 0 ? (
-                  <PeopleLine prefix={t("rolesPage.talks.losing", { ...g, agent: agent.name })} people={losing} />
-                ) : (
-                  t("rolesPage.who.nobody")
-                )
-              }
-            />
           </DialogBody>
         </Locked>
-        <DialogFooter bar>
+        <DialogFooter
+          bar
+          note={
+            <LiveLine>
+              {losing.length > 0 ? (
+                <PeopleLine prefix={t("rolesPage.talks.losing", { ...g, agent: agent.name })} people={losing} />
+              ) : (
+                t("rolesPage.who.nobody")
+              )}
+            </LiveLine>
+          }
+        >
           <Button onClick={onClose} disabled={busy}>
             {t("common.cancel")}
           </Button>

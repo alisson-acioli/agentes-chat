@@ -6,13 +6,38 @@ import {
   type NativeStackNavigationOptions,
   type Theme as NavigationTheme,
   Stack,
+  // biome-ignore lint/style/noRestrictedImports: `LandOn` sends the person on, also as the app starts there
+  useFocusEffect,
+  useNavigation,
+  useRoute,
 } from "expo-router";
-import { type ReactNode, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  createContext,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useTranslation } from "react-i18next";
-import { Platform } from "react-native";
-import { needsHeaderBlur, pushOnce } from "@/lib/nav";
-import { IconButton } from "./IconButton";
-import { sheetColors } from "./palette";
+import { Platform, StyleSheet, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { callPageCloses, callPageTakes } from "@/features/calls/page";
+import {
+  isStill,
+  landsOnRoot,
+  overTabs,
+  STILL_PARAM,
+  type StackRoute,
+  withConversationUnder,
+  withScreenUnder,
+} from "@/features/links/landing";
+import { goesTo } from "@/features/links/place-asked";
+import { needsHeaderBlur, pushAnimation, pushOnce } from "@/lib/nav";
+import { withAlpha } from "./palette";
 import { useTheme } from "./theme";
 
 /**
@@ -22,15 +47,48 @@ import { useTheme } from "./theme";
  */
 
 const legacyBlur = needsHeaderBlur(Platform.OS, Platform.Version);
+const ANDROID = Platform.OS === "android";
 
-const push = pushOnce((...args: Parameters<typeof expoRouter.push>) => expoRouter.push(...args));
+/** Whether the tabs were ever on screen, for the options of what is pushed over them (`androidStackProps`). */
+export const AndroidTabsShown = createContext<{ current: boolean } | null>(null);
+
+/**
+ * The bar's own title: on Android Material 3's small app bar title (Title Large: 22sp, regular, in the system's sans
+ * serif, which the native header otherwise draws at AppCompat's 20dp medium), in sp so it follows the system's font
+ * size; the system's own on iOS. `color`: the bar's ink.
+ */
+export function barTitleStyle(color: string): NativeStackNavigationOptions["headerTitleStyle"] {
+  return ANDROID ? { color, fontFamily: "sans-serif", fontWeight: "400", fontSize: 22 } : { color };
+}
+
+/**
+ * One of the router's ways to a screen, which says so when the screen is a place (`onPlaceAsked`). A call asked for
+ * with the call page up shows in that page: there is never a second one.
+ */
+const going =
+  <A extends [href: Href, ...rest: unknown[]]>(go: (...args: A) => void) =>
+  (...args: A) => {
+    if (callPageTakes(args[0])) return;
+    goesTo(args[0] as string | { pathname?: string });
+    go(...args);
+  };
+
+const WAYS = {
+  push: pushOnce(going((...args: Parameters<typeof expoRouter.push>) => expoRouter.push(...args))),
+  navigate: going((...args: Parameters<typeof expoRouter.navigate>) => expoRouter.navigate(...args)),
+  replace: going((...args: Parameters<typeof expoRouter.replace>) => expoRouter.replace(...args)),
+  dismissTo: going((...args: Parameters<typeof expoRouter.dismissTo>) => expoRouter.dismissTo(...args)),
+};
+
 /**
  * The app's router: expo-router's, whose screens a quick double tap would push twice (its stack only folds a push of a
- * screen marked `singular`), pushing each screen once per tap (`pushOnce`). expo-router binds its methods after the
- * first render, so each is read when called. Every screen imports this one, never expo-router's.
+ * screen marked `singular`), pushing each screen once per tap (`pushOnce`) and saying when a place is asked for
+ * (`onPlaceAsked`). expo-router binds its methods after the first render, so each is read when called. Every screen
+ * imports this one, never expo-router's.
  */
 export const router: typeof expoRouter = new Proxy(expoRouter, {
-  get: (target, key, receiver) => (key === "push" ? push : Reflect.get(target, key, receiver)),
+  get: (target, key, receiver) =>
+    Object.hasOwn(WAYS, key) ? WAYS[key as keyof typeof WAYS] : Reflect.get(target, key, receiver),
 });
 
 /** A piece of the native header that changes with the screen (actions, a custom title). */
@@ -119,11 +177,25 @@ function useScrollUnderBar(): NativeStackNavigationOptions {
 }
 
 /**
- * A tab's stack root: a clear bar whose title fades in on scroll; the large title is drawn by the screen
- * (`LargeTitleScreen`), not the native one, which stayed expanded over the list inside the system tabs.
+ * The window's side insets as a screen's padding (ADR 0212): the controls the iPhone Duo's outer display keeps on its
+ * right, a notch in landscape. A screen's content stays clear of them while its color still fills behind them; on a
+ * portrait iPhone they are zero. A screen that places its own controls by these insets (an agent's computer, the
+ * image viewer, a presentation) takes none here.
+ */
+export function useSideInsets() {
+  const { left, right } = useSafeAreaInsets();
+  return useMemo(() => ({ paddingLeft: left, paddingRight: right }), [left, right]);
+}
+
+/**
+ * A tab's stack root, for a large title the screen draws (`LargeTitleScreen`: on Android, and on iOS where art stands
+ * behind the bar): a clear bar whose title fades in on scroll. A tab root under the system's large title (iOS) sets
+ * the system's bar over these, as the pushed screens do: under this clear bar the system's large title stayed expanded
+ * over the list.
  */
 export function useLargeTitleOptions(): NativeStackNavigationOptions {
   const { colors } = useTheme();
+  const side = useSideInsets();
   return useMemo<NativeStackNavigationOptions>(
     () => ({
       headerShown: true,
@@ -131,50 +203,24 @@ export function useLargeTitleOptions(): NativeStackNavigationOptions {
       headerStyle: { backgroundColor: "transparent" },
       headerShadowVisible: false,
       headerLargeTitleEnabled: false,
-      headerTitleStyle: { color: colors.ink },
+      headerTitleStyle: barTitleStyle(colors.ink),
       headerTintColor: colors.ink,
-      contentStyle: { backgroundColor: colors.bg },
+      contentStyle: { backgroundColor: colors.bg, ...side },
     }),
-    [colors],
+    [colors, side],
   );
 }
 
 /**
- * The stack inside a tab (Conversas, Agentes, Atividade): its root screen gets the native large title.
- * The title is set here too so the first frame already has it.
+ * The stack inside a tab (Conversas, Agentes, Atividade): its root screen sets its large title (`LargeTitleScreen`).
+ * The title is set here too so the first frame already has it, and so is `root`, more of the root's own options its
+ * first frame already needs (the search tab on Android: no bar, its search bar stands in the bar's place).
  */
-export function TabStack({ title }: { title: string }) {
+export function TabStack({ title, root }: { title: string; root?: NativeStackNavigationOptions }) {
   const options = useLargeTitleOptions();
   return (
     <Stack screenOptions={options}>
-      <Stack.Screen name="index" options={{ title }} />
-    </Stack>
-  );
-}
-
-/**
- * The stack of Início: its root has no large title (the greeting over the sky is the large title). The
- * bar is clear over the sky; the title fades in once the greeting scrolls away, and what the bar becomes
- * once scrolled is drawn by the screen (`CoverBarBackdrop`) or, on iOS 26, by the system's scroll edge.
- */
-export function CoverTabStack({ title }: { title: string }) {
-  const { colors } = useTheme();
-  const options = useMemo<NativeStackNavigationOptions>(
-    () => ({
-      headerShown: true,
-      headerTransparent: true,
-      headerStyle: { backgroundColor: "transparent" },
-      headerShadowVisible: false,
-      headerLargeTitleEnabled: false,
-      headerTitleStyle: { color: colors.ink },
-      headerTintColor: colors.ink,
-      contentStyle: { backgroundColor: colors.bg },
-    }),
-    [colors],
-  );
-  return (
-    <Stack screenOptions={options}>
-      <Stack.Screen name="index" options={{ title }} />
+      <Stack.Screen name="index" options={root ? { title, ...root } : { title }} />
     </Stack>
   );
 }
@@ -182,12 +228,13 @@ export function CoverTabStack({ title }: { title: string }) {
 /**
  * A pushed screen (conversation, mission, agent, delete account): native bar, back chevron only, the
  * edge swipe back, the platform's push animation. Opaque by default (lists and composers lay out below
- * it); `PushedHeader` switches a screen to a bar its content scrolls under. On Android the back button is a
- * round plate floating like iOS 26's glass one (the toolbar's own arrow sat bare on the bar).
+ * it); `PushedHeader` switches a screen to a bar its content scrolls under. The back button is each system's own:
+ * iOS's chevron, Android's toolbar arrow (its own room before the title, its own ripple and label).
  */
 export function usePushedOptions(): NativeStackNavigationOptions {
   const { colors, reducedMotion } = useTheme();
   const { t } = useTranslation();
+  const side = useSideInsets();
   const backTitle = t("mobile.common.back");
   return useMemo<NativeStackNavigationOptions>(
     () => ({
@@ -200,26 +247,14 @@ export function usePushedOptions(): NativeStackNavigationOptions {
       headerTransparent: false,
       headerStyle: { backgroundColor: colors.bg },
       headerShadowVisible: false,
-      headerTitleStyle: { color: colors.ink },
+      headerTitleStyle: barTitleStyle(colors.ink),
       headerTintColor: colors.ink,
       gestureEnabled: true,
-      // From the right on both platforms (Android's default rises from below); a cross-fade with less motion.
-      animation: reducedMotion ? "fade" : "slide_from_right",
-      contentStyle: { backgroundColor: colors.bg },
-      ...plateBack(backTitle),
+      animation: pushAnimation(Platform.OS, reducedMotion),
+      contentStyle: { backgroundColor: colors.bg, ...side },
     }),
-    [colors, backTitle, reducedMotion],
+    [colors, backTitle, reducedMotion, side],
   );
-}
-
-/** Android's back button: a round plate (the toolbar's own arrow hidden); iOS keeps the system's. */
-function plateBack(label: string): NativeStackNavigationOptions {
-  if (Platform.OS !== "android") return {};
-  return {
-    headerBackVisible: false,
-    headerLeft: ({ canGoBack }) =>
-      canGoBack ? <IconButton icon="back" label={label} plate onPress={() => goBack()} /> : null,
-  };
 }
 
 /**
@@ -228,7 +263,107 @@ function plateBack(label: string): NativeStackNavigationOptions {
  */
 export function goBack(fallback: Href = "/") {
   if (router.canGoBack()) router.back();
-  else router.replace(fallback);
+  else landOn(fallback);
+}
+
+/**
+ * Leaves this screen for `href`, taking its place. A tab's root (or the sign-in) is already at the bottom of the
+ * stack, so the screens over it are dismissed down to it: expo-router makes a new route on `replace`, and the tabs then
+ * sat twice in the stack (a second tab bar slid over, a swipe back showed the copy, the app's root hooks ran twice).
+ * Any other screen replaces this one.
+ */
+export function landOn(href: Href) {
+  if (landsOnRoot(href)) router.dismissTo(href);
+  else router.replace(href);
+}
+
+/**
+ * Closes the screens and sheets over the tabs, down to Conversas, when any are open: what a workspace leaves behind
+ * when another one comes on screen. Each of them reads the workspace on screen, so one left there shows the new
+ * workspace's nothing (a conversation with no name and no messages). True when something was closed.
+ */
+export function closeToHome(): boolean {
+  try {
+    if (!router.canDismiss()) return false;
+    callPageCloses();
+    router.dismissTo("/");
+    return true;
+  } catch {
+    // The router isn't up yet: nothing is pushed.
+    return false;
+  }
+}
+
+/** `<Redirect>` for a screen with nothing to show: it lands (`landOn`) where it sends the person. */
+export function LandOn({ href }: { href: Href }) {
+  useFocusEffect(useCallback(() => landOn(href), [href]));
+  return null;
+}
+
+/**
+ * Puts a screen under this one, once `put` gives the stack with it (null: nothing yet, or it is there): the stack is
+ * reset with the same routes and that one more, so nothing on screen moves or loads again.
+ */
+function usePutUnder(put: ((routes: readonly StackRoute[], key: string) => object[] | null) | null) {
+  const navigation = useNavigation();
+  const route = useRoute();
+  const done = useRef(false);
+  const ready = put !== null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: once, as soon as it is known
+  useEffect(() => {
+    if (!put || done.current) return;
+    done.current = true;
+    const state = navigation.getState();
+    const routes = state && put(state.routes, route.key);
+    if (!routes) return;
+    // No `stale: false`: the navigator gives the new route its key and keeps the others as they are.
+    navigation.dispatch({ type: "RESET", payload: { index: state.index + 1, routes } });
+  }, [ready]);
+}
+
+/**
+ * A thread's screen puts its conversation under it when it came from anywhere else (`withConversationUnder`).
+ * `threadId` null: not a thread, or not known yet to be one a conversation holds.
+ */
+export const useConversationUnder = (channelId: string, threadId: string | null) =>
+  usePutUnder(threadId ? (routes, key) => withConversationUnder(routes, key, channelId, threadId) : null);
+
+/**
+ * A screen opened by a link or a push puts its list under it (`name`, of the same `id`), as if it was opened from
+ * there. `params` null: not known yet which list it belongs to.
+ */
+export const useListUnder = (name: string, params: { id: string; [key: string]: string } | null) =>
+  usePutUnder(
+    params ? (routes, key) => withScreenUnder(routes, key, { name, params }, (below) => below?.id === params.id) : null,
+  );
+
+/**
+ * Whether the tabs are right under this screen, so its way back is a list's. Read as the screen opens: what stands under
+ * a pushed screen doesn't change while it is up. The navigator answers with the stack as it was until that first draw is
+ * on, so it is read again then: a screen pushed over the tabs is right from its first draw (`overTabs`), and one that
+ * took another's place is put right before it is seen.
+ */
+export function useOverTabs(): boolean {
+  const navigation = useNavigation();
+  const route = useRoute();
+  const read = () => overTabs(navigation.getState(), route.key);
+  const [over, setOver] = useState(read);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: once, as the screen opens
+  useLayoutEffect(() => setOver(read()), []);
+  return over;
+}
+
+/**
+ * A screen opened in place (`stillHref`, no slide) drops that mark once it is up, so going back slides as it does from
+ * any pushed screen (the stack's options read the mark: `isStill`).
+ */
+export function useSettleStill(params: unknown) {
+  const still = isStill(params);
+  useEffect(() => {
+    if (!still) return;
+    const frame = requestAnimationFrame(() => router.setParams({ [STILL_PARAM]: undefined }));
+    return () => cancelAnimationFrame(frame);
+  }, [still]);
 }
 
 /** The bar of a pushed screen whose content scrolls under it (needs `contentInsetAdjustmentBehavior="automatic"`). */
@@ -250,32 +385,36 @@ export const coverBarOptions: NativeStackNavigationOptions = {
 };
 
 /**
- * A native form sheet (Requests, Você): drag to dismiss, detents, the grabber, and on iOS the screen behind
- * scales back. `detents` are fractions of the screen height, ascending, or `"fitToContents"`: the sheet is as tall
- * as what it holds (its content in `SheetScreen fit`), the same on every screen size. On iOS 26 the system draws its
- * corners (floating, concentric with the screen's); a radius of ours would square them off at the bottom. Sheets sit on the grouped gray
- * (white cards on it, like iOS), lifted above the screen in dark (`sheetColors`); `raised` for a sheet that is
- * one white card. The content goes in `SheetSurface` (`SheetScreen` does it): its colors, and Android's grabber.
+ * A conversation draws its soft edge past the name. Start with that clear bar instead of changing it at layout. The
+ * system's top edge under it is turned off on the conversation's own list while it is on screen (`chatScrollAnchor`),
+ * never through these options: the navigator turns off the edge of the first list it finds and never turns it back on,
+ * and React Native hands that list to the next screen that mounts one (You, Settings), whose bar then had no edge
+ * effect under it.
  */
-export function useFormSheetOptions(
-  detents: number[] | "fitToContents",
-  background: "raised" | "bg" = "bg",
-): NativeStackNavigationOptions {
-  const { colors: screen, scheme } = useTheme();
-  const colors = useMemo(() => sheetColors(screen, scheme), [screen, scheme]);
-  const key = typeof detents === "string" ? detents : detents.join(",");
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `key` stands for the detents array
-  return useMemo<NativeStackNavigationOptions>(
-    () => ({
-      headerShown: false,
-      presentation: "formSheet",
-      sheetAllowedDetents: detents,
-      sheetGrabberVisible: true,
-      ...(Platform.OS === "ios" && !legacyBlur ? null : { sheetCornerRadius: 28 }),
-      sheetExpandsWhenScrolledToEdge: true,
-      // One white card in light; in dark the lifted sheet either way.
-      contentStyle: { backgroundColor: background === "raised" ? screen.raised : colors.grouped },
-    }),
-    [key, background, colors, screen],
+export const chatBarOptions: NativeStackNavigationOptions = Platform.OS === "ios" ? coverBarOptions : {};
+
+/** From this navigation inset on, the system's bar is three-button navigation's (48dp), not gesture navigation's handle. */
+const THREE_BUTTON_NAV = 40;
+/** How much of the page's color the band behind the buttons keeps. */
+const NAV_SCRIM = 0.8;
+
+/**
+ * Behind Android's three-button navigation, on a page that scrolls under it with no bar of its own at its foot: a
+ * translucent band in the page's color, as the system draws when it enforces the bar's contrast (the app turns that off
+ * so its tab bar paints the strip itself, `plugins/with-android-theme.js`), so the buttons never stand on the rows
+ * passing under them. Nothing with gesture navigation (a thin handle) nor on iOS.
+ */
+export function NavBarScrim({ color }: { color: string }) {
+  const { bottom } = useSafeAreaInsets();
+  if (!ANDROID || bottom < THREE_BUTTON_NAV) return null;
+  return (
+    <View
+      pointerEvents="none"
+      style={[styles.navScrim, { height: bottom, backgroundColor: withAlpha(color, NAV_SCRIM) }]}
+    />
   );
 }
+
+const styles = StyleSheet.create({
+  navScrim: { position: "absolute", left: 0, right: 0, bottom: 0 },
+});

@@ -2,7 +2,9 @@ import {
   AGENT_MEDIA_LEVELS,
   AGENT_SORTS,
   AGENT_STYLES,
+  agentCamera,
   agentDetail,
+  agentRights,
   agentView,
   announceMembers,
   audienceOf,
@@ -12,12 +14,14 @@ import {
   cancelRun,
   canTalkTo,
   canViewCost,
-  continuePausedRuns,
   continueRun,
+  continueTasks,
+  editorsOf,
   GIF_RATINGS,
   getMembership,
   getOrgSettings,
   getRun,
+  hidesAgentPage,
   INVITE_CHOICES_MAX,
   INVITE_NOTE_MAX,
   ISSUE_COLUMN_WIDTHS,
@@ -34,6 +38,7 @@ import {
   ISSUES_VIEW_MAX_LABELS,
   ISSUES_VIEW_PRIORITIES,
   inviteMany,
+  isAgentesCloud,
   listAgentChannels,
   listInvitationsWithStatus,
   listMembers,
@@ -46,28 +51,41 @@ import {
   mySidebarOrder,
   mySidebarToolOrder,
   mySidebarView,
+  NotFoundError,
   orgOverview,
+  orgSettingsFor,
+  pauseAgents,
   pickerEndpoint,
   pickerModels,
   publishWorkspaceMode,
   queueInvitationEmail,
   requirePermission,
   resendInvitation,
+  resumeAgents,
   rotateCredential,
   runErrorDetail,
+  SIDEBAR_DM_SHOWS,
+  SIDEBAR_FAVORITE_LIMIT,
+  SIDEBAR_HIDDEN_LIMIT,
   SIDEBAR_ITEMS,
   SIDEBAR_PIN_LIMIT,
   SIDEBAR_PLACES,
+  SIDEBAR_SECTION_CHANNELS,
+  SIDEBAR_SECTION_LIMIT,
+  SIDEBAR_SECTION_NAME_MAX,
   SIDEBAR_SECTIONS,
   type SidebarItem,
+  SPEECH_STATES,
   START_PAGES,
   STATUS_EMOJI_MAX,
   STATUS_TEXT_MAX,
   STOP_REASON_MAX,
   seesAgentDetails,
+  seesAgentFactsOnly,
   setAgentChannels,
   setAgentStyle,
   setChatPrefs,
+  setConversationWallpaper,
   setMyIssuesView,
   setMySidebarItem,
   setMySidebarItems,
@@ -77,10 +95,11 @@ import {
   setMyStatus,
   setShowActivity,
   setStartPage,
-  setStopReason,
   setWorkspaceApprovalsLevel,
+  setWorkThread,
   sidebarPlaceAllowed,
   speakerOf,
+  speechOwnerIn,
   taskManager,
   taskSteps,
   updateInvitation,
@@ -91,8 +110,10 @@ import {
 } from "@agenteschat/engine";
 import { contextWindowOf, nanoUsdToUsd, PROVIDERS, pricesAt, usdToNanoUsd } from "@agenteschat/providers";
 import { createRoute, z } from "@hono/zod-openapi";
+import { CallPace } from "./call-schemas";
 import {
   type AppDeps,
+  aiStatusDeps,
   body,
   createAppRouter,
   errors,
@@ -100,6 +121,7 @@ import {
   json,
   keyTester,
   OrgParams,
+  requestBaseUrl,
   requireSession,
   security,
 } from "./context";
@@ -107,17 +129,22 @@ import { credentialOut } from "./credential-view";
 import {
   AgentAppearance,
   AgentAudience,
+  AgentEditors,
   ApprovalsLevel,
   CanceledReturn,
   ChatPrefs,
   Credential,
+  MaintenanceView,
   Model,
   ModelTier,
+  OutsideOf,
   PendingReturn,
   ProviderId,
   Role,
   StartChoice,
+  Wallpaper,
   WorkState,
+  WorkView,
 } from "./schemas";
 
 const usd = (nano: number | null) => (nano === null ? null : nanoUsdToUsd(nano));
@@ -126,11 +153,11 @@ const ModelId = z.string().max(100);
 const SidebarItems = z
   .partialRecord(z.enum(SIDEBAR_ITEMS), z.enum(SIDEBAR_PLACES))
   .refine((items) => Object.entries(items).every(([item, place]) => sidebarPlaceAllowed(item as SidebarItem, place)), {
-    message: "Only approvals and threads have a count, so only they can be `auto`",
+    message: "Only the inbox and threads have a count, so only they can be `auto`",
   })
   .openapi("SidebarItems", {
     description:
-      "Where each tool at the top of the sidebar goes: `always` in the list, `more` only in the More menu, `auto` in the list while its count is above zero (approvals, proposals and threads). A tool left out keeps the app's default.",
+      "Where each tool at the top of the sidebar goes: `always` in the list, `more` only in the More menu, `auto` in the list while its count is above zero (inbox and threads). A tool left out keeps the app's default.",
   });
 
 /** What a card shows besides its number and title (`ISSUE_CARD_FIELDS`). */
@@ -235,12 +262,24 @@ const Settings = z
     welcomePeople: z.boolean().openapi({
       description: "The right hand greets each person who joins the workspace, once. On by default.",
     }),
+    rightHandLearns: z.boolean().openapi({
+      description:
+        "The right hand learns from conversations on its own, kept where it was said (each person can also turn it off for themselves, `learnOff` in `…/team-week`). Turning it off reveals nobody's memories. On by default.",
+    }),
     approvalsLevel: ApprovalsLevel.openapi({
       description:
-        "What every agent without its own choice asks before acting (ADR 0173). `risky` by default. Set with `PUT …/approvals-level`.",
+        "What every agent without its own choice asks before acting (ADR 0173). A new workspace starts at `never`. Set with `PUT …/approvals-level`.",
     }),
     voiceAvailable: z.boolean().openapi({
       description: "Read only: this server has a speech engine now, from its environment or from its owner's Settings.",
+    }),
+    speechState: z.enum(SPEECH_STATES).openapi({
+      description:
+        "Read only: whether voice becomes text on this server. `ready`; `installing` (an engine is on its way); `failed` (the one set up here stopped); `none`. Recording works in every state: without `ready` a voice message goes as audio people play (`noWords`).",
+    }),
+    speechOwner: z.object({ userId: z.string(), name: z.string() }).nullable().openapi({
+      description:
+        "Read only: who chooses what turns voice into text here (the installation's owner, Settings › Voice), when they are a member of this workspace. Null on agentes.chat's servers.",
     }),
     gifsAvailable: z.boolean().openapi({
       description:
@@ -271,16 +310,6 @@ const personView = (
   };
 };
 
-/**
- * Settings as this person may see them: the default budget is money, so admins only; what the agents know of the
- * workspace (`context`) only for who configures it (empty for everyone else).
- */
-const settingsFor = (s: Awaited<ReturnType<typeof getOrgSettings>>, seesCost: boolean, configures: boolean) => {
-  const { defaultAgentBudgetNanoUsd, ...rest } = s;
-  const shown = configures ? rest : { ...rest, context: "" };
-  return seesCost ? { ...shown, defaultAgentBudgetUsd: nanoUsdToUsd(defaultAgentBudgetNanoUsd) } : shown;
-};
-
 const MemberStatus = z
   .object({
     text: z.string(),
@@ -300,6 +329,7 @@ const Person = z
     roleIds: z.array(z.string()).openapi({ description: "Their roles (`org_roles` ids), not `everyone`." }),
     joinedAt: z.string(),
     lastSeenAt: z.string().nullable(),
+    outsideOf: OutsideOf,
     online: z.boolean().openapi({ description: "Seen as connected: `presence` is online, away or busy." }),
     presence: z.enum(["online", "away", "busy", "out", "hidden", "offline"]).openapi({
       description:
@@ -325,6 +355,15 @@ const InvitationWithStatus = z
     channelIds: z.array(z.string()).openapi({ description: "Channels it adds them to, besides #general (ADR 0090)." }),
     agentIds: z.array(z.string()).openapi({ description: "Agents they start with (ADR 0184), pinned on joining." }),
     status: z.enum(["pending", "expired"]),
+    undelivered: z
+      .enum(["suppressed", "rejected"])
+      .nullable()
+      .openapi({
+        description:
+          "Its last email could never be delivered: `suppressed`, the mail provider stopped mailing the address after an " +
+          "earlier bounce (sending it again asks the provider to mail it again first); `rejected`, the address was " +
+          "refused. Null while nothing says so.",
+      }),
     expiresAt: z.string(),
     createdAt: z.string(),
     invitedBy: z.string().nullable().openapi({ description: "Who sent it (their name)." }),
@@ -350,6 +389,7 @@ const AgentDetail = z
     instructions: z.string(),
     model: z.string(),
     ownerUserId: z.string().nullable(),
+    ownerRoleId: z.uuid().nullable().openapi({ description: "A role that answers for it instead of a person." }),
     credentialId: z.uuid().nullable().openapi({ description: "Null = platform key (Cloud)." }),
     budgetUsedPercent: z
       .number()
@@ -370,14 +410,38 @@ const AgentDetail = z
     audience: AgentAudience,
     audienceMode: z.enum(["everyone", "people", "owner"]),
     canTalk: z.boolean(),
+    owns: z.boolean().openapi({ description: "Whether the current person answers for it (as on the agent)." }),
+    canManage: z.boolean().openapi({ description: "Whether the current person manages it (as on the agent)." }),
+    canEdit: z.boolean().openapi({ description: "Whether the current person edits how it works (as on the agent)." }),
+    canManageRoutines: z.boolean().openapi({ description: "Whether the current person sets up its routines." }),
+    editors: AgentEditors,
     seesDetails: z.boolean().openapi({
       description:
-        "Whether the current person sees how it works (its owner, who manages agents, whoever it answers). Without it the instructions are empty and the month's numbers zero: only its public card.",
+        "Whether the current person sees how it works (who edits it and whoever it answers). Without it the instructions are empty and the month's numbers zero: only its public card.",
     }),
+    factsOnly: z.boolean().openapi({
+      description:
+        "A teammate's private agent seen through \"Editar agentes\" (ADR 0085, addendum of 2026-11-24): its facts and this month's numbers, who edits it, who made it and when, never how it works. A private agent whose page the person may not open is a 404.",
+    }),
+    createdByUserId: z.string().nullable().openapi({ description: "Who made it, for who sees its details or facts." }),
+    lastActivityAt: z
+      .string()
+      .nullable()
+      .openapi({ description: "When its last run started, for who sees its details or facts." }),
     appearance: AgentAppearance.nullable(),
     mediaReplies: z.boolean().openapi({
       description:
         "It may send a sticker or a GIF (ADR 0091): when someone asks for one, and after a light reply as often as the workspace's `agentMedia` allows.",
+    }),
+    voiceId: z.string().nullable().openapi({
+      description: "Its voice in calls (ADR 0298), an id of `GET /voices`; null: picked when it first joins a call.",
+    }),
+    callLook: z.enum(["calm", "natural", "expressive"]).openapi({
+      description: "How lively its face is in calls: how often it nods and glances.",
+    }),
+    callPace: CallPace.openapi({ description: "How fast it speaks in calls." }),
+    cameraScene: z.string().nullable().openapi({
+      description: "The room its camera shows in calls: the one in use (its default when nobody chose one).",
     }),
   })
   .openapi("AgentDetail");
@@ -390,6 +454,9 @@ const Run = z
     threadId: z.uuid(),
     trigger: z.string(),
     status: z.string(),
+    paused: z.boolean().openapi({
+      description: "`waiting_input` because an admin paused every agent (ADR 0340): it waits on nobody's answer.",
+    }),
     error: z.string().nullable(),
     errorCode: z.string().optional().openapi({ description: "Stable code of `error` (translate with `errorParams`)." }),
     errorParams: z.record(z.string(), z.string()).optional(),
@@ -410,6 +477,22 @@ const Run = z
       .string()
       .nullable()
       .openapi({ description: "GitHub repository it was refused (not in the agent's repositories)." }),
+    accountSwitch: z
+      .object({
+        from: z.object({
+          id: z
+            .string()
+            .openapi({ description: "The account's id, or `own`: the computer's own sign-in, named by its computer." }),
+          name: z.string(),
+        }),
+        to: z.object({ id: z.uuid(), name: z.string() }),
+        cause: z.enum(["limit", "line", "extra", "busy", "signed_out", "not_shared"]),
+      })
+      .nullable()
+      .openapi({
+        description:
+          "It went on with another account than its agent's own: the first it left, the last it moved to, and why (its plan's limit, the pause line of long work, the paid extra usage it would go into, every run the account takes at once already thinking on it, its sign-in ended, or the account not answering the person who asked). Said in its details, never in the chat.",
+      }),
   })
   .openapi("Run");
 
@@ -461,7 +544,7 @@ const ManagedTask = z
         from: z
           .object({
             channelId: z.uuid(),
-            channelKind: z.enum(["channel", "dm", "task"]),
+            channelKind: z.enum(["channel", "dm", "task", "file", "code"]),
             channelName: z.string().nullable(),
             threadId: z.uuid().nullable(),
             messageId: z.uuid().nullable(),
@@ -526,6 +609,11 @@ const ManagedTask = z
         resetsAt: z.string().nullable(),
         since: z.string().nullable(),
         canContinue: z.boolean(),
+        moving: z
+          .boolean()
+          .optional()
+          .openapi({ description: "Its computer is away for what we do to it (`maintenance`): back by itself." }),
+        maintenance: MaintenanceView.optional(),
       })
       .nullable()
       .openapi({
@@ -566,13 +654,31 @@ const EndedTask = z
         agentId: z.string().optional().openapi({ description: "The agent that stopped it at their word." }),
       })
       .nullable(),
+    stopped: z.enum(["credit"]).nullable().openapi({ description: "`credit`: it stopped for lack of credit." }),
+    canContinue: z.boolean().openapi({
+      description:
+        "You may continue it (`POST …/task-manager/continue`). False too for one it can't take on: already made up for, its message deleted, its agent archived, its task finished, asked by another agent, or a routine's run that had acted.",
+    }),
   })
   .openapi("EndedTask");
 
+const AgentsPause = z
+  .object({
+    at: z.string(),
+    by: z.object({ userId: z.string(), name: z.string() }).nullable(),
+  })
+  .nullable()
+  .openapi({ description: "An admin paused every agent and routine: since when and who. Null while they work." });
+
 const TaskManagerView = z
   .object({
+    paused: AgentsPause,
     tasks: z.array(ManagedTask),
     ended: z.array(EndedTask),
+    stoppedEarlier: z.array(EndedTask).openapi({
+      description:
+        "What stopped for lack of credit in the last 7 days that you may continue and `ended` leaves out: before `since`, or past its maximum.",
+    }),
     hidden: z
       .object({
         total: z.number().int(),
@@ -604,10 +710,12 @@ export function managementRoutes(deps: AppDeps) {
   app.use("/organizations/*", requireSession(deps.auth));
   const AgentParams = OrgParams.extend({ agentId: z.uuid() });
   /** What this server can do for GIFs and agents' stickers (ADR 0091 §5), so no switch does nothing. */
-  const mediaAvailable = async () => ({
+  const mediaAvailable = async (orgId: string) => ({
     // The provider follows the installation's key, which its owner may add or remove at any time.
     gifsAvailable: adapters.gifs?.available() ?? false,
     voiceAvailable: deps.extras?.speech?.available() ?? false,
+    speechState: deps.extras?.speech?.state() ?? ("none" as const),
+    speechOwner: isAgentesCloud(config.PUBLIC_URL) ? null : await speechOwnerIn(db, orgId),
     agentMediaAvailable: Boolean((await deps.extras?.jevKey?.view())?.source),
   });
 
@@ -627,7 +735,10 @@ export function managementRoutes(deps: AppDeps) {
       const actor = c.get("user").id;
       const settings = await getOrgSettings(db, actor, orgId);
       const [seesCost, viewer] = await Promise.all([canViewCost(db, actor, orgId), getMembership(db, actor, orgId)]);
-      return c.json({ ...settingsFor(settings, seesCost, can(viewer, "configure")), ...(await mediaAvailable()) }, 200);
+      return c.json(
+        { ...orgSettingsFor(settings, seesCost, can(viewer, "configure")), ...(await mediaAvailable(orgId)) },
+        200,
+      );
     },
   );
 
@@ -672,6 +783,7 @@ export function managementRoutes(deps: AppDeps) {
             mode: z.enum(WORKSPACE_MODES).optional().openapi({ description: "`team` or `personal` (ADR 0159)." }),
             teamWatch: z.boolean().optional(),
             welcomePeople: z.boolean().optional(),
+            rightHandLearns: z.boolean().optional(),
           }),
         ),
       },
@@ -691,7 +803,7 @@ export function managementRoutes(deps: AppDeps) {
       if (input.mode !== undefined) await publishWorkspaceMode(adapters.pubsub, orgId, settings.mode);
       const seesCost = await canViewCost(db, actor, orgId);
       // Only who configures the workspace gets here (`updateOrgSettings`).
-      return c.json({ ...settingsFor(settings, seesCost, true), ...(await mediaAvailable()) }, 200);
+      return c.json({ ...orgSettingsFor(settings, seesCost, true), ...(await mediaAvailable(orgId)) }, 200);
     },
   );
 
@@ -701,7 +813,7 @@ export function managementRoutes(deps: AppDeps) {
       path: "/organizations/{orgId}/approvals-level",
       tags: ["Organization"],
       security,
-      summary: "Set how much the workspace's agents ask before acting (who manages agents)",
+      summary: "Set how much the workspace's agents ask before acting (owners and administrators)",
       description:
         "Every agent that follows the workspace takes the level at once; an agent with its own choice keeps it unless `everyAgent` is true, which clears every agent's own choice.",
       request: {
@@ -755,6 +867,9 @@ export function managementRoutes(deps: AppDeps) {
             approvalsWaitingForMe: z.number(),
             proposalsWaitingForMe: z.number().openapi({
               description: "Open proposals the viewer can see and decide (`GET …/proposals`, `canDecide`).",
+            }),
+            code: z.boolean().openapi({
+              description: "Whether the viewer takes part in an open legacy code session (ADR 0320).",
             }),
           }),
         ),
@@ -928,7 +1043,47 @@ export function managementRoutes(deps: AppDeps) {
     }),
     async (c) => {
       const { orgId } = c.req.valid("param");
-      return c.json(await setChatPrefs(db, c.get("user").id, orgId, c.req.valid("json")), 200);
+      return c.json(await setChatPrefs(db, c.get("user").id, orgId, c.req.valid("json"), adapters.pubsub), 200);
+    },
+  );
+
+  const wallpaperRoute = {
+    path: "/organizations/{orgId}/channels/{channelId}/wallpaper",
+    tags: ["Members"],
+    security,
+    description:
+      'Yours alone, on every device: it wins over `wallpaper` in `chatPrefs` and comes back in `chatPrefs.wallpapers` (by channel id). `{ kind: "none" }` is no background here even where the others have one. A photo has to be one of yours (`PUT …/me/wallpaper-photo`): 400 `wallpaper.photo_not_yours`. Members only. Your other devices hear `chat.prefs`.',
+    responses: { 200: json(ChatPrefs), ...errors },
+  };
+  app.openapi(
+    createRoute({
+      ...wallpaperRoute,
+      method: "put",
+      summary: "Give a conversation you're in a background of its own, for you",
+      request: {
+        params: OrgParams.extend({ channelId: z.uuid() }),
+        body: body(z.object({ wallpaper: Wallpaper })),
+      },
+    }),
+    async (c) => {
+      const { orgId, channelId } = c.req.valid("param");
+      const { wallpaper } = c.req.valid("json");
+      return c.json(
+        await setConversationWallpaper(db, c.get("user").id, orgId, channelId, wallpaper, adapters.pubsub),
+        200,
+      );
+    },
+  );
+  app.openapi(
+    createRoute({
+      ...wallpaperRoute,
+      method: "delete",
+      summary: "Let a conversation follow your channels' or DMs' background again",
+      request: { params: OrgParams.extend({ channelId: z.uuid() }) },
+    }),
+    async (c) => {
+      const { orgId, channelId } = c.req.valid("param");
+      return c.json(await setConversationWallpaper(db, c.get("user").id, orgId, channelId, null, adapters.pubsub), 200);
     },
   );
 
@@ -964,7 +1119,7 @@ export function managementRoutes(deps: AppDeps) {
           z
             .object({ item: z.enum(SIDEBAR_ITEMS), place: z.enum(SIDEBAR_PLACES).nullable() })
             .refine(({ item, place }) => place === null || sidebarPlaceAllowed(item, place), {
-              message: "Only approvals and threads have a count, so only they can be `auto`",
+              message: "Only the inbox and threads have a count, so only they can be `auto`",
             }),
         ),
       },
@@ -1125,14 +1280,40 @@ export function managementRoutes(deps: AppDeps) {
       agentSort: z.enum(AGENT_SORTS).openapi({
         description: "How AGENTES orders each group: the workspace's order, your agents first, or working first.",
       }),
-      showAllAgents: z.boolean().openapi({
-        description: "Who manages agents also lists the ones that don't talk to them (each says who it talks to).",
-      }),
       pins: z
         .object({ agents: PinIds, channels: PinIds, people: PinIds })
         .nullable()
         .openapi({
-          description: `"Fixar no topo": agent, channel and user ids on top of their own section, at most ${SIDEBAR_PIN_LIMIT} each. \`null\` until you first pin or dismiss: the apps then pin your own agents.`,
+          description: `The pins of before Favoritos (ADR 0260): agent, channel and user ids, at most ${SIDEBAR_PIN_LIMIT} each. Read only to start \`favorites\` while it is \`null\`.`,
+        }),
+      favorites: z.array(z.string().min(3).max(80)).max(SIDEBAR_FAVORITE_LIMIT).nullable().optional().openapi({
+        description:
+          "Favoritos, in order: `agent:<id>`, `channel:<id>` or `person:<user id>`. `null` until you first change it: the apps start it from `pins`, else your own agents. Left out: kept as stored.",
+      }),
+      sections: z
+        .array(
+          z.object({
+            id: z.string().min(1).max(64),
+            name: z.string().max(SIDEBAR_SECTION_NAME_MAX * 2),
+            channelIds: z.array(z.string().min(1).max(64)).max(SIDEBAR_SECTION_CHANNELS),
+          }),
+        )
+        .max(SIDEBAR_SECTION_LIMIT)
+        .nullable()
+        .optional()
+        .openapi({
+          description:
+            "Your own sections, in order, each with its channels and agents in order (each in one at most): in `channelIds`, a channel's id or `agent:<id>`. A section holding nothing or with no name is dropped. Left out: kept as stored.",
+        }),
+      dms: z.enum(SIDEBAR_DM_SHOWS).optional().openapi({
+        description: "Mensagens diretas lists everyone (`all`) or only who you talked to (`recent`). Left out: kept.",
+      }),
+      hiddenAgents: z
+        .array(z.string().min(1).max(64))
+        .max(SIDEBAR_HIDDEN_LIMIT)
+        .optional()
+        .openapi({
+          description: `Ids of the agents you took off your own list, at most ${SIDEBAR_HIDDEN_LIMIT}. They keep working, and stay in Team and in search. Left out: kept as stored.`,
         }),
     })
     .openapi("SidebarView");
@@ -1143,7 +1324,7 @@ export function managementRoutes(deps: AppDeps) {
       path: "/organizations/{orgId}/me/sidebar/view",
       tags: ["Members"],
       security,
-      summary: "How your sidebar shows the agents, and what you pinned, in this workspace",
+      summary: "How your sidebar shows the agents, your Favoritos and your sections, in this workspace",
       request: { params: OrgParams },
       responses: { 200: json(z.object({ view: SidebarView })), ...errors },
     }),
@@ -1159,8 +1340,9 @@ export function managementRoutes(deps: AppDeps) {
       path: "/organizations/{orgId}/me/sidebar/view",
       tags: ["Members"],
       security,
-      summary: "Keep how your sidebar shows the agents, and what you pinned, in this workspace",
-      description: "Yours alone, on every device. Replaces the view; the tools' places and the orders stay.",
+      summary: "Keep how your sidebar shows the agents, your Favoritos and your sections, in this workspace",
+      description:
+        "Yours alone, on every device. Replaces the fields given; a field left out, the tools' places and the orders stay.",
       request: { params: OrgParams, body: body(z.object({ view: SidebarView })) },
       responses: { 200: json(z.object({ view: SidebarView })), ...errors },
     }),
@@ -1170,7 +1352,7 @@ export function managementRoutes(deps: AppDeps) {
     },
   );
 
-  const inviteUrl = (token: string) => `${config.PUBLIC_URL.replace(/\/$/, "")}/invite/${token}`;
+  const inviteUrl = (base: string, token: string) => `${base}/invite/${token}`;
 
   app.openapi(
     createRoute({
@@ -1185,6 +1367,7 @@ export function managementRoutes(deps: AppDeps) {
     async (c) => {
       const { orgId } = c.req.valid("param");
       const rows = await listInvitationsWithStatus(db, c.get("user").id, orgId, new Date(), config.AGENTES_SECRET);
+      const base = await requestBaseUrl(deps, c.req.raw.headers);
       return c.json(
         {
           invitations: rows.map((i) => ({
@@ -1195,10 +1378,11 @@ export function managementRoutes(deps: AppDeps) {
             channelIds: i.channelIds,
             agentIds: i.agentIds,
             status: i.status,
+            undelivered: i.undelivered,
             expiresAt: i.expiresAt.toISOString(),
             createdAt: i.createdAt.toISOString(),
             invitedBy: i.invitedBy,
-            url: i.token ? inviteUrl(i.token) : null,
+            url: i.token ? inviteUrl(base, i.token) : null,
           })),
         },
         200,
@@ -1293,6 +1477,7 @@ export function managementRoutes(deps: AppDeps) {
         ...c.req.valid("json"),
         secret: config.AGENTES_SECRET,
       });
+      const base = await requestBaseUrl(deps, c.req.raw.headers);
       for (const r of results) {
         if (r.status !== "invited") continue;
         await queueInvitationEmail(db, {
@@ -1300,7 +1485,7 @@ export function managementRoutes(deps: AppDeps) {
           invitationId: r.invitationId,
           email: r.email,
           role: "member",
-          url: inviteUrl(r.token),
+          url: inviteUrl(base, r.token),
           inviterId: c.get("user").id,
           secret: config.AGENTES_SECRET,
         });
@@ -1310,7 +1495,7 @@ export function managementRoutes(deps: AppDeps) {
         {
           results: results.map((r) =>
             r.status === "invited"
-              ? { email: r.email, status: r.status, invitationId: r.invitationId, url: inviteUrl(r.token) }
+              ? { email: r.email, status: r.status, invitationId: r.invitationId, url: inviteUrl(base, r.token) }
               : { email: r.email, status: r.status, ...(r.invitationId ? { invitationId: r.invitationId } : {}) },
           ),
         },
@@ -1332,7 +1517,7 @@ export function managementRoutes(deps: AppDeps) {
     }),
     async (c) => {
       const { orgId, invitationId } = c.req.valid("param");
-      const { invitation, token } = await resendInvitation(
+      const { invitation, token, unsuppress } = await resendInvitation(
         db,
         c.get("user").id,
         orgId,
@@ -1340,17 +1525,19 @@ export function managementRoutes(deps: AppDeps) {
         new Date(),
         config.AGENTES_SECRET,
       );
+      const base = await requestBaseUrl(deps, c.req.raw.headers);
       await queueInvitationEmail(db, {
         orgId,
         invitationId,
         email: invitation.email,
         role: invitation.role,
-        url: inviteUrl(token),
+        url: inviteUrl(base, token),
         inviterId: c.get("user").id,
         secret: config.AGENTES_SECRET,
+        unsuppress,
       });
       deps.wakeWorkers?.();
-      return c.json({ url: inviteUrl(token), expiresAt: invitation.expiresAt.toISOString() }, 200);
+      return c.json({ url: inviteUrl(base, token), expiresAt: invitation.expiresAt.toISOString() }, 200);
     },
   );
 
@@ -1499,6 +1686,7 @@ export function managementRoutes(deps: AppDeps) {
                 }),
                 endpoint: Model.shape.endpoint,
                 unpriced: Model.shape.unpriced,
+                estimated: Model.shape.estimated,
               }),
             ),
             providers: z.array(
@@ -1530,6 +1718,7 @@ export function managementRoutes(deps: AppDeps) {
             ...(m.pick !== undefined ? { pick: m.pick } : {}),
             ...(m.tier ? { tier: m.tier } : {}),
             ...pickerEndpoint(id, m),
+            ...(m.estimated ? { estimated: true } : {}),
           })),
           providers: providerIds.map((id) => ({
             id,
@@ -1559,9 +1748,17 @@ export function managementRoutes(deps: AppDeps) {
       const userId = c.get("user").id;
       const d = await agentDetail(db, userId, orgId, agentId);
       const v = agentView(d.agent);
-      const [seesCost, viewer] = await Promise.all([canViewCost(db, userId, orgId), getMembership(db, userId, orgId)]);
+      const [seesCost, viewer, camera] = await Promise.all([
+        canViewCost(db, userId, orgId),
+        getMembership(db, userId, orgId),
+        agentCamera(db, orgId, agentId),
+      ]);
       const seesDetails = seesAgentDetails(d.agent, userId, viewer);
-      const month = seesDetails
+      // A private agent's link opens nothing for who sees neither its details nor its facts.
+      if (hidesAgentPage(d.agent, userId, viewer)) throw new NotFoundError("Agent not found");
+      const factsOnly = seesAgentFactsOnly(d.agent, userId, viewer);
+      const seesUsage = seesDetails || factsOnly;
+      const month = seesUsage
         ? d.month
         : { ...d.month, budgetUsedPercent: 0, tokens: 0, runs: 0, failures: 0, byDay: [] };
       return c.json(
@@ -1573,6 +1770,7 @@ export function managementRoutes(deps: AppDeps) {
           instructions: seesDetails ? v.instructions : "",
           model: v.model,
           ownerUserId: v.ownerUserId,
+          ownerRoleId: v.ownerRoleId ?? null,
           credentialId: seesDetails ? d.agent.credentialId : null,
           budgetUsedPercent: month.budgetUsedPercent,
           ...(seesCost
@@ -1589,11 +1787,20 @@ export function managementRoutes(deps: AppDeps) {
           audience: audienceOf(d.agent),
           audienceMode: d.agent.audienceMode,
           canTalk: canTalkTo(d.agent, userId, speakerOf(viewer)),
+          ...agentRights(d.agent, userId, viewer),
+          editors: seesUsage ? editorsOf(d.agent) : { userIds: [], roleIds: [] },
           seesDetails,
+          factsOnly,
           appearance: v.appearance,
           mediaReplies: v.mediaReplies,
+          voiceId: v.voiceId,
+          callLook: v.callLook,
+          callPace: v.callPace,
+          cameraScene: camera?.scene ?? null,
           channels: d.channels,
           createdAt: v.createdAt.toISOString(),
+          createdByUserId: seesUsage ? d.createdByUserId : null,
+          lastActivityAt: seesUsage ? (d.lastRunAt?.toISOString() ?? null) : null,
         },
         200,
       );
@@ -1779,29 +1986,6 @@ export function managementRoutes(deps: AppDeps) {
 
   app.openapi(
     createRoute({
-      method: "post",
-      path: "/organizations/{orgId}/runs/{runId}/stop-reason",
-      tags: ["Usage"],
-      security,
-      summary: "Say why you stopped an agent's task (ADR 0128): the agent reads it",
-      description:
-        "Only who stopped it, once. The notice in that conversation (`meta.notice.kind = run_stopped`) gets the reason; 404 when the task wasn't stopped by a person.",
-      request: {
-        params: OrgParams.extend({ runId: z.uuid() }),
-        body: body(z.object({ reason: z.string().min(1).max(STOP_REASON_MAX) })),
-      },
-      responses: { 200: json(z.object({ messageId: z.uuid() })), ...errors },
-    }),
-    async (c) => {
-      const { orgId, runId } = c.req.valid("param");
-      const { reason } = c.req.valid("json");
-      const out = await setStopReason({ db, pubsub: adapters.pubsub }, c.get("user").id, orgId, runId, reason);
-      return c.json(out, 200);
-    },
-  );
-
-  app.openapi(
-    createRoute({
       method: "get",
       path: "/organizations/{orgId}/task-manager/{runId}/steps",
       tags: ["Usage"],
@@ -1867,12 +2051,49 @@ export function managementRoutes(deps: AppDeps) {
   app.openapi(
     createRoute({
       method: "post",
+      path: "/organizations/{orgId}/agents-pause",
+      tags: ["Usage"],
+      security,
+      summary: "Pause every agent and routine of the workspace (ADR 0340)",
+      description:
+        "Administrators only. What is at work stops at its last step and waits; routines skip their slots; a person's message is answered with `run.org_agents_paused`. Already paused, it keeps who did and since when.",
+      request: { params: OrgParams },
+      responses: { 200: json(z.object({ paused: AgentsPause })), ...errors },
+    }),
+    async (c) => {
+      const pause = await pauseAgents({ db, pubsub: adapters.pubsub }, c.get("user").id, c.req.valid("param").orgId);
+      return c.json({ paused: pause && { at: pause.at.toISOString(), by: pause.by } }, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "delete",
+      path: "/organizations/{orgId}/agents-pause",
+      tags: ["Usage"],
+      security,
+      summary: "Let every agent and routine go on (ADR 0340)",
+      description:
+        "Administrators only. What the pause stopped goes on, the oldest first and spaced; anything it held for more than 7 days ends instead, and a routine paused on its own stays paused. 403 `org.paused` while whoever runs the server holds the workspace: that isn't lifted here.",
+      request: { params: OrgParams },
+      responses: { 200: json(z.object({ resumed: z.number().int() })), ...errors },
+    }),
+    async (c) => {
+      const out = await resumeAgents({ db, pubsub: adapters.pubsub }, c.get("user").id, c.req.valid("param").orgId);
+      if (out.resumed > 0) deps.wakeWorkers?.();
+      return c.json(out, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
       path: "/organizations/{orgId}/task-manager/continue",
       tags: ["Usage"],
       security,
-      summary: "Continuar agora on several runs paused near a limit (ADR 0118): each goes on until that window resets",
+      summary: "Continue several tasks: paused near a limit (ADR 0118), or stopped for lack of credit",
       description:
-        "For who may press it on each run's card or routine (`wait.canContinue`). Runs that moved on are skipped. Refused for every run, the first refusal comes back: 403 `run.answer_forbidden`, or 409 `run.continue_extra_off` / `run.continue_extra_used_up` when going on would pass the plan without paid extra usage.",
+        "For who may press it on each run's card or routine (`wait.canContinue`, or `canContinue` of one that ended). A paused run goes on until its window resets; one that stopped for lack of credit starts again on the message that asked, or goes on from what it had done, and a routine's that had done nothing runs again now. 403 `org.paused` while the workspace is still on hold. Runs that moved on are skipped. Refused for every run, the first refusal comes back: 403 `run.answer_forbidden`, or 409 `run.continue_extra_off` / `run.continue_extra_used_up` when going on would pass the plan without paid extra usage.",
       request: {
         params: OrgParams,
         body: {
@@ -1885,9 +2106,45 @@ export function managementRoutes(deps: AppDeps) {
     async (c) => {
       const { orgId } = c.req.valid("param");
       const { runIds } = c.req.valid("json");
-      const out = await continuePausedRuns({ db, pubsub: adapters.pubsub }, c.get("user").id, orgId, runIds);
+      const out = await continueTasks(
+        { ...aiStatusDeps(deps), db, pubsub: adapters.pubsub },
+        c.get("user").id,
+        orgId,
+        runIds,
+      );
       if (out.continued > 0) deps.wakeWorkers?.();
       return c.json(out, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/organizations/{orgId}/runs/{runId}/work-thread",
+      tags: ["Usage"],
+      security,
+      summary: "Continue a live job in its progress card's thread or return it to the main conversation",
+      description:
+        "Only the requester. Open questions and approvals follow the work. Setting the same destination twice is safe.",
+      request: { params: OrgParams.extend({ runId: z.uuid() }), body: body(z.object({ inThread: z.boolean() })) },
+      responses: {
+        200: json(
+          z.object({
+            work: WorkView,
+            messageIds: z.array(z.uuid()),
+            threadAfterReturn: z.object({ replyCount: z.number().int(), idle: z.boolean() }).nullable().optional(),
+          }),
+        ),
+        ...errors,
+      },
+    }),
+    async (c) => {
+      const { orgId, runId } = c.req.valid("param");
+      const { inThread } = c.req.valid("json");
+      return c.json(
+        await setWorkThread({ db, pubsub: adapters.pubsub }, c.get("user").id, orgId, runId, inThread),
+        200,
+      );
     },
   );
 
@@ -1898,9 +2155,9 @@ export function managementRoutes(deps: AppDeps) {
       tags: ["Usage"],
       security,
       summary:
-        "Continue a run a person stopped, or one that reached its step limit or stopped because it got stuck (same people as stopping it): a new run of the agent picks up where it stopped",
+        "Continue a run a person stopped, long work its AI provider cut off, or an answer cut off midway (same people as stopping it): a new run of the agent picks up where it stopped",
       description:
-        "Only for a run stopped by a person while it worked, one that ended at its step limit (its reply has `meta.stepLimit`, with `stuck: true` when it stopped because it went in circles), or a catch-up skipped as already handled (\"Responder mesmo assim\" on its note, `meta.usageWait.closed`, ADR 0136: also anyone who asked in it, for 7 days; the new run reads the catch-up and can't pass, and that conversation isn't skipped again for 7 days); once per reply (`meta.canceled.continuedRunId`, `meta.stepLimit.continuedRunId`, `meta.usageWait.continuedRunId`). 409 `run.not_continuable` otherwise, 409 `run.agent_busy` while the agent already works in that conversation. The channel hears `run.continued`.",
+        "Only for a run stopped by a person while it worked, long work its AI provider cut off (its end home has `meta.workEnd`), an answer its AI's program or a server restart cut off midway (`continuable` in its `meta.brainInterrupted` or `meta.interrupted`), or a catch-up skipped as already handled (\"Responder mesmo assim\" on its note, `meta.usageWait.closed`, ADR 0136: also anyone who asked in it, for 7 days; the new run reads the catch-up and can't pass, and that conversation isn't skipped again for 7 days); once per reply (`meta.canceled.continuedRunId`, `meta.workEnd.continuedRunId`, `meta.usageWait.continuedRunId`, `meta.brainInterrupted.continuedRunId`, `meta.interrupted.continuedRunId`). 409 `run.not_continuable` otherwise, 409 `run.agent_busy` while the agent already works in that conversation. The channel hears `run.continued`.",
       request: { params: OrgParams.extend({ runId: z.uuid() }) },
       responses: { 200: json(z.object({ runId: z.uuid() })), ...errors },
     }),
@@ -1932,7 +2189,7 @@ export function managementRoutes(deps: AppDeps) {
               .openapi({ description: "Calls the server pays for (Jev), not in the total." }),
             byKind: z.array(
               z.object({
-                kind: z.enum(["agent", "router", "embedding", "summary"]),
+                kind: z.enum(["agent", "router", "embedding", "summary", "image", "video", "voice"]),
                 calls: z.number(),
                 partialCalls: z.number(),
                 inputTokens: z.number(),

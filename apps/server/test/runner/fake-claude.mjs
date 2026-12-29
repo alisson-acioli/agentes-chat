@@ -4,7 +4,7 @@
 // $ANTHROPIC_AUTH_TOKEN, the OAuth token it holds (`oauthToken`: read where
 // $CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR says, as Claude Code does, or $CLAUDE_CODE_OAUTH_TOKEN),
 // $CLAUDE_CODE_OAUTH_TOKEN itself (`oauthEnv`), the descriptor (`oauthFd`) and its `--settings`
-// file's `env` and its `--append-system-prompt-file`'s text (`system`) to $FAKE_CLAUDE_LOG (one JSON line).
+// file's `env` and its `--append-system-prompt-file` or `--system-prompt-file`'s text (`system`) to $FAKE_CLAUDE_LOG (one JSON line).
 // Prompts drive it: "CRASH" exits mid-turn once (marker file in the log's
 // folder), "SLOW" answers after 300 ms, "TOOL" calls one of our tools and one
 // of its own, "LIMIT" hits the plan limit, "AUTH" fails to authenticate,
@@ -14,9 +14,17 @@
 // deltas, each 150 ms before the next line, "KEY401" is refused by the endpoint and retries for good
 // (as Claude Code 2.1.310 does, ten times with backoff), "ASKCONTROL" asks for an elicitation on stdout and answers
 // with what it got back, "ECHOSHAPE" prints a token-shaped text in two deltas, "ECHOLONGSHAPE" one that goes on over
-// three after its prefix, "KEY403" is forbidden by it (a model or account switched off). Control requests: `initialize`, and `get_usage`
-// as $FAKE_CLAUDE_USAGE says ("" a Max plan's windows, "signed_out", "error",
-// "hang": never).
+// three after its prefix, "KEY403" is forbidden by it (a model or account switched off), "HANG…" (the API's pings
+// going on in "HANGPING", inside an open thinking block in "HANGTHINK"), "LONGTHINK", "LONGTOOL", "OURTOOLWAIT",
+// "RETRYWAIT" and "QUIETWAIT" go quiet (see below), "THOUGHT" thinks in two blocks first (one with 10 characters of text,
+// one whose text is left out; its API request said 30 ms before), "ECHOMODEL" answers with the model and effort it runs on. Control requests:
+// `initialize`, `get_usage` as $FAKE_CLAUDE_USAGE says ("" a Max plan's windows, "signed_out", "error", "hang": never),
+// and `set_model` and `apply_flag_settings` (`effortLevel`, `env`), which switch what "ECHOMODEL" and "ECHOBODY" say
+// (and `get_settings` shows) unless $FAKE_CLAUDE_NO_SWITCH is "refuse" (an error answer), "silent" (none) or "flag_wins" (the effort says
+// success and stays the `--effort` one). "ECHOBODY" answers with $CLAUDE_CODE_EXTRA_BODY as its settings have it now;
+// "OWNCALL" opens a call of ours and then a WebFetch of its own first; with $FAKE_CLAUDE_REFUSES_BODY the API answers
+// 400 to a request that carries one. The model's safeguards stop "WORKSOUT" while it carries one, in Claude Code's words
+// (2.1.353), and "WORKSOUTALWAYS" whatever it carries.
 // With `--json-schema` it is a route (`brain.route`): the prompt on stdin, one JSON result whose
 // `structured_output` gives the schema's first handle 0.9, and a line with the system prompt and the
 // prompt in the log. "SLOW_ROUTE" never answers, "BAD_ROUTE" answers no JSON.
@@ -25,6 +33,7 @@
 // config folder ($CLAUDE_CONFIG_DIR, else ~/.claude: a `.credentials.json` there); otherwise its result is
 // "Not logged in · Please run /login" (exit 1). "SLOWTASK" takes 30 s, "SLOWKEY" 3 s, "ECHOKEY" answers with
 // $ANTHROPIC_AUTH_TOKEN, "NOSESSION" refuses its session flag after 1.5 s (exit 1).
+import { spawn } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -57,20 +66,26 @@ if (log) {
   const oauthEnv = process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null;
   const baseUrl = process.env.ANTHROPIC_BASE_URL ?? null;
   const compactWindow = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW ?? null;
+  const tz = process.env.TZ ?? null;
+  const tmpdir = process.env.TMPDIR ?? null;
   const autoMemoryOff = process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY ?? null;
+  const mcpResultFiles = process.env.ENABLE_MCP_LARGE_OUTPUT_FILES ?? null;
   const at = args.indexOf("--settings");
   let settingsEnv = null;
+  let cleanupDays = null;
   try {
-    settingsEnv = at >= 0 ? (JSON.parse(readFileSync(args[at + 1], "utf8")).env ?? null) : null;
+    const settings = at >= 0 ? JSON.parse(readFileSync(args[at + 1], "utf8")) : {};
+    settingsEnv = settings.env ?? null;
+    cleanupDays = settings.cleanupPeriodDays ?? null;
   } catch {}
-  const sysAt = args.indexOf("--append-system-prompt-file");
+  const sysAt = args.findIndex((a) => a === "--append-system-prompt-file" || a === "--system-prompt-file");
   let system = null;
   try {
     system = sysAt >= 0 ? readFileSync(args[sysAt + 1], "utf8") : null;
   } catch {}
   appendFileSync(
     log,
-    `${JSON.stringify({ pid: process.pid, args, configDir, cwd: process.cwd(), apiKey, authToken, oauthToken, oauthEnv, oauthFd, baseUrl, settingsEnv, compactWindow, autoMemoryOff, system })}\n`,
+    `${JSON.stringify({ pid: process.pid, args, configDir, cwd: process.cwd(), apiKey, authToken, oauthToken, oauthEnv, oauthFd, baseUrl, settingsEnv, cleanupDays, compactWindow, tz, tmpdir, autoMemoryOff, mcpResultFiles, system })}\n`,
   );
 }
 const flag = (name) => {
@@ -82,6 +97,10 @@ if (flag("--json-schema") !== undefined) {
   process.exit(0);
 }
 if (flag("--input-format") === undefined) await task();
+if (args.includes("--system-prompt-file")) {
+  (await import("./fake-claude-voice.mjs")).speak();
+  await new Promise(() => {});
+}
 
 async function task() {
   let prompt = "";
@@ -145,6 +164,20 @@ if (flag("--session-id") && process.env.FAKE_CLAUDE_SESSION_TAKEN) {
   process.exit(1);
 }
 const out = (o) => process.stdout.write(`${JSON.stringify({ ...o, session_id: session })}\n`);
+// $FAKE_CLAUDE_EMPTY_TRANSCRIPT: a transcript file that holds no conversation while it is empty. As Claude Code 2.1.354
+// then: `--resume` is refused as the turn's result, and `--session-id` refuses the id while the file is there.
+const emptyTranscript = process.env.FAKE_CLAUDE_EMPTY_TRANSCRIPT;
+if (emptyTranscript && existsSync(emptyTranscript) && readFileSync(emptyTranscript, "utf8") === "") {
+  if (flag("--session-id")) {
+    process.stderr.write(`Session ID ${session} is already in use.\n`);
+    process.exit(1);
+  }
+  await new Promise((resolve) => process.stdin.once("data", resolve));
+  const why = `No conversation found with session ID: ${session}`;
+  process.stderr.write(`${why}\n`);
+  out({ type: "result", subtype: "error_during_execution", is_error: true, num_turns: 0, errors: [why] });
+  process.exit(1);
+}
 // $FAKE_CLAUDE_VERSION: the version its init line says (logs only).
 const version = process.env.FAKE_CLAUDE_VERSION;
 // $FAKE_CLAUDE_CAPS: its init `capabilities`, comma-separated (unset: none, an old CLI that can't be steered).
@@ -166,9 +199,23 @@ const mcpServers = (() => {
   }
 })();
 const toolsFlag = flag("--tools");
+// $FAKE_CLAUDE_LOCAL_TOOLS: the tools of the owner's servers it loads, as JSON by server name. As Claude Code does, a
+// tool its `--settings` deny takes is left off the list, unless $FAKE_CLAUDE_KEEPS_DENIED (a version that wouldn't).
+const denied = (() => {
+  try {
+    return JSON.parse(readFileSync(flag("--settings") ?? "", "utf8")).permissions?.deny ?? [];
+  } catch {
+    return [];
+  }
+})();
+const localTools = Object.entries(JSON.parse(process.env.FAKE_CLAUDE_LOCAL_TOOLS || "{}"))
+  .filter(([server]) => mcpServers.includes(server))
+  .flatMap(([server, tools]) => tools.map((tool) => `mcp__${server.replace(/[^A-Za-z0-9_-]/g, "_")}__${tool}`))
+  .filter((name) => process.env.FAKE_CLAUDE_KEEPS_DENIED || !denied.includes(name));
 const initTools = [
   ...(toolsFlag === undefined ? ["Bash", "Read", "Edit"] : toolsFlag.split(",").filter(Boolean)),
   ...(mcpServers.includes("agentes") ? ["mcp__agentes__post_message"] : []),
+  ...localTools,
   ...(process.env.FAKE_CLAUDE_EXTRA_TOOL ? [process.env.FAKE_CLAUDE_EXTRA_TOOL] : []),
 ];
 // Claude Code says `init` as each turn starts.
@@ -183,6 +230,13 @@ const init = () =>
       ? {}
       : { tools: initTools, mcp_servers: mcpServers.map((name) => ({ name, status: "connected" })) }),
   });
+// `--debug-file`: Claude Code's debug log, its lines as it writes them (a hook's output on a line of its own after it).
+const debugFile = flag("--debug-file");
+const debugLine = (level, said) => {
+  if (debugFile) appendFileSync(debugFile, `${new Date().toISOString()} [${level}] ${said}\n`);
+};
+debugLine("DEBUG", "[STARTUP] setup() completed in 41ms");
+debugLine("DEBUG", '"Hook SessionStart:startup (SessionStart) success:\nthe words a hook said"');
 init();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let turns = 0;
@@ -191,6 +245,14 @@ const queue = [];
 let wake = null;
 let closed = false;
 let controlAnswer = null;
+let liveModel = flag("--model") ?? null;
+let liveEffort = flag("--effort") ?? null;
+let liveBody = "";
+/** What each call of "OWNCALL" would have carried, as it ran. */
+const calledWith = [];
+try {
+  liveBody = JSON.parse(readFileSync(flag("--settings"), "utf8")).env?.CLAUDE_CODE_EXTRA_BODY ?? "";
+} catch {}
 const rl = createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   let control = null;
@@ -331,6 +393,122 @@ async function answer(line) {
     await sleep(20);
     process.exit(3);
   }
+  // Silence: "HANGMODEL" starts the model's answer and goes quiet, once (its resumed process answers); "HANGPING" the
+  // same while the API's pings go on every 40 ms (as Claude Code passes them on over an answer that stopped coming);
+  // "HANGTHINK" the same inside an open thinking block (a think whose text is omitted, that never ends); "LONGTHINK"
+  // thinks 900 ms with only pings inside its open block, then answers;
+  // "HANGTOOL" runs a shell command with a 50 ms timeout that never ends, once, in a process group of its own as Claude
+  // Code starts one (its pid in "<marker>-child"); "LONGTOOL" a command with a 2500 ms timeout, quiet 2000 ms till its
+  // result; "HANGEVER" goes quiet every time;
+  // "OURTOOLWAIT" calls one of our tools, quiet 700 ms till its result; "RETRYWAIT" says it retries in 800 ms and is
+  // quiet 600 ms; "QUIETWAIT" is quiet 1500 ms, then answers.
+  const hung = marker ? `${marker}-hung` : "";
+  const hangOnce =
+    (prompt.includes("HANGMODEL") ||
+      prompt.includes("HANGPING") ||
+      prompt.includes("HANGTHINK") ||
+      prompt.includes("HANGTOOL")) &&
+    hung &&
+    !existsSync(hung);
+  if (hangOnce || prompt.includes("HANGEVER")) {
+    if (hung) writeFileSync(hung, "");
+    if (prompt.includes("HANGTOOL")) {
+      const child = spawn("sleep", ["999"], { detached: true, stdio: "ignore" });
+      writeFileSync(`${marker}-child`, String(child.pid));
+      out({
+        type: "assistant",
+        message: {
+          content: [{ type: "tool_use", id: "h1", name: "Bash", input: { command: "sleep 999\nmore", timeout: 50 } }],
+        },
+        parent_tool_use_id: null,
+      });
+    } else {
+      out({
+        type: "stream_event",
+        event: { type: "message_start", message: { id: "msg_hang" } },
+        parent_tool_use_id: null,
+      });
+      if (prompt.includes("HANGTHINK")) {
+        out({
+          type: "stream_event",
+          event: { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+          parent_tool_use_id: null,
+        });
+      }
+      if (prompt.includes("HANGPING") || prompt.includes("HANGTHINK")) {
+        setInterval(() => out({ type: "stream_event", event: { type: "ping" }, parent_tool_use_id: null }), 40);
+      }
+    }
+    await sleep(600_000);
+    return;
+  }
+  if (prompt.includes("LONGTHINK")) {
+    const ev = (event) => out({ type: "stream_event", event, parent_tool_use_id: null });
+    ev({ type: "message_start", message: { id: "msg_think" } });
+    ev({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } });
+    const pings = setInterval(() => ev({ type: "ping" }), 40);
+    await sleep(900);
+    clearInterval(pings);
+    ev({ type: "content_block_stop", index: 0 });
+  }
+  if (prompt.includes("THOUGHT")) {
+    // Claude Code says it right before it sends the API request.
+    out({ type: "system", subtype: "status", status: "requesting" });
+    await sleep(30);
+    out({
+      type: "stream_event",
+      event: { type: "message_start", message: { id: "msg_thought" } },
+      parent_tool_use_id: null,
+    });
+    await sleep(50);
+    const block = (b) =>
+      out({ type: "assistant", message: { id: "msg_thought", content: [b] }, parent_tool_use_id: null });
+    block({ type: "thinking", thinking: "abcdefghij", signature: "sig" });
+    block({ type: "redacted_thinking", data: "opaque" });
+  }
+  if (prompt.includes("LONGTOOL")) {
+    out({
+      type: "assistant",
+      message: { content: [{ type: "tool_use", id: "l1", name: "Bash", input: { command: "make", timeout: 2500 } }] },
+      parent_tool_use_id: null,
+    });
+    await sleep(2000);
+    out({
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: "l1", content: "built" }] },
+      parent_tool_use_id: null,
+    });
+  }
+  if (prompt.includes("OURTOOLWAIT")) {
+    out({
+      type: "assistant",
+      message: { content: [{ type: "tool_use", id: "o1", name: "mcp__agentes__search_context", input: { q: "x" } }] },
+      parent_tool_use_id: null,
+    });
+    await sleep(700);
+    out({
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: "o1", content: "found" }] },
+      parent_tool_use_id: null,
+    });
+  }
+  if (prompt.includes("RETRYWAIT")) {
+    debugLine(
+      "DEBUG",
+      "[API REQUEST] /v1/messages x-client-request-id=0f0e5b55-7e6c-4b51-9c3c-2f1d8f5a7c01 source=sdk",
+    );
+    debugLine("ERROR", "API error (attempt 1/10): 529 overloaded_error for ana@example.com");
+    out({
+      type: "system",
+      subtype: "api_retry",
+      attempt: 1,
+      max_retries: 10,
+      retry_delay_ms: 800,
+      error: "overloaded",
+    });
+    await sleep(600);
+  }
+  if (prompt.includes("QUIETWAIT")) await sleep(1500);
   if (prompt.includes("ASKCONTROL")) {
     out({
       type: "control_request",
@@ -411,6 +589,53 @@ async function answer(line) {
     });
     return;
   }
+  if (liveBody && process.env.FAKE_CLAUDE_REFUSES_BODY) {
+    const text = 'API Error: 400 "thinking.type.between_tools" is not supported for this model.';
+    out({
+      type: "assistant",
+      error: "invalid_request",
+      message: { id: "refused", model: "<synthetic>", content: [{ type: "text", text }] },
+      parent_tool_use_id: null,
+    });
+    out({ type: "result", subtype: "success", is_error: true, result: text, usage: {} });
+    return;
+  }
+  if (prompt.includes("WORKSOUTALWAYS") || (liveBody && prompt.includes("WORKSOUT"))) {
+    const text =
+      "API Error: Sonnet 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup).\n\n" +
+      "It looked like a request for Claude's internal reasoning.\n\nDetails: `[reasoning_extraction]`";
+    out({ type: "system", subtype: "model_refusal_no_fallback" });
+    out({
+      type: "assistant",
+      error: "invalid_request",
+      message: { id: "stopped", model: "<synthetic>", content: [{ type: "text", text }] },
+      parent_tool_use_id: null,
+    });
+    out({
+      type: "result",
+      subtype: "success",
+      is_error: true,
+      result: text,
+      usage: {},
+      ...(read.length ? { user_message_uuid: read.at(-1), user_message_uuids: read } : {}),
+    });
+    return;
+  }
+  if (prompt.includes("OWNCALL")) {
+    for (const name of ["mcp__agentes__personal_browser", "WebFetch"]) {
+      out({
+        type: "stream_event",
+        event: {
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "tool_use", id: name, name, input: {} },
+        },
+        parent_tool_use_id: null,
+      });
+      await sleep(80);
+      calledWith.push(`${name}: ${liveBody}`);
+    }
+  }
   const half = Math.floor((heldToken ?? "").length / 2);
   const said = prompt.includes("ECHOKEY")
     ? [`token ${process.env.ANTHROPIC_AUTH_TOKEN} `, "printed"]
@@ -483,9 +708,15 @@ async function answer(line) {
         ? said.join("")
         : prompt.includes("ASKCONTROL")
           ? `control ${controlAnswer?.subtype}: ${controlAnswer?.error}`
-          : `echo ${turns}: ${prompt}${steered}`,
+          : prompt.includes("ECHOMODEL")
+            ? `model ${liveModel} effort ${liveEffort}`
+            : prompt.includes("OWNCALL")
+              ? calledWith.splice(0).join("\n")
+              : prompt.includes("ECHOBODY")
+                ? `body ${liveBody}`
+                : `echo ${turns}: ${prompt}${steered}`,
     usage: { input_tokens: 10, cache_read_input_tokens: 5, cache_creation_input_tokens: 1, output_tokens: 7 },
-    modelUsage: { [flag("--model") ?? "claude-sonnet"]: { inputTokens: 10, outputTokens: 7 } },
+    modelUsage: { [liveModel ?? "claude-sonnet"]: { inputTokens: 10, outputTokens: 7 } },
     ...(read.length && resultUuids ? { user_message_uuid: read.at(-1), user_message_uuids: read } : {}),
     ...(version ? { queued_turn_count: queue.length } : {}),
   });
@@ -508,6 +739,23 @@ function answerControl(req) {
     );
   const mode = process.env.FAKE_CLAUDE_USAGE ?? "";
   if (req.request?.subtype === "initialize") return reply("success", { response: { commands: [] } });
+  const switching = req.request?.subtype === "set_model" || req.request?.subtype === "apply_flag_settings";
+  if (switching && process.env.FAKE_CLAUDE_NO_SWITCH === "silent") return;
+  if (switching && process.env.FAKE_CLAUDE_NO_SWITCH === "refuse") return reply("error", { error: "not supported" });
+  if (req.request?.subtype === "set_model") {
+    liveModel = req.request.model ?? null;
+    return reply("success", { response: { model: liveModel } });
+  }
+  if (req.request?.subtype === "apply_flag_settings") {
+    const { settings = {} } = req.request;
+    if (process.env.FAKE_CLAUDE_NO_SWITCH !== "flag_wins" && "effortLevel" in settings)
+      liveEffort = settings.effortLevel ?? null;
+    // As Claude Code 2.1.353: the env given is put over its own, and one left out stays.
+    liveBody = settings.env?.CLAUDE_CODE_EXTRA_BODY ?? liveBody;
+    return reply("success", {});
+  }
+  if (req.request?.subtype === "get_settings")
+    return reply("success", { response: { applied: { model: liveModel, effort: liveEffort } } });
   if (req.request?.subtype !== "get_usage") return reply("error", { error: "not supported" });
   if (mode === "hang") return;
   if (mode === "error") return reply("error", { error: "get_usage failed" });

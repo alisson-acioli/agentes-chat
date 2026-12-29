@@ -1,6 +1,7 @@
 import type { PubSub } from "@agenteschat/adapters";
 import { and, type Database, desc, type Executor, eq, isNull, notInArray, schema, sql } from "@agenteschat/db";
 import { WIDGET_HISTORY_KEPT } from "@agenteschat/ui/widgets/spec";
+import { agentOwnerIds, OWNER_COLUMNS } from "../audience";
 import { notifyWidgetFailed, resolveWidgetNotices } from "../notification-producers";
 import { getMembership } from "../organizations";
 import type { RoutineRunEndStatus } from "../routine-ledger";
@@ -49,9 +50,11 @@ const NEEDS_AI = "missing_credential";
 const FOLDED: Readonly<Record<string, string>> = {
   no_ai: NEEDS_AI,
   credential_revoked: NEEDS_AI,
+  credential_unreadable: NEEDS_AI,
   credential_wrong_provider: NEEDS_AI,
   computer_timeout: "timeout",
   stale: "waiting_computer",
+  waiting_ai: NEEDS_AI,
   waiting_plan_late: "waiting_plan",
   waiting_budget_late: "waiting_budget",
 };
@@ -123,6 +126,31 @@ export async function changeOfRun(db: Executor, orgId: string, routineRunId: str
   return widgetChangeOf(rr?.event ?? null);
 }
 
+type WidgetWords = Pick<WidgetRow, "createdByUserId" | "promptBy" | "alertBy" | "alertEnabled" | "alertCondition">;
+
+/**
+ * Who wrote what the widget asks its agent: its instructions, and its alert's condition while that is on. Who last
+ * decided on it (`createdByUserId`) counts too. Null: words nobody can be named for.
+ */
+const writersOf = (w: WidgetWords): (string | null)[] => [
+  // Null, not empty: a row the version before `prompt_by` wrote.
+  ...(w.promptBy === null ? [w.createdByUserId] : w.promptBy.length > 0 ? w.promptBy : [null]),
+  ...(w.createdByUserId === null ? [] : [w.createdByUserId]),
+  ...(w.alertEnabled && w.alertCondition.trim() ? [w.alertBy] : []),
+];
+
+/** Whether someone else than `runsAs`, or nobody known, wrote part of what the widget asks its agent. */
+export const mixedWords = (w: WidgetWords, runsAs: string | null) => writersOf(w).some((by) => by !== runsAs);
+
+/**
+ * The writers (`promptBy`) of instructions an agent rewrote for `by`: it folds what they asked into words it read, so
+ * those keep their writers. `also`: someone else whose words it read.
+ */
+export function foldedBy(w: WidgetWords, by: string, also: string | null = null): string[] {
+  const all = new Set([...writersOf(w), by, ...(also ? [also] : [])]);
+  return all.has(null) ? [] : [...all].filter((id) => id !== null);
+}
+
 /** A routine run's event as a person's change request (`{ type: "widget.change", text, byUserId }`), or null. */
 export function widgetChangeOf(
   event: Record<string, unknown> | null,
@@ -133,15 +161,16 @@ export function widgetChangeOf(
 
 /**
  * Who hears that a widget stopped updating: its creator, else who looks after its routine, else the board's owner,
- * else the agent's owner; the first of them still in the workspace who sees the board (a private board's widget is
- * never named to anyone else).
+ * else the agent's owner (or a holder of its owner role, ADR 0085, addendum of 2026-11-21); the first of them still in
+ * the workspace who sees the board (a private board's widget is never named to anyone else).
  */
 async function failureRecipient(db: Executor, widget: WidgetRow, board: DashboardRow): Promise<string | null> {
   const [r] = widget.routineId
     ? await db.select({ creator: routines.createdByUserId }).from(routines).where(eq(routines.id, widget.routineId))
     : [];
-  const [a] = await db.select({ owner: agents.ownerUserId }).from(agents).where(eq(agents.id, widget.agentId));
-  const named = [widget.createdByUserId, r?.creator, board.ownerUserId, a?.owner].filter((u): u is string => !!u);
+  const [a] = await db.select(OWNER_COLUMNS).from(agents).where(eq(agents.id, widget.agentId));
+  const owners = a ? await agentOwnerIds(db, widget.orgId, a) : [];
+  const named = [widget.createdByUserId, r?.creator, board.ownerUserId, ...owners].filter((u): u is string => !!u);
   for (const userId of new Set(named)) {
     const membership = await getMembership(db, userId, widget.orgId);
     if (membership && dashboardRights(board, viewerOf(membership, userId)).see) return userId;
@@ -226,9 +255,11 @@ export async function holdWidgetForAi(deps: LedgerDeps, widget: WidgetRow, board
 
 /**
  * A refresh that ended without changing the widget (stopped, replaced): it shows what it showed before (its data,
- * or its failure); a first build that never got data fails as `stopped`.
+ * or its failure); a first build that never got data fails as `stopped`. Replaced by the next run (`superseded`), it
+ * still updates: that run settles it.
  */
 async function settleWidget(deps: LedgerDeps, widget: WidgetRow, board: DashboardRow, code: string) {
+  if (code === "superseded") return;
   if (widget.status !== "updating" && widget.status !== "building") return;
   if (!widget.spec && !widget.failureCode) {
     await failWidget(deps, widget, board, { code });
@@ -261,6 +292,7 @@ async function recordUpdateCost(db: Executor, orgId: string, routineRunId: strin
 /** Ends that say something is in the way of the widget's agent (not the routine failing): shown, never counted. */
 const WAITING_ENDS = new Set([
   "waiting_computer",
+  "waiting_ai",
   "waiting_plan",
   "waiting_budget",
   "stale",

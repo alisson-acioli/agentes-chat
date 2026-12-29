@@ -4,35 +4,53 @@ import { splitAtNames } from "@agenteschat/client/lib/text";
 import type { Expression } from "@agenteschat/ui/agent/engine";
 import { Fragment, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Pressable, Text as RNText, StyleSheet, View } from "react-native";
+import { Text as RNText, StyleSheet } from "react-native";
 import type { Gaze } from "@/agent/AgentAvatar";
+import { AuraFace } from "@/agent/AuraFace";
 import type { AgentLookInput } from "@/agent/looks";
 import { type AgentMode, agentLayout, framedByDefault } from "@/agent/poses";
-import { AgentAvatar, PersonAvatar, WithPresence } from "@/ui";
+import {
+  AgentAvatar,
+  type BadgePresence,
+  type ChipLine,
+  InlineMark,
+  PersonAvatar,
+  Pressable,
+  WithPresence,
+} from "@/ui";
 import { router } from "@/ui/navigation";
-import { usePresenceOf } from "../status/hooks";
-import { useDirectory } from "./hooks";
+import { os } from "@/ui/Text";
+import { weightOn, weights } from "@/ui/type-scale";
+import { useRowDirectory } from "../chat/row-data";
+import { useAgentPresence, usePersonPresence } from "../status/hooks";
 import { agentLook } from "./logic";
 import { usePersonPhoto } from "./photo";
 import { useSheetIfAny } from "./SheetHost";
 
+/** Whether a tile with this corner is a circle (its corner half its side): its aura and its badge follow the curve. */
+const isRound = (size: number, radius: number | undefined) => radius !== undefined && radius * 2 >= size;
+
 /**
  * A person's or an agent's face. Agents are living bodies; long lists pass
  * `live={false}` (a still frame). `presence`: its badge on the corner (ADR 0084), ringed in `ring` (the surface
- * behind; default the page's color).
+ * behind; default the page's color). In a conversation the directory is the one its rows share (`useRowDirectory`).
  */
 export function Face({
   who,
   size,
+  height,
   mode = "idle",
   live = true,
   framed,
   presence = false,
   ring,
   radius,
+  author = false,
 }: {
   who: { type: string; id: string | null } | null | undefined;
   size: number;
+  /** A person's block of a group's picture (`GroupFace`), this tall. */
+  height?: number;
   mode?: AgentMode;
   live?: boolean;
   /** Agents only: the sky tile (default by size, see AgentAvatar). */
@@ -41,8 +59,10 @@ export function Face({
   ring?: string;
   /** The tile's corner (default 30% of the side, see AgentAvatar). */
   radius?: number | undefined;
+  /** It stands for who wrote what follows (see AgentAvatar). */
+  author?: boolean;
 }) {
-  const dir = useDirectory();
+  const dir = useRowDirectory();
   const member = who?.type !== "agent" && who?.id ? dir.memberById.get(who.id) : undefined;
   const photo = usePersonPhoto(member ? (member.avatarUrl ?? member.image) : null);
   if (who?.type === "agent")
@@ -55,14 +75,37 @@ export function Face({
         framed={framed}
         presence={presence}
         ring={ring}
+        author={author}
         radius={radius}
       />
     );
-  const face = <PersonAvatar name={dir.nameOf(who) || "?"} size={size} photo={photo} radius={radius} />;
+  const face = <PersonAvatar name={dir.nameOf(who) || "?"} size={size} height={height} photo={photo} radius={radius} />;
   if (!presence || !who?.id) return face;
   return (
-    <Badged who={{ type: who.type, id: who.id }} size={size} ring={ring} inset={0}>
+    <PresentPersonFace userId={who.id} size={size} ring={ring} round={isRound(size, radius)}>
       {face}
+    </PresentPersonFace>
+  );
+}
+
+/** A person's face with their presence on the corner, drawn again only when theirs changes. */
+function PresentPersonFace({
+  userId,
+  size,
+  ring,
+  round,
+  children,
+}: {
+  userId: string;
+  size: number;
+  ring: string | undefined;
+  round: boolean;
+  children: ReactNode;
+}) {
+  const presence = usePersonPresence(userId)?.presence;
+  return (
+    <Badged presence={presence} size={size} ring={ring} inset={0} round={round}>
+      {children}
     </Badged>
   );
 }
@@ -73,7 +116,7 @@ export function Face({
  */
 export function OpensAgent({ agentId, children }: { agentId: string; children: ReactNode }) {
   const { t } = useTranslation();
-  const dir = useDirectory();
+  const dir = useRowDirectory();
   const sheet = useSheetIfAny();
   const agent = dir.anyAgent(agentId);
   if (!agent || !opensDetails(agent)) return <>{children}</>;
@@ -93,7 +136,34 @@ export function OpensAgent({ agentId, children }: { agentId: string; children: R
   );
 }
 
-/** An agent by id (its look from the directory); with `presence`, asleep while it is out of office. */
+/**
+ * `face` in its aura while `aura` (`AuraFace`), round with a round tile. Sized for it (`auraSize`: the conversation's
+ * pill, whose aura comes and goes with its agent's work) it always stands in its frame, drawn only while `aura`, so it
+ * keeps its parent and is never made anew (a blink, its animation started over); elsewhere it stands bare while it
+ * wears none.
+ */
+function inAura(
+  face: ReactNode,
+  color: string,
+  size: number,
+  aura: boolean,
+  auraSize: number | undefined,
+  round: boolean,
+) {
+  return aura || auraSize !== undefined ? (
+    <AuraFace color={color} size={size} side={auraSize} round={round} on={aura}>
+      {face}
+    </AuraFace>
+  ) : (
+    face
+  );
+}
+
+/**
+ * An agent by id (its look from the directory); with `presence`, asleep while it is out of office. At work (`mode`
+ * "run" or "think", or `aura` given) it wears its aura (`AuraFace`, the web's `AgentAura`), the one sign of an agent at
+ * work everywhere, and its "working" badge goes: the aura says it.
+ */
 export function AgentFace({
   agentId,
   size,
@@ -106,6 +176,12 @@ export function AgentFace({
   expression,
   bodyless,
   radius,
+  aura = mode === "run" || mode === "think",
+  auraSize,
+  ground,
+  nodKey,
+  nodAmp,
+  author = false,
 }: {
   agentId: string | null | undefined;
   size: number;
@@ -125,10 +201,24 @@ export function AgentFace({
   bodyless?: boolean | undefined;
   /** The tile's corner (default 30% of the side, see AgentAvatar). */
   radius?: number | undefined;
+  /** At work: its aura around it (by default while its `mode` is at work, "run" or "think"). */
+  aura?: boolean;
+  /**
+   * The side its aura is drawn for, when something round around it clips it (`AuraFace`'s `side`). Given, the face and
+   * its badge keep their frame as the aura comes and goes (`inAura`).
+   */
+  auraSize?: number | undefined;
+  /** Unframed, what it stands on when that is not the screen (see `AgentAvatar`). */
+  ground?: "light" | "dark" | undefined;
+  /** A call's nods (see `AgentAvatar`). */
+  nodKey?: number | undefined;
+  nodAmp?: number | undefined;
+  /** It stands for who wrote what follows (see `AgentAvatar`). */
+  author?: boolean;
 }) {
-  const dir = useDirectory();
+  const dir = useRowDirectory();
   const look = agentLook(agentId ? dir.anyAgent(agentId) : undefined);
-  const moment = { gaze, expression, bodyless, radius };
+  const moment = { gaze, expression, bodyless, radius, ground };
   if (presence && agentId)
     return (
       <PresentAgentFace
@@ -140,9 +230,11 @@ export function AgentFace({
         framed={framed}
         ring={ring}
         moment={moment}
+        aura={aura}
+        auraSize={auraSize}
       />
     );
-  return (
+  const face = (
     <AgentAvatar
       agent={look}
       size={size}
@@ -152,9 +244,13 @@ export function AgentFace({
       {...(gaze ? { gaze } : {})}
       {...(expression ? { expression } : {})}
       {...(bodyless ? { bodyless } : {})}
+      {...(ground ? { ground } : {})}
+      {...(nodKey ? { nodKey, ...(nodAmp ? { nodAmp } : {}) } : {})}
+      author={author}
       radius={radius}
     />
   );
+  return inAura(face, look.color, size, aura, auraSize, isRound(size, radius));
 }
 
 function PresentAgentFace({
@@ -166,6 +262,8 @@ function PresentAgentFace({
   framed,
   ring,
   moment,
+  aura,
+  auraSize,
 }: {
   agentId: string;
   look: AgentLookInput;
@@ -174,28 +272,46 @@ function PresentAgentFace({
   live: boolean;
   framed: boolean | undefined;
   ring: string | undefined;
+  aura: boolean;
+  auraSize: number | undefined;
   moment: {
     gaze?: Gaze | undefined;
     expression?: Expression | undefined;
     bodyless?: boolean | undefined;
     radius?: number | undefined;
+    ground?: "light" | "dark" | undefined;
   };
 }) {
-  const status = usePresenceOf().agent(agentId)?.status?.status;
-  const asleep = mode === "idle" && isOutOfOffice(status);
+  // Its own row of the statuses: the face draws again when this agent changes, not when any other does.
+  const shown = useAgentPresence(agentId);
+  const asleep = mode === "idle" && isOutOfOffice(shown?.status?.status);
+  const face = (
+    <AgentAvatar
+      agent={look}
+      size={size}
+      mode={asleep ? "sleep" : mode}
+      live={live}
+      framed={framed}
+      {...(moment.gaze ? { gaze: moment.gaze } : {})}
+      {...(moment.expression ? { expression: moment.expression } : {})}
+      {...(moment.bodyless ? { bodyless: true } : {})}
+      {...(moment.ground ? { ground: moment.ground } : {})}
+      radius={moment.radius}
+    />
+  );
+  // Wearing its aura, its "working" badge goes (as on the web): one sign of work on the face, never two. A face sized
+  // for its aura keeps the badge's frame as it comes and goes too.
+  const presence = aura && shown?.presence === "working" ? undefined : shown?.presence;
   return (
-    <Badged who={{ type: "agent", id: agentId }} size={size} ring={ring} inset={agentBadgeInset(look, size, framed)}>
-      <AgentAvatar
-        agent={look}
-        size={size}
-        mode={asleep ? "sleep" : mode}
-        live={live}
-        framed={framed}
-        {...(moment.gaze ? { gaze: moment.gaze } : {})}
-        {...(moment.expression ? { expression: moment.expression } : {})}
-        {...(moment.bodyless ? { bodyless: true } : {})}
-        radius={moment.radius}
-      />
+    <Badged
+      presence={presence}
+      size={size}
+      ring={ring}
+      inset={agentBadgeInset(look, size, framed)}
+      keep={auraSize !== undefined}
+      round={isRound(size, moment.radius)}
+    >
+      {inAura(face, look.color, size, aura, auraSize, isRound(size, moment.radius))}
     </Badged>
   );
 }
@@ -210,25 +326,38 @@ export function agentBadgeInset(look: AgentLookInput, size: number, framed?: boo
   return Math.round((size - agentLayout(size, accessory).inner) / 2);
 }
 
-/** A face with its presence (people's from the people, agents' from their work); none while it loads. */
+/**
+ * A face with its presence: an agent's says free, at work, waiting on you, out or offline (ADR 0084 addendum); a
+ * person's, theirs. None while it loads.
+ */
 function Badged({
-  who,
+  presence,
   size,
   ring,
   inset,
+  keep = false,
+  round = false,
   children,
 }: {
-  who: { type: string; id: string };
+  presence: BadgePresence | undefined;
   size: number;
   ring: string | undefined;
   inset: number;
+  /** In its frame with no presence too (`WithPresence`'s `keep`). */
+  keep?: boolean;
+  /** A round avatar: the badge on its curve (`WithPresence`'s `round`). */
+  round?: boolean;
   children: ReactNode;
 }) {
-  const of = usePresenceOf();
-  // An agent's face says free, at work, waiting on you, out or offline (ADR 0084 addendum); a person's, theirs.
-  const presence = who.type === "agent" ? of.agent(who.id)?.presence : of.person(who.id)?.presence;
   return (
-    <WithPresence size={size} presence={presence} inset={inset} {...(ring !== undefined ? { ring } : {})}>
+    <WithPresence
+      size={size}
+      presence={presence}
+      inset={inset}
+      keep={keep}
+      round={round}
+      {...(ring !== undefined ? { ring } : {})}
+    >
       {children}
     </WithPresence>
   );
@@ -242,23 +371,25 @@ function Badged({
 export function AgentWho({
   agentId,
   name,
-  size = 14,
+  line,
   lead = false,
 }: {
   agentId: string | null | undefined;
   name: string;
-  size?: number;
+  /** The line it stands in, as its `Text` sets it. */
+  line: ChipLine;
   lead?: boolean;
 }) {
   // A view inside a line of text sits on the baseline and iOS drops its margins, so the face touched the name: the
-  // room around it is text (a narrow space before, unless it opens the line, and after), and it is lowered to sit on
-  // the words' middle (its bottom on the baseline put it a little high next to lowercase text).
+  // room around it is text (a narrow space before, unless it opens the line, and after).
+  // In its sky tile, standing in its middle: bare, the body sits at its box's foot under the room kept for a hat, so
+  // the face read as sunk under the words and smaller than it is.
   return (
     <RNText style={whoStyles.who}>
       {lead ? "" : NARROW}
-      <View style={{ width: size, height: size, transform: [{ translateY: Math.round(size * 0.2) }] }}>
-        <AgentFace agentId={agentId} size={size} live={false} />
-      </View>
+      <InlineMark line={line} share={1}>
+        {(size) => <AgentFace agentId={agentId} size={size} live={false} framed />}
+      </InlineMark>
       {NARROW}
       {name}
     </RNText>
@@ -269,7 +400,7 @@ export function AgentWho({
 export function withAgentFaces(
   text: string,
   who: { name: string; agentId: string | null | undefined }[],
-  size?: number,
+  line: ChipLine,
 ) {
   const parts = splitAtNames(
     text,
@@ -282,7 +413,7 @@ export function withAgentFaces(
       <Fragment key={i}>{p}</Fragment>
     ) : (
       // biome-ignore lint/suspicious/noArrayIndexKey: same
-      <AgentWho key={i} agentId={who[p]?.agentId} name={who[p]?.name ?? ""} size={size} lead={i === 0} />
+      <AgentWho key={i} agentId={who[p]?.agentId} name={who[p]?.name ?? ""} line={line} lead={i === 0} />
     ),
   );
 }
@@ -291,6 +422,7 @@ export function withAgentFaces(
 const NARROW = "\u202F";
 
 const whoStyles = StyleSheet.create({
-  who: { fontWeight: "600" },
+  // Semibold on iOS; Material 3's medium (500) on Android, as the kit's text maps it.
+  who: { fontWeight: weightOn(os, weights.semibold) },
   pressed: { opacity: 0.6 },
 });

@@ -1,11 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { countQueries, eq, schema, sql } from "@agenteschat/db";
+import { and, countQueries, eq, schema, sql } from "@agenteschat/db";
 import {
+  ACCESS_COLUMNS,
   addChannelMember,
   addRunStep,
   cancelRun,
   continuePausedRuns,
+  continueRun,
   createAgent,
+  createRole,
+  createRoutine,
   drainOutbox,
   ForbiddenError,
   insertMessage,
@@ -13,13 +17,13 @@ import {
   type Membership,
   mayContinuePause,
   NotFoundError,
+  openAgentDm,
   openPersonAgentDm,
   postPersonMessage,
   sendNote,
-  setStopReason,
+  setMemberRoles,
   taskManager,
   taskSteps,
-  ValidationError,
 } from "../src";
 import { addMember, type Fixture, setup } from "./fixtures";
 
@@ -46,7 +50,14 @@ describe("work agents asked of each other (ADR 0128)", () => {
       f.db,
       f.owner.id,
       f.org.id,
-      { name: "Infra", handle: "infra", role: "Servers", instructions: "You run them.", credentialId: f.credential.id },
+      {
+        name: "Infra",
+        handle: "infra",
+        role: "Servers",
+        instructions: "You run them.",
+        credentialId: f.credential.id,
+        audienceMode: "everyone",
+      },
       { model: "claude-sonnet-5-5" },
     );
     await ask("@dev olha os bugs");
@@ -111,7 +122,14 @@ describe("work agents asked of each other (ADR 0128)", () => {
       f.db,
       f.owner.id,
       f.org.id,
-      { name: "Infra", handle: "infra", role: "Servers", instructions: "You run them.", credentialId: f.credential.id },
+      {
+        name: "Infra",
+        handle: "infra",
+        role: "Servers",
+        instructions: "You run them.",
+        credentialId: f.credential.id,
+        audienceMode: "everyone",
+      },
       { model: "claude-sonnet-5-5" },
     );
     const dm = await openPersonAgentDm(f.db, f.org.id, f.owner.id, f.agent.id);
@@ -206,6 +224,29 @@ describe("work agents asked of each other (ADR 0128)", () => {
     expect(view.tasks.find((t) => t.runId === asker.id)?.helpers).toBe(2);
   });
 
+  test("'Edit agents' sees it where its audience takes them, never a private agent's; admins always", async () => {
+    f = await setup();
+    const { infra, helper } = await delegated();
+    const keys = await createRole(f.db, f.owner.id, f.org.id, { name: "Agentes", permissions: ["manage_agents"] });
+    const lia = await addMember(f.db, f.org.id, "member", "lia");
+    await setMemberRoles(f.db, f.owner.id, f.org.id, lia.id, [keys.id]);
+    const walt = await addMember(f.db, f.org.id, "admin", "walt");
+    const listed = async (userId: string) =>
+      (await taskManager(f.db, userId, f.org.id)).tasks.find((t) => t.runId === helper.id);
+    // Infra answers everyone: the key reaches it (ADR 0085 addendum of 2026-11-17).
+    expect(await listed(lia.id)).toMatchObject({ canStop: true });
+    expect((await taskSteps(f.db, lia.id, f.org.id, helper.id)).steps).toEqual([]);
+    // Kept to its owner, its work no person is in is only counted for her.
+    await f.db.update(schema.agents).set({ audienceMode: "owner" }).where(eq(schema.agents.id, infra.id));
+    const hers = await taskManager(f.db, lia.id, f.org.id);
+    expect(hers.tasks.find((t) => t.runId === helper.id)).toBeUndefined();
+    expect(hers.hidden.byAgent[infra.id]).toBe(1);
+    await expect(taskSteps(f.db, lia.id, f.org.id, helper.id)).rejects.toBeInstanceOf(NotFoundError);
+    // An administrator manages every agent.
+    expect(await listed(walt.id)).toMatchObject({ canStop: true });
+    expect((await taskManager(f.db, walt.id, f.org.id)).hidden.byAgent[infra.id]).toBeUndefined();
+  });
+
   test("an agent with no owner: its work still counts for who may not see it", async () => {
     f = await setup();
     const { infra, helper } = await delegated();
@@ -265,25 +306,6 @@ describe("stopping a task tells the agent (ADR 0128)", () => {
     const [notice] = await stoppedNotices();
     expect(notice?.meta).toMatchObject({ notice: { refs: { was: "waiting" } } });
   });
-
-  test("the reason said later: only who stopped it, once", async () => {
-    f = await setup();
-    await ask("@dev revisa o contrato");
-    const [run] = await runs();
-    await cancelRun(deps(), f.owner.id, f.org.id, run?.id ?? "");
-    expect((await stoppedNotices())[0]?.meta).toMatchObject({ notice: { refs: { runId: run?.id } } });
-
-    const other = await addMember(f.db, f.org.id, "admin", "bia");
-    await expect(setStopReason(deps(), other.id, f.org.id, run?.id ?? "", "não")).rejects.toBeInstanceOf(
-      ForbiddenError,
-    );
-    await setStopReason(deps(), f.owner.id, f.org.id, run?.id ?? "", "o cliente desistiu");
-    const [notice] = await stoppedNotices();
-    expect((notice?.meta as { notice?: { text?: string } } | undefined)?.notice?.text).toContain("o cliente desistiu");
-    await expect(setStopReason(deps(), f.owner.id, f.org.id, run?.id ?? "", "de novo")).rejects.toBeInstanceOf(
-      ValidationError,
-    );
-  });
 });
 
 describe("why a task waits", () => {
@@ -333,6 +355,30 @@ describe("why a task waits", () => {
     });
   });
 
+  test("a wait for its computer says what we do to it, though we said it after the wait began", async () => {
+    f = await setup();
+    await ask("@dev resume a semana");
+    const [run] = await runs();
+    const eta = new Date(Date.now() + 2 * 60_000).toISOString();
+    const [machine] = await f.db
+      .insert(schema.machines)
+      .values({
+        orgId: f.org.id,
+        name: "Workspace computer",
+        kind: "managed",
+        movingAt: new Date(),
+        maintenance: { kind: "updating", since: new Date().toISOString(), eta, detail: null },
+      })
+      .returning();
+    await f.db.update(schema.agents).set({ machineId: machine?.id }).where(eq(schema.agents.id, f.agent.id));
+    await park(run?.id ?? "", { code: "machine_offline", waitId: "w1" });
+    expect((await taskManager(f.db, f.owner.id, f.org.id)).tasks[0]?.wait).toMatchObject({
+      code: "machine_offline",
+      moving: true,
+      maintenance: { kind: "updating", eta, away: true },
+    });
+  });
+
   test("the agent's line of work keeps its own code; a run at work has no wait", async () => {
     f = await setup();
     await ask("@dev resume a semana");
@@ -355,6 +401,48 @@ describe("why a task waits", () => {
     });
     const { tasks } = await taskManager(f.db, f.owner.id, f.org.id);
     expect(tasks[0]?.wait).toMatchObject({ scope: "model", model: "GLM-5.3", canContinue: false });
+  });
+
+  test("who only asked for the work has it go on while they read its conversation, or in a DM no person reads", async () => {
+    f = await setup();
+    const caio = await addMember(f.db, f.org.id, "member", "caio");
+    const inChannel = and(eq(schema.channelMembers.channelId, f.general.id), eq(schema.channelMembers.userId, caio.id));
+    await f.db.insert(schema.channelMembers).values({ orgId: f.org.id, channelId: f.general.id, userId: caio.id });
+    await postPersonMessage(deps(), caio.id, f.org.id, f.general.id, { body: "@dev resume a semana" });
+    const [run] = await runs();
+    const runId = run?.id ?? "";
+    await park(runId, pauseWait, { source: "plan", used: 95, window: "seven_day" });
+    const offered = async (userId: string) =>
+      (await taskManager(f.db, userId, f.org.id)).tasks.map((t) => t.wait?.canContinue);
+    // Not a run that can start again: past who may, that is what it says.
+    const again = (userId: string) => continueRun(deps(), userId, f.org.id, runId);
+    expect(await offered(caio.id)).toEqual([true]);
+    await expect(again(caio.id)).rejects.toMatchObject({ code: "run.not_continuable" });
+
+    await f.db.delete(schema.channelMembers).where(inChannel);
+    expect(await offered(caio.id)).not.toContain(true);
+    await expect(again(caio.id)).rejects.toMatchObject({ code: "run.continue_forbidden" });
+    await expect(continuePausedRuns(deps(), caio.id, f.org.id, [runId])).rejects.toBeInstanceOf(ForbiddenError);
+    // They may still stop what they asked for, and the agent's owner decides wherever it works.
+    await expect(again(f.owner.id)).rejects.toMatchObject({ code: "run.not_continuable" });
+
+    const infra = await createAgent(
+      f.db,
+      f.owner.id,
+      f.org.id,
+      {
+        name: "Infra",
+        handle: "infra",
+        role: "Servers",
+        instructions: "You run them.",
+        credentialId: f.credential.id,
+        audienceMode: "everyone",
+      },
+      { model: "claude-sonnet-5-5" },
+    );
+    const dm = await openAgentDm(f.db, f.org.id, f.agent.id, infra.id);
+    await f.db.update(schema.agentRuns).set({ channelId: dm.id }).where(eq(schema.agentRuns.id, runId));
+    expect(await continuePausedRuns(deps(), caio.id, f.org.id, [runId])).toEqual({ continued: 1 });
   });
 
   test("Continuar agora on several: who may goes on, once; anyone else is refused and sees no way to", async () => {
@@ -380,20 +468,84 @@ describe("why a task waits", () => {
     expect(await continuePausedRuns({ db: f.db }, f.owner.id, f.org.id, [runId])).toEqual({ continued: 0 });
   });
 
-  test("managing routines is no way past the rule for a run that isn't a routine's", async () => {
+  test("managing routines is no way past the rule for a run that isn't a routine's, nor for a private agent's", async () => {
     f = await setup();
     await ask("@dev resume a semana");
     const [run] = await runs();
-    const membership = { permissions: new Set(["manage_routines"]) } as unknown as Membership;
+    const routine = await createRoutine({ db: f.db, pubsub: f.pubsub, context: f.context }, f.owner.id, f.org.id, {
+      name: "Resumo",
+      agentId: f.agent.id,
+      prompt: "Resume a semana.",
+      target: { type: "channel", channelId: f.general.id },
+      trigger: { type: "schedule", phrase: "todo dia às 8h" },
+    });
+    const membership = { permissions: new Set(["manage_routines"]), roleIds: [] } as unknown as Membership;
     const row = {
-      run: { orgId: f.org.id, triggerMessageId: run?.triggerMessageId ?? "" },
+      run: {
+        orgId: f.org.id,
+        agentId: f.agent.id,
+        channelId: f.general.id,
+        triggerMessageId: run?.triggerMessageId ?? "",
+      },
       requester: null,
       ownerUserId: null,
       routineCreatorId: null,
     };
     const other = await addMember(f.db, f.org.id, "member", "caio");
     expect(await mayContinuePause(f.db, other.id, membership, { ...row, routineId: null })).toBe(false);
-    expect(await mayContinuePause(f.db, other.id, membership, { ...row, routineId: "a-routine" })).toBe(true);
+    // "Create routines" reaches the routines of an agent whose audience takes them (ADR 0085 addendum of 2026-11-17),
+    // never a private agent's.
+    expect(await mayContinuePause(f.db, other.id, membership, { ...row, routineId: routine.id })).toBe(true);
+    // Given the run's agent, as a list of runs passes it, the same answer reads nothing for it.
+    const [agent] = await f.db.select(ACCESS_COLUMNS).from(schema.agents).where(eq(schema.agents.id, f.agent.id));
+    expect(
+      await countQueries(() => mayContinuePause(f.db, other.id, membership, { ...row, routineId: routine.id, agent })),
+    ).toEqual({ result: true, queries: 0 });
+    await f.db.update(schema.agents).set({ audienceMode: "owner" }).where(eq(schema.agents.id, f.agent.id));
+    expect(await mayContinuePause(f.db, other.id, membership, { ...row, routineId: routine.id })).toBe(false);
+    // Its routine moved to an agent that answers everyone since: the run stays the private agent's.
+    const model = { model: "claude-sonnet-5-5" };
+    const infra = await createAgent(
+      f.db,
+      f.owner.id,
+      f.org.id,
+      { name: "Infra", handle: "infra", audienceMode: "everyone" },
+      model,
+    );
+    await f.db.update(schema.routines).set({ agentId: infra.id }).where(eq(schema.routines.id, routine.id));
+    expect(await mayContinuePause(f.db, other.id, membership, { ...row, routineId: routine.id })).toBe(false);
+  });
+
+  test("who may continue the paused tasks is read once for them all, however many", async () => {
+    f = await setup();
+    const infra = await createAgent(
+      f.db,
+      f.owner.id,
+      f.org.id,
+      {
+        name: "Infra",
+        handle: "infra",
+        role: "Servers",
+        instructions: "You run them.",
+        credentialId: f.credential.id,
+        audienceMode: "everyone",
+      },
+      { model: "claude-sonnet-5-5" },
+    );
+    await addChannelMember(f.db, f.owner.id, f.org.id, f.general.id, { agentId: infra.id });
+    await ask("@dev resume a semana");
+    await ask("@infra olha os servidores");
+    const [first, second] = await runs();
+    // An administrator in #general, who asked for neither and owns neither agent: each is theirs to continue.
+    const walt = await addMember(f.db, f.org.id, "admin", "walt");
+    await f.db.insert(schema.channelMembers).values({ orgId: f.org.id, channelId: f.general.id, userId: walt.id });
+    const cost = async () => (await countQueries(() => taskManager(f.db, walt.id, f.org.id))).queries;
+    await park(first?.id ?? "", pauseWait);
+    const one = await cost();
+    await park(second?.id ?? "", pauseWait);
+    expect(await cost()).toBe(one);
+    const { tasks } = await taskManager(f.db, walt.id, f.org.id);
+    expect(tasks.map((t) => t.wait?.canContinue)).toEqual([true, true]);
   });
 
   test("Continuar agora on several says so on a run's card, as pressing the card does", async () => {
@@ -473,8 +625,8 @@ describe("the task manager", () => {
     await f.db.update(schema.agentRuns).set({ status: "running", startedAt }).where(eq(schema.agentRuns.id, run.id));
     expect(await workOf(caio.id)).toEqual({ state: "working", since: startedAt.toISOString(), card: null });
 
-    // Parked on a card Bia decides (she owns its approvals), as the workspace's owner does: theirs. Caio's waits on
-    // someone else, since the card was posted, however long it worked before.
+    // Parked on a card asked of Bia (she owns its approvals): hers. The workspace's owner may decide it but wasn't
+    // asked: for them, as for Caio, it waits on someone else, since the card was posted, however long it worked before.
     await f.db
       .update(schema.agentRuns)
       .set({ status: "waiting_approval", updatedAt: new Date() })
@@ -499,7 +651,7 @@ describe("the task manager", () => {
       messageId: run.triggerMessageId,
     });
     expect((await workOf(bia.id))?.state).toBe("you");
-    expect((await workOf(f.owner.id))?.state).toBe("you");
+    expect((await workOf(f.owner.id))?.state).toBe("approval");
     // Its row opens at the card.
     expect(await workOf(caio.id)).toEqual({
       state: "approval",

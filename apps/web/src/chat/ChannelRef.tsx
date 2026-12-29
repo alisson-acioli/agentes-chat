@@ -1,4 +1,4 @@
-import { useArchivedChannels, useChannelCard, useChannels, useJoinChannel } from "@agenteschat/client";
+import { useArchivedChannels, useChannelCard, useChannelsPick, useJoinChannel } from "@agenteschat/client";
 import { joinable } from "@agenteschat/client/lib/channel-access";
 import { channelCardFacts, resolveChannelRef } from "@agenteschat/client/lib/channel-refs";
 import { Button, Chip, Icon, movesByKeys, Popover, useHoverCard } from "@agenteschat/ui";
@@ -18,8 +18,9 @@ export function ChannelRef({ name, text, refs }: { name: string; text: string; r
   const { t } = useTranslation();
   const { org } = useOrg();
   const navigate = useNavigate();
-  const channels = useChannels(org.id).data ?? [];
-  const ref = resolveChannelRef(name, refs, channels);
+  // Only this link's channel: the whole list moves with every message's unread count.
+  const ref =
+    useChannelsPick(org.id, (list) => resolveChannelRef(name, refs, list)) ?? resolveChannelRef(name, refs, []);
   // A channel the list doesn't have (archived, or not mine): only the server knows if it may show.
   const lookup = useChannelCard(org.id, ref?.id ?? "", Boolean(ref && !ref.known));
   const card = useHoverCard(HOVER_OPEN_MS);
@@ -35,7 +36,9 @@ export function ChannelRef({ name, text, refs }: { name: string; text: string; r
     (body.current?.querySelector<HTMLElement>("button") ?? body.current)?.focus();
   });
   if (!ref || (!ref.known && !lookup.data)) return <>{text}</>;
-  const shown = ref.known?.name ?? lookup.data?.name ?? name;
+  const shown = ref.known?.name ?? lookup.data?.name ?? ref.name;
+  // Words written right after the name ("#마케팅에서"): text after the link.
+  const rest = text.slice(1 + ref.name.length);
   const archived = !ref.known && lookup.data?.archived === true;
   const label = archived ? t("channelRefs.archivedLabel", { name: shown }) : t("channelRefs.label", { name: shown });
   const focus = {
@@ -47,7 +50,7 @@ export function ChannelRef({ name, text, refs }: { name: string; text: string; r
     },
   };
   const className = archived ? "channel-ref channel-ref--archived" : "channel-ref";
-  return (
+  const link = (
     <Popover
       hover={card}
       open={open !== false}
@@ -106,6 +109,14 @@ export function ChannelRef({ name, text, refs }: { name: string; text: string; r
       )}
     </Popover>
   );
+  return rest ? (
+    <>
+      {link}
+      {rest}
+    </>
+  ) : (
+    link
+  );
 }
 
 function ChannelCardBody({ channelId, onDone }: { channelId: string; onDone: () => void }) {
@@ -127,7 +138,7 @@ function ChannelCardBody({ channelId, onDone }: { channelId: string; onDone: () 
     <div className="profile-card__body">
       <div className="channel-card__head">
         <Icon name={c.archived ? "archive" : c.visibility === "private" ? "lock" : "channel"} size={16} />
-        <span className="profile-card__name">#{c.name}</span>
+        <span className="profile-card__name">{c.name}</span>
         {c.archived && <Chip>{t("channelRefs.archived")}</Chip>}
       </div>
       {c.topic && <p className="channel-card__topic">{c.topic}</p>}
@@ -145,8 +156,11 @@ function ChannelCardBody({ channelId, onDone }: { channelId: string; onDone: () 
             <Button
               size="sm"
               variant="primary"
-              loading={join.isPending}
-              onClick={() => join.mutate(undefined, { onSuccess: openIt })}
+              onClick={() => {
+                // The lists take the join at once, so the channel opens now, as its member.
+                join.mutate();
+                openIt();
+              }}
             >
               {t("channelRefs.join")}
             </Button>

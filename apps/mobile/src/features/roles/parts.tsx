@@ -1,33 +1,22 @@
 import type { OrgRole, Person } from "@agenteschat/client";
 import { ApiError, useApi, usePeople, useRoles, useSetMemberRoles } from "@agenteschat/client";
 import { errorText } from "@agenteschat/client/lib/errors";
-import { everyoneOf, roleName } from "@agenteschat/client/lib/roles";
+import { everyoneOf } from "@agenteschat/client/lib/roles";
+import i18n from "i18next";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Alert, StyleSheet, View } from "react-native";
-import Animated from "react-native-reanimated";
 import { useOrg } from "@/providers/org";
-import {
-  GROUPED_ROW,
-  GroupedHeader,
-  GroupedList,
-  GroupedRow,
-  RoleMark,
-  Text,
-  usePulse,
-  useTheme,
-  useToast,
-} from "@/ui";
-import { router } from "@/ui/navigation";
+import { GroupedHeader, GroupedList, ROLE_MARK, RoleMark, RowBones, useToast } from "@/ui";
 import { Note } from "../ai/parts";
 import { SettingsPage } from "../settings/parts";
+import { LoadFailed } from "../shared/FirstUse";
 import { useMeId } from "../shared/hooks";
 import { errorHaptic } from "../shared/parts";
-import { glanceLine, mailLossQuestion, OWNER_MARK, OWNER_ROLE, type Viewer } from "./logic";
+import { mailLossQuestion, OWNER_MARK, OWNER_ROLE, type Viewer } from "./logic";
 
 /** The cargos' screens (`app/(app)/settings/roles/*`): a cargo's id, or `owner` for the owners'. */
 export const rolesHref = {
-  list: "/settings/roles",
   role: (roleId: string) => `/settings/roles/${roleId}`,
   tab: (tab: "permissions" | "channels" | "agents" | "people" | "look" | "add" | "rename", roleId: string) => ({
     pathname: `/settings/roles/${tab}`,
@@ -85,14 +74,14 @@ export function useFail() {
   };
 }
 
-/** The system's alert as a question: true on `action`, false on `cancel` or when it is dismissed. */
-export function ask(question: { title: string; text?: string }, cancel: string, action: string, destructive = false) {
+/** The system's alert as a question: true on `action`, false on Cancel or when it is dismissed. */
+export function ask(question: { title: string; text?: string }, action: string, destructive = false) {
   return new Promise<boolean>((answer) =>
     Alert.alert(
       question.title,
       question.text,
       [
-        { text: cancel, style: "cancel", onPress: () => answer(false) },
+        { text: i18n.t("common.cancel"), style: "cancel", onPress: () => answer(false) },
         { text: action, style: destructive ? "destructive" : "default", onPress: () => answer(true) },
       ],
       { cancelable: true, onDismiss: () => answer(false) },
@@ -101,7 +90,7 @@ export function ask(question: { title: string; text?: string }, cancel: string, 
 }
 
 /**
- * Giving people a cargo asks first when agents would lose a mailbox (only a mailbox's owner gives one, W9's step), and
+ * Giving people a cargo asks first when agents would lose a mailbox (only a mailbox's owner gives one), and
  * sends what was asked (`mailLossSeen`): one given meanwhile makes the server refuse rather than take it unasked.
  * Resolves with the mailboxes agreed to (empty: none at stake), or null when the person went back.
  */
@@ -116,7 +105,7 @@ export function useMailLossAsk() {
       throw e;
     });
     if (losses.length === 0) return [];
-    return (await ask(mailLossQuestion(t, losses), t("common.back"), anyway)) ? losses.map((l) => l.accountId) : null;
+    return (await ask(mailLossQuestion(t, losses), anyway)) ? losses.map((l) => l.accountId) : null;
   };
 }
 
@@ -158,7 +147,13 @@ export function useSetCargo() {
 }
 
 /** A cargo's mark: its color and icon (Todos' are its own), the owners' violet. */
-export function CargoMark({ role, size }: { role: Pick<OrgRole, "color" | "icon"> | "owner"; size: number }) {
+export function CargoMark({
+  role,
+  size = ROLE_MARK,
+}: {
+  role: Pick<OrgRole, "color" | "icon"> | "owner";
+  size?: number;
+}) {
   const look = role === OWNER_ROLE ? OWNER_MARK : role;
   return <RoleMark color={look.color} icon={look.icon} size={size} />;
 }
@@ -178,18 +173,11 @@ export function Waiting({
   error?: unknown;
   retry: () => void;
 }) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   return (
     <SettingsPage title={title}>
       {failed ? (
-        <>
-          <View style={styles.note}>
-            <Note icon="x">{t("mobile.roles.loadFailed", { cause: errorText(t, error, i18n.language) })}</Note>
-          </View>
-          <GroupedList>
-            <GroupedRow icon="replay" label={t("common.retry")} onPress={retry} />
-          </GroupedList>
-        </>
+        <LoadFailed error={error} onRetry={retry} size="page" />
       ) : (
         <>
           <GroupedHeader>{t("rolesPage.base")}</GroupedHeader>
@@ -208,55 +196,10 @@ export function Waiting({
   );
 }
 
-/** A cargo row's shape while it loads: the mark's circle, the name and the reach line, pulsing. */
-export function RowBones({ name = 44 }: { name?: number }) {
-  const { colors } = useTheme();
-  const pulse = usePulse();
-  const bone = { backgroundColor: colors.sunken };
-  return (
-    <Animated.View
-      style={[styles.bones, pulse]}
-      accessibilityElementsHidden
-      importantForAccessibility="no-hide-descendants"
-    >
-      <View style={styles.lead}>
-        <View style={[styles.circle, bone]} />
-      </View>
-      <View style={styles.grow}>
-        <View style={[styles.bar, bone, { width: `${name}%` }]} />
-        <View style={[styles.bar, styles.small, bone, { width: "72%" }]} />
-      </View>
-    </Animated.View>
-  );
-}
-
-/** A cargo's head on its page (P3): its mark, its name, the glance line. */
-export function CargoHead({
-  role,
-  everyone,
-  areas,
-  people,
-}: {
-  role: OrgRole;
-  everyone: OrgRole | undefined;
-  areas: Parameters<typeof glanceLine>[3];
-  people: number;
-}) {
-  const { t } = useTranslation();
-  return (
-    <View style={styles.head} accessible accessibilityRole="header">
-      <CargoMark role={role} size={56} />
-      <Text variant="title2" style={styles.center}>
-        {roleName(t, role)}
-      </Text>
-      <Text variant="footnote" tone="muted" style={styles.center}>
-        {glanceLine(t, role, everyone, areas, people)}
-      </Text>
-    </View>
-  );
-}
-
-/** Back to the list when the cargo is gone (someone deleted it, or a link to one that never was). */
+/**
+ * A cargo that is gone (someone deleted it, or a link to one that never was): it says so, and the bar's back is the way
+ * out, as on any pushed screen; never a row drawn as a second back.
+ */
 export function Gone({ title }: { title: string }) {
   const { t } = useTranslation();
   return (
@@ -264,28 +207,10 @@ export function Gone({ title }: { title: string }) {
       <View style={styles.note}>
         <Note icon="x">{t("errors.role.unknown")}</Note>
       </View>
-      <GroupedList>
-        <GroupedRow icon="back" label={t("mobile.roles.backToList")} onPress={() => router.replace(rolesHref.list)} />
-      </GroupedList>
     </SettingsPage>
   );
 }
 
 const styles = StyleSheet.create({
   note: { paddingHorizontal: 4, paddingVertical: 10 },
-  bones: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-    minHeight: GROUPED_ROW.minHeight,
-    paddingHorizontal: GROUPED_ROW.padX,
-    paddingVertical: GROUPED_ROW.padY,
-  },
-  lead: { width: 36, alignItems: "center" },
-  circle: { width: 30, height: 30, borderRadius: 15 },
-  grow: { flex: 1, gap: 6 },
-  bar: { height: 12, borderRadius: 6 },
-  small: { height: 10 },
-  head: { alignItems: "center", gap: 6, paddingTop: 12, paddingBottom: 8, paddingHorizontal: 16 },
-  center: { textAlign: "center" },
 });

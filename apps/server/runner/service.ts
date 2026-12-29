@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, rmSync, statSync, writeFileSync } fro
 import os from "node:os";
 import path from "node:path";
 import { DEFAULT_AGENT_UID_RANGE, pairedConfig, runnerHome, updateConfig } from "./config";
+import { consoleText } from "./console-text";
 import { thisRunner } from "./launch";
 import type { ScopeKind } from "./scope-gate";
 import { xmlEscape } from "./xml";
@@ -11,6 +12,14 @@ export const SERVICE_NAME = "agentes-runner";
 export const LAUNCHD_LABEL = "chat.agentes.runner";
 export const WINDOWS_TASK = "agentes-runner";
 export const SYSTEM_UNIT_PATH = `/etc/systemd/system/${SERVICE_NAME}.service`;
+/**
+ * Root's links to the coding CLIs the agents run at the runner's own copy (`CliCopies.linkForAgents`), ahead of the
+ * computer's on the PATH of everything an agent's launcher starts. Not on its containers service's, whose command is
+ * hashed (`ensureContainers`). Its name isn't the runner's, whose paths an agent's commands may not name.
+ */
+export const AGENT_CLIS = "/opt/agentes-clis";
+/** Puts the agents' coding CLIs ahead on their login shells' PATH (`CliCopies.forLoginShells`). */
+export const AGENT_CLIS_PROFILE = "/etc/profile.d/agentes-clis.sh";
 /** The root service's PATH: only folders root owns, never the installing shell's. */
 const SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -31,7 +40,7 @@ export const agentCategorySlice = (uid: number, kind: ScopeKind) => `${AGENT_SLI
  * memory or CPUs of its own, so one busy agent may use all the agents have, and each sees what the others use
  * (`agentes-runner computer`). `each` gives every agent the same CPU weight, which keeps the CPU controller on
  * below `agents.slice` (with no CPU setting systemd turns it off there): busy agents then get an equal share each,
- * however many threads one runs. It also keeps one agent's runaway processes from taking every task. `all` keeps
+ * however many threads one runs, but for one at work for a live call (`CallPriority`). It also keeps one agent's runaway processes from taking every task. `all` keeps
  * the rest of the computer for the system: half its tasks, so it can still start a process when the agents run
  * away, and a share of its RAM, which systemd works out each time it loads the units (every boot and
  * `daemon-reload`), so the file fits any computer. At `MemoryMax` the kernel takes back the agents' cache and swaps
@@ -49,7 +58,7 @@ export function agentLimits(memoryBytes: number, host: boolean): { each: string;
   const swapMiB = Math.floor((memoryBytes * share) / 100 / 3 / 2 ** 20);
   return {
     each: "[Slice]\nCPUWeight=100\nTasksMax=4096\n",
-    all: `[Slice]\nMemoryMax=${share}%\nMemorySwapMax=${swapMiB}M\nTasksMax=50%\n`,
+    all: `[Slice]\nMemoryMax=${share}%\nMemorySwapMax=${swapMiB}M\nTasksMax=50%\nCPUWeight=50\nIOWeight=50\n`,
   };
 }
 /**
@@ -64,15 +73,39 @@ export const agentSliceLimitsPath = (unitPath = SYSTEM_UNIT_PATH) =>
   path.join(path.dirname(unitPath), `${AGENT_SLICE_PREFIX}.slice.d`, "limits.conf");
 export const allAgentsLimitsPath = (unitPath = SYSTEM_UNIT_PATH) =>
   path.join(path.dirname(unitPath), "agents.slice.d", "limits.conf");
+/**
+ * The runner ahead of the agents when they saturate the computer, so its heartbeats, admissions and cancels keep
+ * their pace. Weights compare siblings only: `agents.slice` at 50 against `system.slice`'s default 100, the runner at
+ * 1000 within `system.slice`, for CPU and IO; and memory the kernel doesn't take back from it. No
+ * `Nice`, `IOSchedulingClass` or `OOMScoreAdjust`: the agents' scopes start from the runner's process context
+ * (`systemd-run --scope`) and would inherit them, and a negative OOM score would make their Chrome unkillable.
+ * `IOWeight` counts only where the disk's scheduler weighs (BFQ, io.cost).
+ */
+const RUNNER_RESOURCES = ["CPUWeight=1000", "IOWeight=1000", "MemoryMin=256M"];
+/** A unit's memory protection is bounded by its parent's: `system.slice` holds the runner's too. */
+export const SYSTEM_SLICE_MEMORY = "[Slice]\nMemoryMin=256M\n";
+export const systemSliceMemoryPath = (unitPath = SYSTEM_UNIT_PATH) =>
+  path.join(path.dirname(unitPath), "system.slice.d", `${SERVICE_NAME}.conf`);
 /** `agents.slice` in the cgroup tree (cgroup v2), where its counters are (`memory.events`). */
 export const AGENTS_CGROUP = "/sys/fs/cgroup/agents.slice";
 export const agentCgroup = (uid: number) => path.join(AGENTS_CGROUP, agentSlice(uid));
 /**
  * Each agent's own /dev/shm and /run/lock (`<uid>/shm`, `lock`): in memory as the computer's are, on a tmpfs of the
- * agent's own at `<uid>`, in a folder only root can reach. Its /tmp is `<uid>/tmp` there too, in that tmpfs or
- * (`agentTmpOnDisk`) bound from `AGENT_DISK_TMP_ROOT`.
+ * agent's own at `<uid>`, in a folder only root can reach. Its /tmp is `<uid>/tmp` there, bound from its folder in
+ * `AGENT_TMP_POOL` or (`agentTmpOnDisk`) in `AGENT_DISK_TMP_ROOT`.
  */
 export const AGENT_RAM_ROOT = "/run/agentes-runner-tmp";
+/**
+ * The agents' /tmp in memory (ADR 0243): one tmpfs for all of them, `<uid>` each, at most `AGENT_TMP_POOL_SHARE`% of
+ * the RAM together. Its root is root's and 0700.
+ */
+export const AGENT_TMP_POOL = "/run/agentes-runner-tmp-pool";
+/**
+ * 20%: the agents together may use 75% of the RAM (`AGENTS_SHARE`), and the kernel can't drop a tmpfs's pages, only
+ * swap them, so this keeps at least 55% for their programs whatever /tmp holds. It is also the kernel's own default
+ * for unwritten file data (`vm.dirty_ratio`), which is the budget /tmp on disk gets.
+ */
+export const AGENT_TMP_POOL_SHARE = 20;
 /** Each agent's own /var/tmp (`<uid>/var-tmp`): on disk as the computer's is, in a folder only root can reach. */
 export const AGENT_TMP_ROOT = "/var/lib/agentes-runner-tmp";
 /**
@@ -148,6 +181,8 @@ export interface ServiceDefinition {
   keepChildren?: boolean;
   /** launchd: the file its output goes to (none: discarded). */
   log?: string;
+  /** systemd: `[Service]` lines for its share of the computer. */
+  resources?: string[];
 }
 
 /**
@@ -172,6 +207,7 @@ export function systemdUnitText(d: ServiceDefinition, wantedBy: string): string 
     "RestartSec=5",
     `RestartPreventExitStatus=${d.finalExits.join(" ")}`,
     ...(d.keepChildren ? ["KillMode=process", "OOMPolicy=continue"] : []),
+    ...(d.resources ?? []),
     "",
     "[Install]",
     `WantedBy=${wantedBy}`,
@@ -218,7 +254,13 @@ ${[...(d.keepChildren ? ["  <key>AbandonProcessGroup</key>\n  <true/>"] : []), "
  */
 function runnerService(
   launch: Launch,
-  o: { description: string; path: string; args?: readonly string[]; manager: "systemd" | "launchd" },
+  o: {
+    description: string;
+    path: string;
+    args?: readonly string[];
+    manager: "systemd" | "launchd";
+    resources?: string[];
+  },
 ): ServiceDefinition {
   return {
     unit: SERVICE_NAME,
@@ -229,11 +271,15 @@ function runnerService(
     env: [
       ["AGENTES_RUNNER_HOME", launch.home],
       ["AGENTES_RUNNER_SERVICE", o.manager],
+      // The system's certificates too: behind an antivirus or a company proxy that inspects TLS, only they vouch for
+      // what answers. Read by Bun and Node at start, so it is set wherever the runner is started.
+      ["NODE_USE_SYSTEM_CA", "1"],
       ["PATH", o.path],
     ],
     finalExits: [0, 2, 3],
     keepChildren: true,
     log: path.join(launch.home, "runner.log"),
+    ...(o.resources ? { resources: o.resources } : {}),
   };
 }
 
@@ -258,6 +304,7 @@ export function systemdSystemUnit(launch: Launch, args?: readonly string[]): str
       description: "agentes.chat runner (each agent as its own user)",
       path: SYSTEM_PATH,
       manager: "systemd",
+      resources: RUNNER_RESOURCES,
       ...(args ? { args } : {}),
     }),
     "multi-user.target",
@@ -294,9 +341,9 @@ interface RunResult {
 export type RunCommand = (file: string, args: string[]) => RunResult;
 
 export const runSync: RunCommand = (file, args) => {
-  const r = spawnSync(file, args, { encoding: "utf8" });
+  const r = spawnSync(file, args);
   if (r.error) return { code: 127, output: r.error.message };
-  return { code: r.status ?? 1, output: `${r.stdout ?? ""}${r.stderr ?? ""}`.trim() };
+  return { code: r.status ?? 1, output: `${consoleText(r.stdout ?? "")}${consoleText(r.stderr ?? "")}`.trim() };
 };
 
 export function systemdUserAvailable(run: RunCommand = runSync) {
@@ -445,6 +492,32 @@ export function userServiceStatus(d: Pick<ServiceDefinition, "unit" | "label">, 
   return `systemd user unit ${file} (${active})`;
 }
 
+/** Whether systemd keeps `user`'s services running after they log out (loginctl's Linger); null: it can't say. */
+export function lingerOn(user: string, run: RunCommand = runSync): boolean | null {
+  const r = run("loginctl", ["show-user", user, "--property=Linger"]);
+  const value = r.code === 0 ? /^Linger=(yes|no)$/m.exec(r.output)?.[1] : undefined;
+  return value === undefined ? null : value === "yes";
+}
+
+/**
+ * Turns linger on for `user` (most systems let people do it for themselves), so a user unit outlives their logout.
+ * True when it is on.
+ */
+export function keepAfterLogout(user: string, run: RunCommand = runSync): boolean {
+  if (lingerOn(user, run)) return true;
+  run("loginctl", ["enable-linger", user]);
+  return lingerOn(user, run) === true;
+}
+
+/** With the runner installed as this user's systemd unit: whether it outlives their logout. Null otherwise. */
+export function userUnitLinger(
+  o: { platform?: NodeJS.Platform; home?: string; user?: string } = {},
+  run: RunCommand = runSync,
+): boolean | null {
+  if ((o.platform ?? process.platform) !== "linux" || !existsSync(systemdUnitPath(o.home))) return null;
+  return lingerOn(o.user ?? os.userInfo().username, run);
+}
+
 /** Installs and starts the service. Returns the process exit code. */
 export function installService(io: ServiceIo): number {
   const run = io.run ?? runSync;
@@ -459,7 +532,9 @@ export function installService(io: ServiceIo): number {
     if (!startUserUnit(SERVICE_NAME, systemdUnit(launch, io.args), { print, run })) return 1;
     print(`Installed ${systemdUnitPath()} and started it.`);
     print(`Logs: journalctl --user -u ${SERVICE_NAME} -f`);
-    print(`To keep it running after you log out: loginctl enable-linger ${os.userInfo().username}`);
+    const user = os.userInfo().username;
+    if (keepAfterLogout(user, run)) print(`Linger is on for ${user}: it keeps running after you log out.`);
+    else print(`It stops when you log out. To keep it running, run as root: loginctl enable-linger ${user}`);
     return 0;
   }
   if (process.platform === "darwin") {
@@ -536,6 +611,7 @@ export function installSystemService(io: SystemServiceIo): number {
   const limits: [file: string, text: string][] = [
     [agentSliceLimitsPath(file), each],
     [allAgentsLimitsPath(file), all],
+    [systemSliceMemoryPath(file), SYSTEM_SLICE_MEMORY],
     [agentTmpCleanupPath(file), AGENT_TMP_CLEANUP],
   ];
   for (const [dropIn, text] of limits) {
@@ -591,7 +667,10 @@ export function uninstallService(io: ServiceIo & { system?: boolean }): number {
     if (existsSync(SYSTEM_UNIT_PATH)) rmSync(SYSTEM_UNIT_PATH);
     rmSync(agentSliceLimitsPath(), { force: true });
     rmSync(allAgentsLimitsPath(), { force: true });
+    rmSync(systemSliceMemoryPath(), { force: true });
     rmSync(agentTmpCleanupPath(), { force: true });
+    rmSync(AGENT_CLIS_PROFILE, { force: true });
+    rmSync(AGENT_CLIS, { recursive: true, force: true });
     run("systemctl", ["daemon-reload"]);
     print(`Removed ${SYSTEM_UNIT_PATH}.`);
     return 0;

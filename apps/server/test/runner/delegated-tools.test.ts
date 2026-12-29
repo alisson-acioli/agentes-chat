@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
@@ -72,6 +72,8 @@ function setup(over: Partial<DelegatedScope> = {}, options: Partial<DelegatedToo
   const folder = temp("delegated-");
   const notices: ToolNotice[] = [];
   const asked: { tool: string; args: Record<string, unknown> }[] = [];
+  /** Refusals the computer made by itself, told to the server for the run's steps (nobody is asked). */
+  const told: Record<string, unknown>[] = [];
   const state = { answer: deny };
   const tools = new DelegatedTools({
     secrets: async () => null,
@@ -83,13 +85,14 @@ function setup(over: Partial<DelegatedScope> = {}, options: Partial<DelegatedToo
   const scope = { session: "s1", cwd: folder, folder, profile: "work" as const, ...over };
   const surface = tools.surface(scope);
   const ask: ToolCaller = async (tool, args) => {
-    asked.push({ tool, args });
+    if (args.refused) told.push(args);
+    else asked.push({ tool, args });
     return state.answer;
   };
   let id = 0;
   const call = (name: string, args: Record<string, unknown>, callId: string | number = ++id) =>
     surface.call(name, args, { id: callId, ask });
-  return { folder, tools, surface, scope, call, notices, asked, state, ask };
+  return { folder, tools, surface, scope, call, notices, asked, told, state, ask };
 }
 
 const textOf = (r: McpToolResult) => r.content.map((c) => (c.type === "text" ? c.text : "")).join("");
@@ -198,7 +201,7 @@ test("commands get the agent's secrets, and no result shows them", async () => {
 
 test("commands get what root's turn named for its agent (its commits' lines), the session's latest", async () => {
   const asked: unknown[] = [];
-  const line = "Co-authored-by: Ada <noreply@agentes.chat>";
+  const line = "Co-Authored-By: Ada <noreply@agentes.chat>";
   const { call, state, tools, scope } = setup(
     { agent: { ...AGENT, coAuthors: [line] } },
     {
@@ -214,6 +217,27 @@ test("commands get what root's turn named for its agent (its commits' lines), th
   tools.surface({ ...scope, agent: AGENT });
   expect(textOf(await call("Bash", { command: 'echo "[$AGENTES_CO_AUTHORS]"' }))).toBe("[]");
   expect(asked).toEqual([{ ...AGENT, coAuthors: [line] }, AGENT]);
+});
+
+test("commands run on the clock of the turn's zone, as the CLI does; an unknown zone keeps the computer's", async () => {
+  const { call, state } = setup({ timeZone: "Asia/Tokyo" });
+  state.answer = allow;
+  expect(textOf(await call("Bash", { command: 'echo "[$TZ]"' }))).toBe("[Asia/Tokyo]");
+  // Root's frame carries it to the worker: a zone no clock knows never reaches a command.
+  expect(parseBridge({ ...bridgeFrame, timeZone: "Asia/Tokyo" })?.timeZone).toBe("Asia/Tokyo");
+  expect(parseBridge({ ...bridgeFrame, timeZone: "Mars/Olympus" })?.timeZone).toBeUndefined();
+});
+
+test("each session's commands get a temp folder of their own: two runs of one agent never share /tmp", async () => {
+  const { call, state, tools, scope, ask } = setup();
+  state.answer = allow;
+  const other = tools.surface({ ...scope, session: "s2" });
+  const first = textOf(await call("Bash", { command: 'mktemp "$TMPDIR/x.XXXX" >/dev/null && echo "$TMPDIR"' }));
+  const second = textOf(await other.call("Bash", { command: 'echo "$TMPDIR"' }, { id: "o1", ask }));
+  expect(first).toEndWith("/tmp");
+  expect(second).toEndWith("/tmp");
+  expect(second).not.toBe(first);
+  expect(textOf(await call("Bash", { command: 'echo "$TMPDIR"' }))).toBe(first);
 });
 
 test("output past the inline limit comes back as a preview and a file Read can page, redacted", async () => {
@@ -250,6 +274,8 @@ test("a background command answers at once, keeps its output, and says when it e
     await call("Bash", { command: "sleep 0.2; echo ready; exit 4", run_in_background: true, description: "Start it" }),
   );
   expect(started).toMatch(/^Command running in background with ID: b[0-9a-f]+\. Output is being written to: /);
+  // Its end is heard only while the turn goes on, and it is told so.
+  expect(started).toEndWith("if its result matters, wait for it with TaskOutput before you reply.");
   const id = idIn(started);
   await waitFor(() => notices.length === 1);
   expect(notices[0]).toMatchObject({ shellId: id, status: "running", summary: "Start it" });
@@ -427,14 +453,25 @@ test("the worker stopping stops the shells", async () => {
 // ── The gate ─────────────────────────────────────────────────────────────────
 
 test("what the computer refuses is refused before anything runs, and no person is asked", async () => {
-  const { call, asked, folder } = setup();
+  const { call, asked, told, folder } = setup();
   const mark = path.join(folder, "mark");
   const merge = await call("Bash", { command: `touch ${mark}; git merge main` });
   expect(merge.isError).toBe(true);
   expect(textOf(merge)).toContain("This is a merge");
   expect((await call("Bash", { command: "cat ~/.ssh/id_rsa" })).isError).toBe(true);
-  expect(textOf(await call("Bash", { command: `python3 -c 'open("${mark}", "w")'` }))).toContain("denied");
   expect(asked).toEqual([]);
+  // The server is told of each, with what the agent was told, for the run's steps.
+  expect(told).toMatchObject([
+    {
+      tool_name: "Bash",
+      input: { command: `touch ${mark}; git merge main` },
+      refused: { code: "never", message: textOf(merge) },
+    },
+    { tool_name: "Bash", input: { command: "cat ~/.ssh/id_rsa" }, refused: { code: "secret" } },
+  ]);
+  // Inline code isn't the computer's to refuse: the server decides it, and nothing runs until it allows.
+  expect((await call("Bash", { command: `python3 -c 'open("${mark}", "w")'` })).isError).toBe(true);
+  expect(asked).toHaveLength(1);
   expect(existsSync(mark)).toBe(false);
 });
 
@@ -629,6 +666,23 @@ test("Read turns a PDF's pages into images", async () => {
   expect(readFileSync(path.join(bin, "args"), "utf8").trim()).toBe("2 3");
   expect(textOf(await call("Read", { file_path: file, pages: "x" }))).toStartWith("Invalid pages parameter");
   expect(textOf(await call("Read", { file_path: file, pages: "1-21" }))).toStartWith("Too many pages");
+});
+
+test("a pages parameter with a long run of spaces is read in time, and spaces around a range still count", async () => {
+  // It took seconds when the spaces after the number could go to either of two runs, every way, before failing.
+  const bin = temp("bin-");
+  const tool = path.join(bin, "pdftoppm");
+  writeFileSync(tool, `#!/bin/sh\necho "$5 $7" > "$(dirname "$0")/args"\nprintf one > "$9-1.png"\n`);
+  chmodSync(tool, 0o755);
+  const { call, folder } = setup({}, { pdftoppm: tool });
+  const file = path.join(folder, "a.pdf");
+  writeFileSync(file, "%PDF-1.7");
+  const spaces = " ".repeat(100_000);
+  const started = performance.now();
+  expect(textOf(await call("Read", { file_path: file, pages: `1${spaces}x` }))).toStartWith("Invalid pages parameter");
+  expect(performance.now() - started).toBeLessThan(1000);
+  await call("Read", { file_path: file, pages: ` 2 - 3${spaces}` });
+  expect(readFileSync(path.join(bin, "args"), "utf8").trim()).toBe("2 3");
 });
 
 test("a computer without pdftoppm says so", async () => {
@@ -974,6 +1028,21 @@ test("Grep lists files, the newest first, the secrets' files out of the search, 
   expect(args).toContain("!.git/");
 });
 
+test("a glob of many unclosed braces is read in time, and they still split it as before", async () => {
+  // It took seconds when each `{` with no `}` after it read the glob to its end.
+  const fake = fakeRg("");
+  const { call } = setup({}, { rg: fake.rg });
+  // A session's first call pays its start-up: made first, so only the long glob is timed.
+  await call("Grep", { pattern: "x", glob: "*.md" });
+  const started = performance.now();
+  await call("Grep", { pattern: "x", glob: `${"{ ".repeat(100_000)}*.md{a` });
+  // The call passes every glob to rg, about a second on a busy CI runner; the old read alone took several more.
+  expect(performance.now() - started).toBeLessThan(3000);
+  const args = fake.args();
+  expect(args[args.indexOf("*.md") - 1]).toBe("--glob");
+  expect(args[args.indexOf("a") - 1]).toBe("--glob");
+});
+
 test("Grep shows matching lines with Claude Code's options, redacted and paged", async () => {
   const fake = fakeRg(`./a.ts:1:one\n./a.ts:2:${HIDDEN}\n./b.ts:9:three\n`);
   const { call, folder } = setup({}, { rg: fake.rg, secrets: async () => SECRETS });
@@ -1219,11 +1288,6 @@ test("a delegated call runs here, a server tool still goes to the server, and a 
   expect((await running)?.id).toBe(9);
 });
 
-test("a cancel without a delegated session stays a notification nobody answers", async () => {
-  const none: ToolCaller = async () => ({ ok: true, text: "" });
-  expect(await handleMcpMessage(rpc("notifications/cancelled", { requestId: 1 }, null), none)).toBeNull();
-});
-
 test("the CLI's MCP config names the relay only for a delegated CLI", () => {
   const config = (relay?: boolean) =>
     claudeMcpConfig({
@@ -1322,11 +1386,17 @@ test("a relay needs the right token and a delegated task", async () => {
     ["proc-0002", "bridge-token"],
     ["proc-0003", "bridge-token"],
   ] as const) {
-    const relay = relayTo(bridge.socketPath, id, token);
-    relay.send(rpc("tools/list", {}, 1));
-    await waitFor(() => relay.seen.length === 1);
-    expect(relay.seen[0]).toEqual({ ok: false, error: "Not allowed: this task has no agentes tools." });
-    expect(await relay.done).toBe(0);
+    // Refused: said on stderr and the relay fails, so the CLI never reads the refusal as an MCP answer.
+    const stderr = spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const relay = relayTo(bridge.socketPath, id, token);
+      relay.send(rpc("tools/list", {}, 1));
+      expect(await relay.done).toBe(1);
+      expect(relay.seen).toEqual([]);
+      expect(String(stderr.mock.calls[0]?.[0])).toContain("Not allowed: this task has no agentes tools.");
+    } finally {
+      stderr.mockRestore();
+    }
   }
 });
 
@@ -1423,6 +1493,10 @@ test("a bridge entry carries the tools, relays for its run, and rests between tu
   expect(idle).toMatchObject({ running: false, idle: true });
   expect(idle.runId).toBeUndefined();
   expect(idle.serverToken).toBeUndefined();
+  // The agent's last list covers a slow server for its turns, never for a background task.
+  expect(running.agentId).toBe(AGENT.id);
+  expect(idle.agentId).toBe(AGENT.id);
+  expect(delegatedTask({ ...bridge, task: "mission" }, tools, where).agentId).toBeUndefined();
 });
 
 test("the worker link hears root's frames and says its own", async () => {

@@ -4,13 +4,36 @@ import { errorText } from "@agenteschat/client/lib/errors";
 import { agentGrammar } from "@agenteschat/client/lib/grammar";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ActivityIndicator, Pressable, Text as RNText, StyleSheet, View } from "react-native";
+import {
+  ActivityIndicator,
+  Platform,
+  Text as RNText,
+  type StyleProp,
+  StyleSheet,
+  View,
+  type ViewStyle,
+} from "react-native";
 import Animated, { Easing, FadeIn, FadeOut } from "react-native-reanimated";
-import { Card, CHROME_MAX_SCALE, Icon, IconButton, Row, Text, useReducedMotion, useTheme, useToast } from "@/ui";
+import {
+  CHROME_MAX_SCALE,
+  confirmAction,
+  FacePile,
+  GROUPED_ROW,
+  GroupedList,
+  GroupedRow,
+  Icon,
+  Pressable,
+  SheetTitle,
+  SkeletonList,
+  Text,
+  TOUCH,
+  useReducedMotion,
+  useTheme,
+  useToast,
+} from "@/ui";
 import { AgentFace, Face } from "../shared/Face";
+import { LoadFailed } from "../shared/FirstUse";
 import { useDirectory, useNow, useOrgId } from "../shared/hooks";
-import { SheetTitle } from "../shared/PromptForm";
-import { Tile } from "../shared/parts";
 import { useSheet } from "../shared/SheetHost";
 import { aboutFits, markedParts, markName } from "./logic";
 import { WaitMark } from "./WaitMark";
@@ -24,12 +47,21 @@ export function useReturnsHere(channelId: string, threadId: string | null) {
 }
 
 /**
- * The dock's line at rest, in the working line's slot while nobody works here (the web's resting bar): 28 points,
- * bare, up to three faces (one per agent), the clock (the amber wait mark when it waits on the reader's answer),
- * "Ada retorna às 00:32", her words after " · " only when they fit whole beside it, "+1", then ⋯. The whole line
- * opens the Retornos sheet.
+ * The working line at rest, in its place while nobody works here (the conversation's last line, the web's resting
+ * bar): 28 points, bare, up to three faces (one per agent), the clock (the amber wait mark when it waits on the
+ * reader's answer), "Ada retorna às 00:32", her words after " · " only when they fit whole beside it, "+1", then ⋯.
+ * The whole line opens the Retornos sheet.
  */
-export function ReturnLine({ returns, onOpen }: { returns: PendingReturn[]; onOpen: () => void }) {
+export function ReturnLine({
+  returns,
+  onOpen,
+  style,
+}: {
+  returns: PendingReturn[];
+  onOpen: () => void;
+  /** Its room where it is drawn, as the working line's (`WorkingLine` `style`). */
+  style?: StyleProp<ViewStyle>;
+}) {
   const { t, i18n } = useTranslation();
   const dir = useDirectory();
   const { colors: c } = useTheme();
@@ -63,7 +95,7 @@ export function ReturnLine({ returns, onOpen }: { returns: PendingReturn[]; onOp
     </Text>
   ));
   return (
-    <View style={styles.dock}>
+    <View style={[styles.dock, style]}>
       <Animated.View
         entering={reduced ? undefined : LINE_IN}
         exiting={reduced ? undefined : LINE_OUT}
@@ -71,19 +103,17 @@ export function ReturnLine({ returns, onOpen }: { returns: PendingReturn[]; onOp
       >
         <Pressable
           onPress={onOpen}
-          // 28 points tall, 44 to touch.
-          hitSlop={{ top: 8, bottom: 8 }}
+          // 28 points tall, a finger's target to touch (44 on iOS; on Android 48, the dock's whole row).
+          hitSlop={{ top: (TOUCH - 28) / 2, bottom: (TOUCH - 28) / 2 }}
           accessibilityRole="button"
           accessibilityLabel={[`${plain}${about}`, more, t("followUps.title")].filter(Boolean).join(". ")}
           style={({ pressed }) => [styles.line, pressed && styles.pressed]}
         >
-          <View style={styles.stack} importantForAccessibility="no-hide-descendants">
-            {returnFaces(returns).map((id, i) => (
-              <View key={id} style={[styles.tok, { backgroundColor: c.bg }, i > 0 && styles.overlap]}>
-                <AgentFace agentId={id} size={18} mode="idle" />
-              </View>
+          <FacePile size={18} ground={c.bg}>
+            {returnFaces(returns).map((id) => (
+              <AgentFace key={id} agentId={id} size={18} mode="idle" />
             ))}
-          </View>
+          </FacePile>
           {first.held ? <WaitMark size={8} /> : <Icon name="clock" size={14} color={c.faint} />}
           <View style={styles.words} onLayout={(e) => setRoom(e.nativeEvent.layout.width)}>
             {/* The name gives way ("…"), never the time after it. */}
@@ -135,9 +165,9 @@ export function ReturnLine({ returns, onOpen }: { returns: PendingReturn[]; onOp
 }
 
 /**
- * "Retornos": the returns here, the soonest first, as the pins' sheet builds them: her face, her name, her words whole
- * (three lines), the time (the wait mark once its time passed waiting on an answer), and × for who may cancel, its
- * spinner while it goes. A tap goes to her reply.
+ * "Retornos": the returns here, the soonest first, on the sheets' grouped rows as the pins' sheet: her face, her name,
+ * her words whole (three lines), the time (the wait mark once its time passed waiting on an answer), and the row's ×
+ * for who may cancel, a spinner while it goes. A tap goes to her reply.
  */
 export function ReturnsSheet({
   channelId,
@@ -173,64 +203,73 @@ export function ReturnsSheet({
   }, [empty, sheet]);
   return (
     <>
-      <SheetTitle leading={<Tile icon="clock" />} title={t("followUps.title")} />
+      <SheetTitle title={t("followUps.title")} />
+      {/* Loading: the rows' shape; didn't load: what happened and the way to ask again, from the sheet itself. */}
       {query.isLoading ? (
-        <ActivityIndicator color={c.muted} />
-      ) : query.isError ? (
-        <Text tone="muted">{t("mobile.app.failed")}</Text>
+        <SkeletonList rows={2} />
+      ) : query.isError && !query.data ? (
+        <LoadFailed error={query.error} onRetry={() => void query.refetch()} />
       ) : (
-        <Card>
+        <GroupedList>
           {list.map((r) => {
             const name = dir.agentById.get(r.agentId)?.name ?? t("channel.unknownAgent");
             const g = agentGrammar(name);
             const reply = r.replyMessageId;
+            const leaving = going.has(r.messageId);
             return (
-              <Row
+              <GroupedRow
                 key={r.messageId}
-                leading={<Face who={{ type: "agent", id: r.agentId }} size={30} live={false} />}
-                title={name}
-                subtitle={r.about}
-                subtitleLines={3}
-                meta={
-                  <View style={styles.meta}>
-                    {r.held ? (
-                      <WaitMark size={8} />
-                    ) : (
-                      <Text variant="caption" tone="faint" style={styles.time}>
-                        {returnClock(t, i18n.language, r.at, now)}
-                      </Text>
-                    )}
-                    {!r.canCancel ? null : going.has(r.messageId) ? (
-                      <View style={styles.going} accessible accessibilityLabel={t("followUps.cancel")}>
-                        <ActivityIndicator size="small" color={c.muted} />
-                      </View>
-                    ) : (
-                      <IconButton
-                        icon="x"
-                        label={t("followUps.cancelOf", {
+                leading={<Face who={{ type: "agent", id: r.agentId }} size={GROUPED_ROW.lead} live={false} />}
+                label={name}
+                sub={r.about}
+                subLines={3}
+                // The time, or the wait mark once it passed waiting on an answer; a spinner while it is canceled.
+                {...(leaving
+                  ? {
+                      valueLeading: (
+                        <View accessible accessibilityLabel={t("followUps.cancel")}>
+                          <ActivityIndicator size="small" color={c.muted} />
+                        </View>
+                      ),
+                    }
+                  : r.held
+                    ? { valueLeading: <WaitMark size={8} /> }
+                    : {})}
+                {...(r.held ? {} : { value: returnClock(t, i18n.language, r.at, now) })}
+                {...(r.canCancel && !leaving
+                  ? {
+                      remove: {
+                        label: t("followUps.cancelOf", {
                           name: g.name,
                           context: g.context,
                           when: returnWhen(t, i18n.language, r.at, now),
-                        })}
-                        onPress={() => {
-                          mark(r.messageId, true);
-                          cancel.mutate(
-                            { channelId, messageId: r.messageId },
-                            {
-                              onError: (error) => toast({ title: errorText(t, error), icon: "x" }),
-                              onSettled: () => mark(r.messageId, false),
+                        }),
+                        // Asked first: the return it drops isn't scheduled again on its own.
+                        onPress: () =>
+                          confirmAction({
+                            title: t("mobile.chat.followUpCancelTitle", {
+                              name: g.name,
+                              context: g.context,
+                              when: returnWhen(t, i18n.language, r.at, now),
+                            }),
+                            action: t("followUps.cancel"),
+                            cancels: true,
+                            onConfirm: () => {
+                              mark(r.messageId, true);
+                              void cancel
+                                .mutateAsync({ channelId, messageId: r.messageId })
+                                .catch((error) => toast({ title: errorText(t, error), icon: "x" }))
+                                .finally(() => mark(r.messageId, false));
                             },
-                          );
-                        }}
-                      />
-                    )}
-                  </View>
-                }
+                          }),
+                      },
+                    }
+                  : {})}
                 {...(reply ? { onPress: () => onPick(reply) } : {})}
               />
             );
           })}
-        </Card>
+        </GroupedList>
       )}
     </>
   );
@@ -241,8 +280,10 @@ const LINE_IN = FadeIn.duration(160).easing(LINE_EASE);
 const LINE_OUT = FadeOut.duration(120).easing(LINE_EASE);
 
 const styles = StyleSheet.create({
-  // The working line's box (`LiveRows` `pill`), bare: no glass, no shadow, no sky, one line.
-  dock: { paddingBottom: 6 },
+  // The working line's box (`LiveRows` `pill`), bare: no glass, no shadow, no sky, one line. In the working line's
+  // dock too (`LiveRows` `dock`): on Android a finger's 48-point row with the 28-point line in its middle, on iOS 8
+  // over the field, so the dock keeps its height as the two replace each other.
+  dock: Platform.OS === "android" ? { paddingVertical: (TOUCH - 28) / 2 } : { paddingBottom: 8 },
   line: {
     flexDirection: "row",
     alignItems: "center",
@@ -253,9 +294,6 @@ const styles = StyleSheet.create({
     borderRadius: 999,
   },
   pressed: { opacity: 0.6 },
-  stack: { flexDirection: "row", alignItems: "center", flexShrink: 0 },
-  tok: { padding: 1.5, borderRadius: 7 },
-  overlap: { marginLeft: -5 },
   words: { flex: 1, flexDirection: "row", alignItems: "center", minWidth: 0, overflow: "hidden" },
   said: { flexDirection: "row", flexShrink: 1, minWidth: 0 },
   shrink: { flexShrink: 1 },
@@ -265,7 +303,4 @@ const styles = StyleSheet.create({
   measure: { position: "absolute", left: 0, top: 0, opacity: 0 },
   // ⋯ in the line's round end, 2 points from its edge: a sign the line opens the list (the line is the button).
   more: { width: 24, height: 24, marginRight: -6, alignItems: "center", justifyContent: "center" },
-  meta: { flexDirection: "row", alignItems: "center", gap: 2 },
-  time: { fontVariant: ["tabular-nums"] },
-  going: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
 });

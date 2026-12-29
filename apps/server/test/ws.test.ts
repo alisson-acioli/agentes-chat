@@ -1,14 +1,19 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { listenResumedTopic, orgTopic } from "@agenteschat/adapters";
+import { channelTopic, chatActivityTopic, listenResumedTopic, orgTopic } from "@agenteschat/adapters";
+import { RealtimeConnection, type SocketLike } from "@agenteschat/client/realtime/connection";
 import { schema } from "@agenteschat/db";
+import { createOrganization, notify, publishUserEvent } from "@agenteschat/engine";
 import { createLogger } from "../src/logger";
 import {
   authorizeSubscription,
   type BrowserSocketData,
   createRealtime,
   currentSubscriptions,
+  MEMBERSHIP_RECHECK_TICKS,
   parseClientFrame,
+  SESSION_RECHECK_MS,
   type SocketData,
+  sessionRecheckPeriod,
 } from "../src/realtime/ws";
 import {
   browser,
@@ -50,6 +55,23 @@ afterEach(async () => {
 });
 
 const wsUrl = (orgId: string) => `ws://127.0.0.1:${server.port}/api/ws?orgId=${orgId}`;
+
+/** Another process of the same server: its own sockets, the same database and pub/sub. */
+function otherProcess() {
+  const realtime = createRealtime({
+    db: t.db,
+    auth: t.auth,
+    config: t.config,
+    log: createLogger("error"),
+    ...t.adapters,
+  });
+  return Bun.serve<SocketData>({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: (req, srv) => realtime.fetch(req, srv, (r) => t.app.fetch(r)),
+    websocket: realtime.websocket,
+  });
+}
 
 /** Opens a socket and collects frames. Resolves once `ready` arrives, rejects if refused. */
 function connect(url: string, headers: Record<string, string>) {
@@ -93,6 +115,117 @@ test("upgrade requires a session, our Origin and org membership", async () => {
   const stranger = browser(t);
   await signUp(stranger, "stranger@example.com");
   expect(await upgradeStatus(wsUrl(orgId), { origin: ORIGIN, cookie: stranger.cookie() })).toBe(403);
+});
+
+test("on a restart each app's socket closes as going away (1001) and waits a moment of its own before it dials again", async () => {
+  const owner = browser(t);
+  await signUp(owner, "owner@example.com");
+  const { orgId } = await seedOrg(owner);
+  const c = connect(wsUrl(orgId), { origin: ORIGIN, cookie: owner.cookie() });
+  await c.opened;
+  const closed = new Promise<{ code: number; reason: string }>((resolve) =>
+    c.ws.addEventListener("close", (e) => resolve({ code: e.code, reason: e.reason })),
+  );
+  t.realtime.closeForRestart(() => 0.999);
+  expect(await closed).toEqual({ code: 1001, reason: "server restarting; retry-after=3" });
+});
+
+test("with another process ready the apps' sockets close one by one, with no wait asked before they dial again", async () => {
+  const owner = browser(t);
+  await signUp(owner, "owner@example.com");
+  const { orgId } = await seedOrg(owner);
+  const tabs = [1, 2, 3].map(() => connect(wsUrl(orgId), { origin: ORIGIN, cookie: owner.cookie() }));
+  await Promise.all(tabs.map((tab) => tab.opened));
+  const closed = tabs.map(
+    (tab) =>
+      new Promise<{ code: number; reason: string; at: number }>((resolve) =>
+        tab.ws.addEventListener("close", (e) => resolve({ code: e.code, reason: e.reason, at: performance.now() })),
+      ),
+  );
+  await t.realtime.leaveOneByOne(150);
+  const ends = await Promise.all(closed);
+  for (const end of ends) expect(end).toMatchObject({ code: 1001, reason: "server restarting" });
+  expect(Math.max(...ends.map((e) => e.at)) - Math.min(...ends.map((e) => e.at))).toBeGreaterThan(60);
+});
+
+test("with another process ready an app that can is asked to move, and closed only if it is still here a while later", async () => {
+  const owner = browser(t);
+  await signUp(owner, "owner@example.com");
+  const { orgId } = await seedOrg(owner);
+  const headers = { origin: ORIGIN, cookie: owner.cookie() };
+  const [older, stays] = [connect(wsUrl(orgId), headers), connect(`${wsUrl(orgId)}&moves=1`, headers)];
+  await Promise.all([older.next((f) => f.type === "ready"), stays.next((f) => f.type === "ready")]);
+  const closing = (c: typeof older) =>
+    new Promise<number>((resolve) => c.ws.addEventListener("close", (e) => resolve(e.code)));
+  const [olderClosed, staysClosed] = [closing(older), closing(stays)];
+  const leaving = t.realtime.leaveOneByOne(1000);
+  await stays.next((f) => f.type === "move");
+  expect(await olderClosed).toBe(1001);
+  expect(older.frames.some((f) => f.type === "move")).toBe(false);
+  expect(stays.ws.readyState).toBe(WebSocket.OPEN);
+  expect(await staysClosed).toBe(1001);
+  await leaving;
+});
+
+test("an app moves from a stopping process to another: every event once, nothing read again, never offline", async () => {
+  const owner = browser(t);
+  await signUp(owner, "owner@example.com");
+  const { orgId, channelId } = await seedOrg(owner);
+  const second = otherProcess();
+  const ports = [server.port, second.port];
+  const headers = { origin: ORIGIN, cookie: owner.cookie() };
+  const conn = new RealtimeConnection({
+    url: `ws://proxy.example.com/api/ws?orgId=${orgId}`,
+    createSocket: (url) =>
+      new WebSocket(url.replace("proxy.example.com", `127.0.0.1:${ports.shift()}`), {
+        headers,
+      } as unknown as string[]) as unknown as SocketLike,
+    pingMs: 0,
+  });
+  const got: number[] = [];
+  let same = 0;
+  let readAgain = 0;
+  const statuses: string[] = [];
+  const told: unknown[] = [];
+  t.adapters.pubsub.subscribe(orgTopic(orgId), (e) => told.push(e));
+  conn.onReconnect(() => readAgain++);
+  conn.onCatchUp(() => readAgain++);
+  conn.subscribe(channelId, (e) => {
+    if ("n" in e) got.push(e.n as number);
+    else same++;
+  });
+  const confirmed = new Promise<void>((resolve) => conn.onSubscribed(() => resolve()));
+  conn.start();
+  await confirmed;
+  for (const until = Date.now() + 5000; (await t.adapters.presence.online(orgId)).length === 0; await Bun.sleep(5))
+    if (Date.now() > until) throw new Error("never online");
+  told.length = 0;
+  conn.onStatus((s) => statuses.push(s));
+  let sent = 0;
+  let offline = 0;
+  const talk = setInterval(() => {
+    void t.adapters.pubsub.publish(channelTopic(channelId), { type: "test.event", n: sent++ });
+    // Every one of these says the same.
+    void t.adapters.pubsub.publish(channelTopic(channelId), { type: "test.event" });
+    void t.adapters.presence.online(orgId).then((ids) => (offline += ids.length === 0 ? 1 : 0));
+  }, 5);
+  await t.realtime.leaveOneByOne(6000);
+  expect(t.realtime.sockets()).toBe(0);
+  await Bun.sleep(100);
+  clearInterval(talk);
+  await Bun.sleep(100);
+  expect(sent).toBeGreaterThan(50);
+  expect(got).toEqual(Array.from({ length: sent }, (_, n) => n));
+  expect(same).toBe(sent);
+  expect({ readAgain, statuses, offline, told, ports }).toEqual({
+    readAgain: 0,
+    statuses: [],
+    offline: 0,
+    told: [],
+    ports: [],
+  });
+  conn.stop();
+  void second.stop(true);
 });
 
 test("revoked signed cookies cannot open a new realtime socket", async () => {
@@ -200,6 +333,34 @@ test("a subscribe whose check can't run (the database is away) answers an error 
   again.ws.close();
 });
 
+/** The test server's realtime on its own port, rechecking every `ms` (membership every `MEMBERSHIP_RECHECK_TICKS`). */
+function fastRecheckServer(db: TestServer["db"], ms: number) {
+  const realtime = createRealtime({
+    db,
+    auth: t.auth,
+    config: t.config,
+    log: createLogger("error"),
+    ...t.adapters,
+    sessionRecheckMs: ms,
+  });
+  return Bun.serve<SocketData>({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: (req, srv) => realtime.fetch(req, srv, (r) => t.app.fetch(r)),
+    websocket: realtime.websocket,
+  });
+}
+
+test("an open socket rechecks its session every minute plus its own jitter of up to 15 s, its channels every 5th time", () => {
+  expect(SESSION_RECHECK_MS).toBe(60_000);
+  expect(sessionRecheckPeriod(SESSION_RECHECK_MS, () => 0)).toBe(60_000);
+  expect(sessionRecheckPeriod(SESSION_RECHECK_MS, () => 0.999_999)).toBe(74_999);
+  const periods = new Set(Array.from({ length: 20 }, () => sessionRecheckPeriod(SESSION_RECHECK_MS)));
+  expect(periods.size).toBeGreaterThan(1);
+  for (const p of periods) expect(p >= 60_000 && p < 75_000).toBe(true);
+  expect(MEMBERSHIP_RECHECK_TICKS).toBe(5);
+});
+
 /** `db` whose queries settle a couple of ms later, on a timer. */
 function answersLater<T extends object>(target: T): T {
   return new Proxy(target, {
@@ -228,20 +389,7 @@ test("a channel subscribed while the periodic membership check runs stays subscr
   const { orgId, channelId } = await seedOrg(owner);
   // The same server with the periodic check every few ms, so subscribes keep landing inside its query, and each
   // query answering a moment later, as over a network (PGlite answers before any frame can come in between).
-  const realtime = createRealtime({
-    db: answersLater(t.db),
-    auth: t.auth,
-    config: t.config,
-    log: createLogger("error"),
-    ...t.adapters,
-    sessionRecheckMs: 5,
-  });
-  const fast = Bun.serve<SocketData>({
-    port: 0,
-    hostname: "127.0.0.1",
-    fetch: (req, srv) => realtime.fetch(req, srv, (r) => t.app.fetch(r)),
-    websocket: realtime.websocket,
-  });
+  const fast = fastRecheckServer(answersLater(t.db), 1);
   try {
     const c = connect(`ws://127.0.0.1:${fast.port}/api/ws?orgId=${orgId}`, { origin: ORIGIN, cookie: owner.cookie() });
     await c.opened;
@@ -254,8 +402,10 @@ test("a channel subscribed while the periodic membership check runs stays subscr
       const deadline = Date.now() + 5000;
       while (answers().length < before + 2 && Date.now() < deadline) await Bun.sleep(1);
     }
+    const before = answers().length;
     c.send({ type: "subscribe", channelId });
-    await Bun.sleep(100);
+    const deadline = Date.now() + 5000;
+    while (answers().length === before && Date.now() < deadline) await Bun.sleep(1);
     // Each subscribe was `subscribed`, each unsubscribe `unsubscribed` (no reason): nothing refused or dropped.
     expect(answers().filter((f) => f.type === "error" || f.reason)).toEqual([]);
     expect(answers().at(-1)).toEqual({ type: "subscribed", channelId });
@@ -272,72 +422,7 @@ test("a removal that lands while two subscribes to the channel are being checked
   const ana = await joinByInvitation(t, owner, orgId, "ana@example.com");
   const { user } = (await (await ana("/api/app/me")).json()) as { user: { id: string } };
   // The channel's membership check answers only when the test lets it: both subscribes are in flight at the removal.
-  const held: (() => void)[] = [];
-  const holds = <T extends object>(query: T): T =>
-    new Proxy(query, {
-      get(target, key) {
-        const value = Reflect.get(target, key) as unknown;
-        if (typeof value !== "function") return value;
-        if (key === "then")
-          return (ok: (v: unknown) => void, fail: (e: unknown) => void) =>
-            value.call(target, (rows: unknown) => held.push(() => ok(rows)), fail);
-        return (...args: unknown[]) => {
-          const out = value.apply(target, args) as unknown;
-          return out !== null && typeof out === "object" ? holds(out) : out;
-        };
-      },
-    });
-  const db = new Proxy(t.db, {
-    get(target, key) {
-      const value = Reflect.get(target, key) as unknown;
-      if (key === "select")
-        return (fields?: Record<string, unknown>) => {
-          const query = (value as (f?: unknown) => object).call(target, fields);
-          return fields?.channel === schema.channels ? holds(query) : query;
-        };
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-  });
-  // The periodic recheck far away: only the removal's own event may refuse the channel here.
-  const realtime = createRealtime({
-    db,
-    auth: t.auth,
-    config: t.config,
-    log: createLogger("error"),
-    ...t.adapters,
-    sessionRecheckMs: 60_000,
-  });
-  let data: SocketData | undefined;
-  const refused = await realtime.upgrade(
-    new Request(`${ORIGIN}/api/ws?orgId=${orgId}`, { headers: { origin: ORIGIN, cookie: ana.cookie() } }),
-    {
-      upgrade(_request: Request, options: { data: SocketData }) {
-        data = options.data;
-        return true;
-      },
-    } as unknown as Parameters<typeof realtime.upgrade>[1],
-  );
-  expect(refused).toBeUndefined();
-  const frames: Record<string, unknown>[] = [];
-  let readyState = 1;
-  const socket = {
-    data,
-    get readyState() {
-      return readyState;
-    },
-    send(text: string) {
-      frames.push(JSON.parse(text) as Record<string, unknown>);
-      return 1;
-    },
-    close() {
-      readyState = 3;
-    },
-  } as unknown as Parameters<typeof realtime.websocket.open>[0];
-  const until = async (done: () => boolean) => {
-    const deadline = Date.now() + 3000;
-    while (!done() && Date.now() < deadline) await Bun.sleep(1);
-    expect(done()).toBe(true);
-  };
+  const { realtime, held, frames, socket, data, until, closed } = await heldChannelChecks(orgId, ana.cookie());
   const pending: Promise<unknown>[] = [];
   try {
     await realtime.websocket.open(socket);
@@ -367,10 +452,109 @@ test("a removal that lands while two subscribes to the channel are being checked
   } finally {
     for (const release of held.splice(0)) release();
     await Promise.allSettled(pending);
-    readyState = 3;
-    await realtime.websocket.close(socket, 1000);
+    await closed();
   }
 }, 30_000);
+
+test("a socket closed while its subscribe was checked keeps no subscription: nothing holds it afterwards", async () => {
+  const owner = browser(t);
+  await signUp(owner, "owner@example.com");
+  const { orgId, channelId } = await seedOrg(owner);
+  const { realtime, held, frames, socket, data, until, closed } = await heldChannelChecks(orgId, owner.cookie());
+  await realtime.websocket.open(socket);
+  const subscribing = Promise.resolve(
+    realtime.websocket.message(socket, JSON.stringify({ type: "subscribe", channelId })),
+  );
+  await until(() => held.length === 1);
+  await closed();
+  for (const release of held.splice(0)) release();
+  await subscribing;
+  expect((data as BrowserSocketData).subscriptions.size).toBe(0);
+  const posted = await owner(`/api/app/organizations/${orgId}/channels/${channelId}/messages`, {
+    json: { body: "after the close" },
+  });
+  expect(posted.status).toBe(201);
+  expect(frames.filter((f) => f.channelId === channelId)).toEqual([]);
+}, 30_000);
+
+/**
+ * A realtime server whose channel membership checks answer only when the test releases them (`held`), and one browser
+ * socket on it, made by hand so the test decides when it closes (`closed`).
+ */
+async function heldChannelChecks(orgId: string, cookie: string) {
+  const held: (() => void)[] = [];
+  const holds = <T extends object>(query: T): T =>
+    new Proxy(query, {
+      get(target, key) {
+        const value = Reflect.get(target, key) as unknown;
+        if (typeof value !== "function") return value;
+        if (key === "then")
+          return (ok: (v: unknown) => void, fail: (e: unknown) => void) =>
+            value.call(target, (rows: unknown) => held.push(() => ok(rows)), fail);
+        return (...args: unknown[]) => {
+          const out = value.apply(target, args) as unknown;
+          return out !== null && typeof out === "object" ? holds(out) : out;
+        };
+      },
+    });
+  const db = new Proxy(t.db, {
+    get(target, key) {
+      const value = Reflect.get(target, key) as unknown;
+      if (key === "select")
+        return (fields?: Record<string, unknown>) => {
+          const query = (value as (f?: unknown) => object).call(target, fields);
+          return fields?.channel === schema.channels ? holds(query) : query;
+        };
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  // The periodic recheck far away: only what the test does refuses or drops a channel.
+  const realtime = createRealtime({
+    db,
+    auth: t.auth,
+    config: t.config,
+    log: createLogger("error"),
+    ...t.adapters,
+    sessionRecheckMs: 60_000,
+  });
+  let data: SocketData | undefined;
+  const refused = await realtime.upgrade(
+    new Request(`${ORIGIN}/api/ws?orgId=${orgId}`, { headers: { origin: ORIGIN, cookie } }),
+    {
+      upgrade(_request: Request, options: { data: SocketData }) {
+        data = options.data;
+        return true;
+      },
+    } as unknown as Parameters<typeof realtime.upgrade>[1],
+  );
+  expect(refused).toBeUndefined();
+  const frames: Record<string, unknown>[] = [];
+  let readyState = 1;
+  const socket = {
+    data,
+    get readyState() {
+      return readyState;
+    },
+    send(text: string) {
+      frames.push(JSON.parse(text) as Record<string, unknown>);
+      return 1;
+    },
+    close() {
+      readyState = 3;
+    },
+  } as unknown as Parameters<typeof realtime.websocket.open>[0];
+  const until = async (done: () => boolean) => {
+    const deadline = Date.now() + 3000;
+    while (!done() && Date.now() < deadline) await Bun.sleep(1);
+    expect(done()).toBe(true);
+  };
+  const closed = async () => {
+    if (readyState === 3) return;
+    readyState = 3;
+    await realtime.websocket.close(socket, 1000);
+  };
+  return { realtime, held, frames, socket, data, until, closed };
+}
 
 test("end to end: a subscriber sees the message, the streamed deltas and the agent's reply", async () => {
   const owner = browser(t);
@@ -545,29 +729,34 @@ test("a missed revocation event is reconciled from durable membership", async ()
       ? Promise.resolve()
       : publish(topic, event);
 
-  const a = connect(wsUrl(orgId), { origin: ORIGIN, cookie: ana.cookie() });
-  await a.opened;
-  a.send({ type: "subscribe", channelId });
-  await a.next((f) => f.type === "subscribed" && f.channelId === channelId);
-  expect((await currentSubscriptions(t.db, anaId, orgId, [channelId]))?.has(channelId)).toBe(true);
+  const fast = fastRecheckServer(t.db, 20);
+  try {
+    const a = connect(`ws://127.0.0.1:${fast.port}/api/ws?orgId=${orgId}`, { origin: ORIGIN, cookie: ana.cookie() });
+    await a.opened;
+    a.send({ type: "subscribe", channelId });
+    await a.next((f) => f.type === "subscribed" && f.channelId === channelId);
+    expect((await currentSubscriptions(t.db, anaId, orgId, [channelId]))?.has(channelId)).toBe(true);
 
-  expect(
-    (
-      await owner(`/api/app/organizations/${orgId}/channels/${channelId}/members/people/${anaId}`, {
-        method: "DELETE",
-      })
-    ).status,
-  ).toBe(204);
-  expect((await currentSubscriptions(t.db, anaId, orgId, [channelId]))?.has(channelId)).toBe(false);
-  expect(await a.next((f) => f.type === "unsubscribed" && f.channelId === channelId, 20_000)).toMatchObject({
-    reason: "revoked",
-  });
-  const closed = new Promise<number>((resolve) => a.ws.addEventListener("close", (e) => resolve(e.code)));
-  expect((await owner(`/api/app/organizations/${orgId}/members/${anaId}`, { method: "DELETE" })).status).toBe(204);
-  expect(await Promise.race([closed, Bun.sleep(20_000).then(() => -1)])).toBe(4403);
+    expect(
+      (
+        await owner(`/api/app/organizations/${orgId}/channels/${channelId}/members/people/${anaId}`, {
+          method: "DELETE",
+        })
+      ).status,
+    ).toBe(204);
+    expect((await currentSubscriptions(t.db, anaId, orgId, [channelId]))?.has(channelId)).toBe(false);
+    expect(await a.next((f) => f.type === "unsubscribed" && f.channelId === channelId, 20_000)).toMatchObject({
+      reason: "revoked",
+    });
+    const closed = new Promise<number>((resolve) => a.ws.addEventListener("close", (e) => resolve(e.code)));
+    expect((await owner(`/api/app/organizations/${orgId}/members/${anaId}`, { method: "DELETE" })).status).toBe(204);
+    expect(await Promise.race([closed, Bun.sleep(20_000).then(() => -1)])).toBe(4403);
+  } finally {
+    await Promise.race([fast.stop(true), Bun.sleep(500)]);
+  }
 }, 60_000);
 
-test("a new message reaches the other members' sockets as `channel.activity` (no content), never the author's", async () => {
+test("a new message reaches the other members' sockets as `channel.activity` with its list line, never the author's", async () => {
   const owner = browser(t);
   await signUp(owner, "owner@example.com");
   const { orgId, channelId } = await seedOrg(owner);
@@ -578,12 +767,35 @@ test("a new message reaches the other members' sockets as `channel.activity` (no
   await Promise.all([a.opened, o.opened]);
   await Promise.all([a.next((f) => f.type === "ready"), o.next((f) => f.type === "ready")]);
 
-  await owner(`/api/app/organizations/${orgId}/channels/${channelId}/messages`, { json: { body: "hello all" } });
+  const sent = (await (
+    await owner(`/api/app/organizations/${orgId}/channels/${channelId}/messages`, { json: { body: "hello **all**" } })
+  ).json()) as { id: string; createdAt: string; author: { id: string } };
   const heard = await a.next((f) => (f.event as { type?: string } | undefined)?.type === "channel.activity");
+  // What her lists show of it, so they patch their row instead of reading the list again.
   expect(heard).toEqual({
     type: "event",
+    id: expect.any(String),
     scope: "user",
-    event: { type: "channel.activity", channelId, threadId: null, dm: false },
+    event: {
+      type: "channel.activity",
+      channelId,
+      threadId: null,
+      dm: false,
+      message: {
+        id: sent.id,
+        createdAt: sent.createdAt,
+        counts: true,
+        last: {
+          authorType: "person",
+          authorId: sent.author.id,
+          preview: "hello all",
+          body: "hello **all**",
+          meta: null,
+          mediaKind: null,
+        },
+      },
+      mentioned: false,
+    },
   });
   await Bun.sleep(200);
   expect(o.frames.some((f) => (f.event as { type?: string } | undefined)?.type === "channel.activity")).toBe(false);
@@ -602,6 +814,109 @@ test("a new message reaches the other members' sockets as `channel.activity` (no
   o.ws.close();
 });
 
+test("in a DM, agents talking to each other count as unread but never become its row's line", async () => {
+  const owner = browser(t);
+  await signUp(owner, "owner@example.com");
+  const { orgId } = await seedOrg(owner);
+  const ana = await joinByInvitation(t, owner, orgId, "ana@example.com");
+  const anaId = (await meId(ana)) ?? "";
+  const { channelId } = (await (
+    await owner(`/api/app/organizations/${orgId}/dms`, { json: { userId: anaId } })
+  ).json()) as { channelId: string };
+  const a = connect(wsUrl(orgId), { origin: ORIGIN, cookie: ana.cookie() });
+  await a.opened;
+  await a.next((f) => f.type === "ready");
+  const last = { authorType: "agent", authorId: null, preview: "x", body: "x", meta: null, mediaKind: null };
+  const line = { id: crypto.randomUUID(), createdAt: new Date().toISOString(), counts: true, agentsTalk: true, last };
+  const activity = { type: "channel.activity", channelId, threadId: null, mentionedUserIds: [], line };
+  await t.adapters.pubsub.publish(chatActivityTopic, activity);
+  const heard = await a.next((f) => (f.event as { type?: string } | undefined)?.type === "channel.activity");
+  expect(heard.event).toMatchObject({ dm: true, message: { id: line.id, counts: true, agentsTalk: true } });
+  expect((heard.event as { message: object }).message).not.toHaveProperty("last");
+  a.ws.close();
+});
+
+test("a line that doesn't count for one person reaches them uncounted, the others as ever, naming nobody", async () => {
+  const owner = browser(t);
+  await signUp(owner, "owner@example.com");
+  const { orgId, channelId } = await seedOrg(owner);
+  const ownerId = (await meId(owner)) ?? "";
+  const ana = await joinByInvitation(t, owner, orgId, "ana@example.com");
+  const a = connect(wsUrl(orgId), { origin: ORIGIN, cookie: ana.cookie() });
+  const o = connect(wsUrl(orgId), { origin: ORIGIN, cookie: owner.cookie() });
+  await Promise.all([a.opened, o.opened]);
+  await Promise.all([a.next((f) => f.type === "ready"), o.next((f) => f.type === "ready")]);
+  const last = { authorType: "agent", authorId: null, preview: "x", body: "x", meta: null, mediaKind: null };
+  const message = { id: crypto.randomUUID(), createdAt: new Date().toISOString(), counts: true, last };
+  const line = { ...message, quietFor: ownerId };
+  const activity = { type: "channel.activity", channelId, threadId: null, mentionedUserIds: [], line };
+  await t.adapters.pubsub.publish(chatActivityTopic, activity);
+  const heard = (socket: typeof a) =>
+    socket.next((f) => (f.event as { type?: string } | undefined)?.type === "channel.activity");
+  expect((await heard(o)).event).toMatchObject({ message: { ...message, counts: false }, mentioned: false });
+  const { message: anas } = (await heard(a)).event as { message: object };
+  expect(anas).toEqual(message);
+  a.ws.close();
+  o.ws.close();
+});
+
+test("a call rings on the web and a newer phone, never on a phone app too old to join it", async () => {
+  const owner = browser(t);
+  const { user } = (await (await signUp(owner, "owner@example.com")).json()) as { user: { id: string } };
+  const { orgId, channelId } = await seedOrg(owner);
+  const phoneAt = async (version: string) => {
+    const phone = browser(t);
+    await phone("/api/auth/sign-in/email", { json: { email: "owner@example.com", password: "correct horse battery" } });
+    const headers = { "x-agentes-client": "mobile", "x-agentes-app-version": version };
+    await phone(`/api/app/organizations/${orgId}/calls/available`, { origin: null, headers });
+    // The app's socket carries its header and cookie, no version.
+    return connect(wsUrl(orgId), { cookie: phone.cookie(), "x-agentes-client": "mobile" });
+  };
+  const sockets = [connect(wsUrl(orgId), { origin: ORIGIN, cookie: owner.cookie() }), await phoneAt("0.1.30")];
+  const old = await phoneAt("0.1.29");
+  await Promise.all([...sockets, old].map((c) => c.next((f) => f.type === "ready")));
+
+  const callId = crypto.randomUUID();
+  for (const type of ["call.ringing", "call.ring_ended"])
+    await publishUserEvent(t.adapters.pubsub, orgId, user.id, { type, callId, channelId } as never);
+  const heard = (type: string) => (f: Record<string, unknown>) => (f.event as { type?: string })?.type === type;
+  for (const c of sockets) await c.next(heard("call.ringing"));
+  await old.next(heard("call.ring_ended"));
+  expect(old.frames.some(heard("call.ringing"))).toBe(false);
+  for (const c of [...sockets, old]) c.ws.close();
+});
+
+test("what reaches a person in one workspace is told to the app they have open in another, and to nobody else there", async () => {
+  const owner = browser(t);
+  const { user } = (await (await signUp(owner, "owner@example.com")).json()) as { user: { id: string } };
+  const open = await seedOrg(owner);
+  const other = await createOrganization(t.db, user.id, { name: "Northwind" });
+  const member = await joinByInvitation(t, owner, open.orgId, "mia@example.com");
+  const [mine, theirs] = [owner, member].map((who) =>
+    connect(wsUrl(open.orgId), { origin: ORIGIN, cookie: who.cookie() }),
+  ) as [ReturnType<typeof connect>, ReturnType<typeof connect>];
+  await Promise.all([mine, theirs].map((c) => c.next((f) => f.type === "ready")));
+  await notify(
+    { db: t.db, pubsub: t.adapters.pubsub },
+    {
+      orgId: other.organization.id,
+      userIds: [user.id],
+      kind: "agent_reply",
+      groupKey: "reply:1",
+      source: {},
+      latest: { text: "The report is ready." },
+    },
+  );
+  await t.drain();
+  const told = (f: Record<string, unknown>) => (f.event as { type?: string } | undefined)?.type === "notice.elsewhere";
+  expect(await mine.next(told)).toMatchObject({
+    scope: "user",
+    event: { orgId: other.organization.id, orgName: "Northwind", kind: "agent_reply", body: "The report is ready." },
+  });
+  expect(theirs.frames.some(told)).toBe(false);
+  for (const c of [mine, theirs]) c.ws.close();
+});
+
 test("a socket subscribed to no channel hears of the agents and channels the workspace makes, ids left out", async () => {
   const owner = browser(t);
   await signUp(owner, "owner@example.com");
@@ -610,18 +925,21 @@ test("a socket subscribed to no channel hears of the agents and channels the wor
   await c.opened;
   await c.next((f) => f.type === "ready");
   const heard = (type: string) => c.next((f) => (f.event as { type?: string } | undefined)?.type === type);
+  // Each event's own, whatever it says: an app that moves between processes tells two equal ones apart by it.
+  const id = expect.any(String);
 
   const made = await owner(`/api/app/organizations/${orgId}/channels`, { json: { name: "vendas" } });
   expect(made.status).toBe(201);
   const channel = await heard("channels.changed");
-  expect(channel).toEqual({ type: "event", scope: "org", event: { type: "channels.changed" } });
+  expect(channel).toEqual({ type: "event", id, scope: "org", event: { type: "channels.changed" } });
 
   const agent = await owner(`/api/app/organizations/${orgId}/agents/${agentId}`, {
     method: "PATCH",
     json: { appearance: { color: "violet", eyes: "round", accessory: "headset" } },
   });
   expect(agent.status).toBe(200);
-  expect(await heard("agents.changed")).toEqual({ type: "event", scope: "org", event: { type: "agents.changed" } });
+  const first = await heard("agents.changed");
+  expect(first).toEqual({ type: "event", id, scope: "org", event: { type: "agents.changed" } });
 
   c.frames.length = 0;
   const brain = await owner(`/api/app/organizations/${orgId}/agents/${agentId}/brain`, {
@@ -629,13 +947,16 @@ test("a socket subscribed to no channel hears of the agents and channels the wor
     json: { fallback: false },
   });
   expect(brain.status).toBe(200);
-  expect(await heard("agents.changed")).toEqual({ type: "event", scope: "org", event: { type: "agents.changed" } });
+  const second = await heard("agents.changed");
+  expect(second).toEqual({ type: "event", id, scope: "org", event: { type: "agents.changed" } });
+  expect(second.id).not.toBe(first.id);
 
   c.frames.length = 0;
   const dm = await owner(`/api/app/organizations/${orgId}/dms`, { json: { agentId } });
   expect(dm.status).toBe(200);
   expect(await heard("channels.changed")).toEqual({
     type: "event",
+    id,
     scope: "user",
     event: { type: "channels.changed" },
   });
@@ -653,6 +974,24 @@ test("the server's LISTEN back after a gap: every app socket closes as a restart
   const closed = new Promise<number>((resolve) => c.ws.addEventListener("close", (e) => resolve(e.code)));
   await t.adapters.pubsub.publish(listenResumedTopic, { type: "pubsub.resumed" });
   expect(await Promise.race([closed, Bun.sleep(5000).then(() => -1)])).toBe(1012);
+});
+
+test("missed events within a minute of the last restart-close: the app socket stays open and is told to read again", async () => {
+  const owner = browser(t);
+  await signUp(owner, "owner@example.com");
+  const { orgId, channelId } = await seedOrg(owner);
+  const c = connect(wsUrl(orgId), { origin: ORIGIN, cookie: owner.cookie() });
+  await c.opened;
+  c.send({ type: "subscribe", channelId });
+  await c.next((f) => f.type === "subscribed" && f.channelId === channelId);
+  let closed = false;
+  c.ws.addEventListener("close", () => {
+    closed = true;
+  });
+  await t.adapters.pubsub.publish(listenResumedTopic, { type: "pubsub.resumed", full: false });
+  expect(await c.next((f) => f.type === "resync")).toEqual({ type: "resync" });
+  expect(closed).toBe(false);
+  c.ws.close();
 });
 
 test("an event Bun drops past its backpressure limit closes the socket, so the app reconnects and reads what it missed", async () => {
@@ -673,4 +1012,38 @@ test("an event Bun drops past its backpressure limit closes the socket, so the a
   };
   await realtime.websocket.message(frozen as unknown as Bun.ServerWebSocket<SocketData>, '{"type":"ping"}');
   expect(closed).toEqual([1013]);
+});
+
+test("an idle socket whose session ended is closed by its replica's one check of every socket's session", async () => {
+  const owner = browser(t);
+  await signUp(owner, "owner@example.com");
+  const { orgId } = await seedOrg(owner);
+  const fast = fastRecheckServer(t.db, 50);
+  const { internalAdapter } = await t.auth.$context;
+  const findSession = internalAdapter.findSession;
+  let reads = 0;
+  internalAdapter.findSession = (...args) => {
+    reads++;
+    return findSession(...args);
+  };
+  try {
+    const url = `ws://127.0.0.1:${fast.port}/api/ws?orgId=${orgId}`;
+    const sockets = [0, 1, 2].map(() => connect(url, { origin: ORIGIN, cookie: owner.cookie() }));
+    for (const c of sockets) await c.next((f) => f.type === "ready");
+    const closed = sockets.map(
+      (c) => new Promise<number>((resolve) => c.ws.addEventListener("close", (e) => resolve(e.code))),
+    );
+    // Idle a few periods: their sessions are read together, never one socket at a time.
+    reads = 0;
+    await Bun.sleep(300);
+    expect(reads).toBe(0);
+    // The session ends; the sockets send nothing, so only the replica's check can find it.
+    await t.db.delete(schema.sessions);
+    expect(await Promise.all(closed.map((p) => Promise.race([p, Bun.sleep(3_000).then(() => -1)])))).toEqual([
+      4401, 4401, 4401,
+    ]);
+  } finally {
+    internalAdapter.findSession = findSession;
+    await Promise.race([fast.stop(true), Bun.sleep(500)]);
+  }
 });

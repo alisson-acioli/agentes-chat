@@ -33,7 +33,6 @@ const NOW = new Date("2026-11-14T12:00:00Z");
 const DAY = 86_400_000;
 const later = (days: number) => new Date(NOW.getTime() + days * DAY).toISOString();
 const src = (path: string) => readFileSync(join(import.meta.dir, "..", "..", "src", path), "utf8");
-const route = (path: string) => readFileSync(join(import.meta.dir, "..", "..", "app", "(app)", path), "utf8");
 
 const role = (over: Partial<OrgRole> & { id: string; name: string }) =>
   ({
@@ -65,7 +64,8 @@ const AGENTS = [
   agent({ id: "rex", name: "Rex", ...people() }),
   agent({ id: "nora", name: "Nora", ownerUserId: "u-me", ...people() }),
 ];
-const VIEWER = { userId: "u-me", managesAgents: false };
+// Whether they manage an agent is the agent's own `canManage` (ADR 0085 addendum of 2026-11-17): none here.
+const VIEWER = { userId: "u-me" };
 
 const draft = (over: Partial<InviteDraft> = {}): InviteDraft => ({ ...EMPTY_INVITE, ...over });
 
@@ -160,8 +160,8 @@ describe("Convites' rows (ADR 0184)", () => {
 
   test("a link's name is its cargos, Membro with none; its line, how full it is, when it ends and whose", async () => {
     const pt = await translator("pt-BR");
-    expect(linkTitle(pt, ROLES, link())).toBe("Membro");
-    expect(linkTitle(pt, ROLES, link({ roleIds: ["fin", "suporte"] }))).toBe("Suporte e Financeiro");
+    expect(linkTitle(pt, ROLES, link())).toBe("Link de Membro");
+    expect(linkTitle(pt, ROLES, link({ roleIds: ["fin", "suporte"] }))).toBe("Link de Suporte e Financeiro");
     expect(linkLine(pt, "pt-BR", link({ maxUses: 1 }), "u-me", NOW)).toBe(
       "0 de 1 pessoa · expira em 6 dias · de Ana Souza",
     );
@@ -280,7 +280,7 @@ describe("Convites' rows (ADR 0184)", () => {
 });
 
 describe("the choices pushed over a form", () => {
-  test("Canais: the cargo's first, then the categories, #general ticked and fixed; a cargo's private one on offer", async () => {
+  test("Canais: the cargo's first, then the sectors, #general ticked and fixed; a cargo's private one on offer", async () => {
     const pt = await translator("pt-BR");
     const channels = [
       {
@@ -288,7 +288,7 @@ describe("the choices pushed over a form", () => {
         name: "general",
         visibility: "public" as const,
         isMember: true,
-        categoryId: null,
+        groupId: null,
         position: 0,
       },
       {
@@ -297,7 +297,7 @@ describe("the choices pushed over a form", () => {
         visibility: "private" as const,
         isMember: false,
         audienceRoleIds: ["suporte"],
-        categoryId: "k-time",
+        groupId: "k-time",
         position: 0,
       },
       {
@@ -305,15 +305,15 @@ describe("the choices pushed over a form", () => {
         name: "vendas",
         visibility: "public" as const,
         isMember: false,
-        categoryId: "k-time",
+        groupId: "k-time",
         position: 1,
       },
-      { id: "c-dir", name: "diretoria", visibility: "private" as const, isMember: true, categoryId: null, position: 1 },
-      { id: "c-folha", name: "folha", visibility: "private" as const, isMember: false, categoryId: null, position: 2 },
+      { id: "c-dir", name: "diretoria", visibility: "private" as const, isMember: true, groupId: null, position: 1 },
+      { id: "c-folha", name: "folha", visibility: "private" as const, isMember: false, groupId: null, position: 2 },
     ];
     const groups = channelPicks(pt, {
       channels,
-      categories: [{ id: "k-time", name: "Time" }],
+      sectors: [{ id: "k-time", name: "Time" }],
       roles: ROLES,
       draft: draft({ roleIds: ["suporte"] }),
     });
@@ -329,13 +329,13 @@ describe("the choices pushed over a form", () => {
       ["Time", [["vendas", false, false, ""]]],
     ]);
     // Without the cargo, its private channel isn't on offer (the viewer isn't in it).
-    const none = channelPicks(pt, { channels, categories: [], roles: ROLES, draft: draft() });
+    const none = channelPicks(pt, { channels, sectors: [], roles: ROLES, draft: draft() });
     expect(none.flatMap((g) => g.picks.map((p) => p.channel.name))).not.toContain("suporte");
     // A search keeps what it names, with its "#" or not, accents aside; a group left without any goes.
     const found = (query: string) =>
       channelPicks(pt, {
         channels,
-        categories: [{ id: "k-time", name: "Time" }],
+        sectors: [{ id: "k-time", name: "Time" }],
         roles: ROLES,
         draft: draft({ roleIds: ["suporte"] }),
         query,
@@ -374,6 +374,9 @@ describe("the choices pushed over a form", () => {
       ["Nora", "mailbox", "Lê o e-mail de Bruno", false, false, "agent"],
       ["Rex", "locked", "Restrito · só Bruno libera", false, true, ""],
     ]);
+    // Someone else's agent the viewer manages (its `canManage`) opens as their own does.
+    const managed = agentPicks(pt, { ...args, agents: [{ ...(AGENTS[4] as Agent), canManage: true }] });
+    expect(said(managed.others)).toEqual([["Rex", "opens", "Restrito · você libera", false, false, ""]]);
     // While its mailboxes are being asked, one the viewer would open waits.
     const asking = agentPicks(pt, {
       agents: [AGENTS[3] as Agent],
@@ -430,7 +433,7 @@ describe("the choices pushed over a form", () => {
     const picks = src("features/members/InvitePickers.tsx");
     expect(picks).toContain("const [held] = useState(draft.roleIds);");
     expect(picks).toContain("cargoPicks(t, roles, draft.roleIds, personal, held)");
-    expect(picks).toMatch(/sub=\{p\.sub\}\s*checked=\{p\.on\}\s*disabled=\{p\.disabled\}/);
+    expect(picks).toMatch(/sub=\{p\.sub\}\s*checked=\{p\.on\}\s*many\s*disabled=\{p\.disabled\}/);
   });
 
   test("the lines under Agentes: no talking, an Administrador, restricted agents that start answering", async () => {
@@ -452,148 +455,18 @@ describe("the choices pushed over a form", () => {
       lines: [],
     });
   });
-
-  test("Cargo, Canais and Agentes search past eight rows, as the cargo's own lists; a miss says so and clears", () => {
-    const picks = src("features/members/InvitePickers.tsx");
-    for (const key of ["rolesPage.search", "rolesPage.channels.search", "rolesPage.agents.search"])
-      expect(picks).toContain(`<PickSearch value={query} onChange={setQuery} label={t("${key}")} />`);
-    expect(picks.match(/> ROLES_SEARCH_FROM \? \(/g)?.length).toBe(3);
-    for (const key of ["rolesPage.noMatch", "rolesPage.channels.noMatch", "rolesPage.agents.noMatch"])
-      expect(picks).toContain(`<NoMatch text={t("${key}", { q: query.trim() })} clear={() => setQuery("")} />`);
-    expect(picks).toContain('<GroupedRow icon="x" label={t("filters.clearSearch")} onPress={clear} />');
-    // Canais and Agentes filter where their groups are made; the right hand goes too when the search misses it.
-    expect(picks).toContain("channelPicks(t, { channels, categories, roles, draft, query })");
-    expect(picks).toMatch(/mailboxOwners,\s*query,\s*\}\);/);
-    expect(picks).toContain("const rightShown = right && agentMatches(right, query) ? right : undefined;");
-  });
-
-  test("each choice is a pushed screen writing to the form its route names", () => {
-    const fields = src("features/members/InviteFields.tsx");
-    expect(fields).toContain('router.push({ pathname: "/invite-pick", params: { draft, what } })');
-    const picks = src("features/members/InvitePickers.tsx");
-    expect(picks).toContain("const draft = useInviteDraft(key);");
-    // Validade and Máximo go back on their pick; Máximo never offers fewer than the link took.
-    expect(picks).toContain("INVITE_LINK_MAX_USES.filter((max) => max === null || max >= uses)");
-    expect(route("invite-pick.tsx")).toContain("<InvitePickScreen />");
-    const layout = route("_layout.tsx");
-    for (const name of ["invite-pick", "invite-link", "invite-edit", "settings/invites"])
-      expect(layout).toContain(`name="${name}" options={{ ...pushed, ...scrollUnder }}`);
-  });
 });
 
-describe("Convidar pessoas on the phone", () => {
-  const invite = src("features/members/InvitePeople.tsx");
-
-  test("E-mail or Link on top, full width; a server that sends no e-mail has links only", () => {
-    expect(invite).toContain("{byLink ? null : (");
-    expect(invite).toMatch(/<Segmented\s+wide\s+items=\{\[/);
-    expect(invite).toContain('{ key: "email", label: t("invites.byEmail"), icon: "mail" }');
-  });
-
-  test("each label over its field, the field at the row's whole width, as the app's forms", () => {
-    expect(invite).toMatch(/<GroupedField\s+key="to"\s+stacked/);
-    const fields = src("features/members/InviteFields.tsx");
-    expect(fields.match(/<GroupedField\s+key="\w+"\s+stacked/g)?.length).toBe(3);
-    const kit = src("ui/Grouped.tsx");
-    // The label's line, then the value under it at the row's width, 4 apart.
-    expect(kit).toContain("<View style={styles.stackValue} pointerEvents={passive}>");
-    expect(kit).toContain("stackValue: { marginTop: 4 },");
-  });
-
-  test("it sends every good address with the cargos, channels and agents; while it sends nothing goes back", () => {
-    expect(invite).toContain("emails: ready.map((a) => a.email),");
-    expect(invite).toMatch(/usePreventRemove\(sending, \(\{ repeat \}\) => \{\s*if \(leaving\.current\) repeat\(\);/);
-    // A finished send goes back itself, past the hold the screen hasn't let go of yet.
-    expect(invite).toMatch(/leaving\.current = true;\s*goBack\(\);/);
-    // A refused pick marks its token and says why, the form kept as it was.
-    expect(invite).toContain('if (!refusedBy(e)) toast({ title: errorText(t, e, i18n.language), icon: "x" });');
-    expect(invite).toContain('playSound("approved");');
-  });
-
-  test("Link mode: the workspace's link renewed as the mode opens, any other choice makes its own", () => {
-    expect(invite).toMatch(/renew\s*\.mutateAsync\(INVITE_LINK_DEFAULTS\)\s*\.then\(setWorkspace,/);
-    expect(invite).toContain("const link = await make.mutateAsync(choices);");
-    expect(invite).toContain('label={t("members.link.make")}');
-  });
-
-  test("Link mode never moves as it opens: the listed address at once, else its three lines and the date's line held", () => {
-    // The list is read while E-mail shows; renewing keeps the address, only "Vale até" changes.
-    expect(invite).toContain("const links = useInviteLinks(orgId).data;");
-    expect(invite).toContain("listed={listedPlainLink(links)}");
-    expect(invite).toContain("(plain ? (workspace ?? (renew.isError ? null : (listed ?? null))) : null)");
-    // From the first frame, before the renewal starts.
-    expect(invite).toContain("const renewing = plain && !shown && (renew.isIdle || renew.isPending);");
-    expect(invite).toContain('const ADDRESS_PENDING = "…\\n\\u00a0\\n\\u00a0";');
-    // A long host wraps the address whole, never cut, here and on Editar link.
-    expect(invite).toContain("label={shown?.url ?? ADDRESS_PENDING} labelLines={0}");
-    expect(src("features/members/InviteEdit.tsx")).toContain('<GroupedRow icon="link" label={url} labelLines={0} />');
-    // Never "Crie o link para copiar." while no Criar link row is there.
-    expect(invite).toMatch(/: renewing\s*\? "\\u00a0"\s*: t\("invites\.linkEmpty"\)/);
-    // Opening renews the workspace's link to 30 days: only the defaults renew it, an empty body returns it as it is.
-    expect(invite).toContain("renew.mutateAsync(INVITE_LINK_DEFAULTS)");
-    expect(invite).not.toContain("renew.mutateAsync()");
-    // A refused renewal hides the listed link and says why, as the web does.
-    expect(invite).not.toContain("if (!known) toast(");
-    // The listed link may have been revoked since it was read: Copiar and Compartilhar wait for the renewal.
-    expect(invite).toContain("const unconfirmed = !shown || shown === listed;");
-    expect(invite.match(/disabled=\{unconfirmed\}/g)?.length).toBe(2);
-  });
-});
-
-describe("the kit's token (a 32 pt pill with a 44 pt ×)", () => {
-  const token = src("ui/Token.tsx");
-
-  test("its numbers", () => {
-    expect(token).toContain("export const TOKEN_H = 32;");
-    expect(token).toContain("const X_BOX = 24;");
-    // The × grows to a finger's 44.
-    expect(token).toContain("hitSlop={(TOUCH - X_BOX) / 2}");
-  });
-
-  test("a long address is cut in its middle and keeps its note and its ×; lines past the limit leave and say how many", () => {
-    expect(token).toMatch(/<RNText\s+numberOfLines=\{1\}\s+ellipsizeMode="middle"[^>]*style=\{\[TEXT, styles\.label/);
-    expect(token).toContain(
-      "const out = limit === null ? 0 : items.filter((it) => (tops[String(it.key)] ?? 0) >= limit).length;",
-    );
-    expect(src("features/members/InviteFields.tsx").match(/<TokenWrap lines=\{2\} more=\{more\}>/g)?.length).toBe(2);
-  });
-});
-
-describe("Configurações › Pessoas: Membros · Convites · Cargos", () => {
+describe("Configurações: the workspace, then Pessoas · Convites · Cargos", () => {
   test("Convites sits between Membros and Cargos, for whoever invites, with the requests waiting as its value", async () => {
-    const people = SETTINGS_SECTIONS.filter((s) => s.group === "people").map((s) => s.id);
-    expect(people).toEqual(["members", "invites", "roles"]);
+    const first = SETTINGS_SECTIONS.filter((s) => s.group === "org").map((s) => s.id);
+    expect(first).toEqual(["general", "members", "invites", "roles"]);
     const invites = SETTINGS_SECTIONS.find((s) => s.id === "invites");
     expect(invites?.allowed({ id: "o", name: "Acme", role: "member", permissions: ["read"] })).toBe(false);
     expect(invites?.allowed({ id: "o", name: "Acme", role: "member", permissions: ["invite_people"] })).toBe(true);
     const pt = await translator("pt-BR");
     expect(areaValues(pt, "pt-BR", { waiting: 2 }).invites).toBe("2");
     expect(areaValues(pt, "pt-BR", { waiting: 0 }).invites).toBeUndefined();
-  });
-
-  test("Membros keeps people; who waits and what was sent are Convites'", () => {
-    const members = src("features/members/MembersPage.tsx");
-    expect(members).not.toContain("WaitingYou");
-    expect(members).not.toContain("SentInvitations");
-    const convites = src("features/members/InvitesScreen.tsx");
-    expect(convites).toContain('router.push({ pathname: "/join-requests", params: { request: r.id } })');
-    expect(convites).toContain('right={<IconButton icon="plus" label={t("members.inviteTitle")} onPress={invite} />}');
-    // An e-mail invitation's sheet: Editar in place of Mudar o papel; expired, Renovar and Tirar.
-    const sheets = src("features/members/InviteSheets.tsx");
-    expect(sheets).toContain('label: t("invites.edit"),');
-    expect(sheets).not.toContain("changeRole");
-    expect(sheets).toContain('label: t("members.invitations.drop"),');
-  });
-
-  test("a request's review starts on its link's choices, and a full link waits for a bigger maximum", () => {
-    const sheet = src("features/members/JoinRequestsSheet.tsx");
-    expect(sheet).toContain("const { given, leftOut } = approvalCargos(roles, r.link?.roleIds ?? []);");
-    expect(sheet).toContain("disabled={busy || full || linkFull || !draft}");
-    expect(sheet).toContain('t("errors.join.linkFullApproval")');
-    // A link's cargo the approver can't give stays out, and the card says which, as the web's row.
-    expect(sheet).toContain(
-      '<Note icon="lock">{t("invites.roleLeftOut", { count: leftOut.length, roles: joinNames(leftOut, t) })}</Note>',
-    );
   });
 });
 
@@ -625,13 +498,10 @@ describe("the arrival card (#general for a newcomer's first day)", () => {
     });
     const card = src("features/chat/ChannelWelcome.tsx");
     expect(card).toContain('t("members.arrival.alsoIn", { channels: namesText(t, arrival.alsoIn, 3) })');
-    // Three buttons as wide as the card: say hi here, talk to the first agent, meet the team.
-    expect(card.match(/variant="(primary|ghost)"\s+wide/g)?.length).toBe(3);
+    // Three buttons as wide as the card, each quieter than the one before: say hi here, talk to the first agent, meet
+    // the team.
+    expect([...card.matchAll(/variant="(\w+)"\s+wide/g)].map(([, look]) => look)).toEqual(["primary", "ghost", "text"]);
     expect(card).toContain('requestComposerText(channelId, "");');
-  });
-
-  test("the Agentes tab shows the pinned agents first, the invitation's included", () => {
-    expect(src("features/agents/AgentsScreen.tsx")).toContain("freeSections(free, groups, pins.pins.agents)");
   });
 });
 
@@ -639,7 +509,6 @@ describe("the worst case (break-ui): long names, one of each, a thousand of them
   // The server's limits: a cargo's name 40 letters, a channel's 80, an agent's 32, an address 320 (64 is the classic).
   const LONG_CARGO = role({ id: "long", name: "Desenvolvimento de Produto e Engenharia!", position: 4 });
   const VIET = role({ id: "viet", name: "Đặng Thị Ngọc Hân", position: 5 });
-  const LONG_EMAIL = "bartholomew.fitzgerald@northwind-industries-holdings.example.com";
 
   test("exactly one of everything is said in the singular, a thousand with its separator", async () => {
     const pt = await translator("pt-BR");
@@ -658,7 +527,7 @@ describe("the worst case (break-ui): long names, one of each, a thousand of them
     const roles = [...ROLES, LONG_CARGO, VIET];
     // Every cargo is named on the link's row; it wraps as far as it needs.
     expect(linkTitle(pt, roles, { roleIds: ["long", "viet", "fin"] })).toBe(
-      "Financeiro, Desenvolvimento de Produto e Engenharia! e Đặng Thị Ngọc Hân",
+      "Link de Financeiro, Desenvolvimento de Produto e Engenharia! e Đặng Thị Ngọc Hân",
     );
     // What a link gives names two of each and counts the rest, so its line stays short.
     const channels = Array.from({ length: 12 }, (_, i) => ({
@@ -686,30 +555,5 @@ describe("the worst case (break-ui): long names, one of each, a thousand of them
     expect(convites).toContain('belowText: gives.join(" · ")');
     // A channel's 80 letters wrap in Canais.
     expect(src("features/members/InvitePickers.tsx")).toMatch(/label=\{p\.channel\.name\}\s*labelLines=\{0\}/);
-  });
-
-  test("the classic long address: three lines on Convites, whole on Editar convite, cut only inside its token", async () => {
-    const pt = await translator("pt-BR");
-    expect(LONG_EMAIL.length).toBe(64);
-    const convites = src("features/members/InvitesScreen.tsx");
-    expect(convites).toMatch(/label=\{inv\.email\}\s*labelLines=\{3\}/);
-    expect(src("features/members/InviteEdit.tsx")).toContain('t("members.invitations.label", { email: inv.email })');
-    expect(pt("members.invitations.label", { email: LONG_EMAIL })).toBe(`Convite para ${LONG_EMAIL}`);
-    // In its token the address is cut in its middle (its name and its domain stay), its note and its × whole.
-    const token = src("ui/Token.tsx");
-    expect(token).toContain('ellipsizeMode="middle"');
-    expect(token).toMatch(/\{note \? \(\s*<RNText numberOfLines=\{1\}/);
-    expect(token).toContain("label: { flexShrink: 1, minWidth: 0 },");
-  });
-
-  test("empty and loading: Convites' rows of the final shape, then the empty line with its two ways in", () => {
-    const convites = src("features/members/InvitesScreen.tsx");
-    expect(convites).toContain("<RowBones />");
-    expect(convites).toContain('<GroupedFooter>{t("members.invitations.empty")}</GroupedFooter>');
-    expect(convites).toContain('label={t("members.copyInviteLink")}');
-    // A request's card waits for the cargos, so it opens on its link's choices.
-    expect(src("features/members/JoinRequestsSheet.tsx")).toContain("else if (!list.data || !roles.data)");
-    // Convidar opens on its cargo in the first frame.
-    expect(src("features/members/InvitePeople.tsx")).toContain("const draft = useInviteDraft(KEY) ?? opening;");
   });
 });

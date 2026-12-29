@@ -18,15 +18,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import * as ImagePicker from "expo-image-picker";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
-import {
-  AccessibilityInfo,
-  ActivityIndicator,
-  Pressable,
-  StyleSheet,
-  TextInput,
-  type TextInputInstance,
-  View,
-} from "react-native";
+import { AccessibilityInfo, ScrollView, StyleSheet, TextInput, type TextInputInstance, View } from "react-native";
 import { useOrg } from "@/providers/org";
 import {
   Button,
@@ -36,27 +28,33 @@ import {
   GroupedHeader,
   GroupedList,
   GroupedRow,
-  InfoHint,
+  Sheet,
+  SkeletonList,
   Text,
   useToast,
 } from "@/ui";
 import { router } from "@/ui/navigation";
-import { MemoryFix } from "../agents/AgentProfileScreen";
+import { SPACE } from "@/ui/rhythm";
 import { WorkspaceApprovalsRow } from "../agents/ApprovalsLevelRow";
-import { useMemoryOriginText } from "../agents/useMemoryOriginText";
-import { Note } from "../ai/parts";
+import { MemoryFix } from "../agents/MemoryFix";
+import { useMemoryOriginText, useMemoryRowOrigin } from "../agents/useMemoryOriginText";
 import { ZoneList } from "../me/AccountPage";
 import { PHOTO_MAX_BASE64, photoContentType } from "../me/logic";
-import { useColors } from "../shared/hooks";
+import { useProblemReports } from "../report/ReportProblemButton";
+import { ReportProblemSheet } from "../report/ReportProblemSheet";
+import { LoadFailed } from "../shared/FirstUse";
+import { useColors, useErrorToast } from "../shared/hooks";
 import { OrgAvatar } from "../shared/OrgAvatar";
 import { errorHaptic, goBack, MONO, successHaptic } from "../shared/parts";
 import { SheetHostProvider, useSheet } from "../shared/SheetHost";
 import { overLimit, TextArea } from "../shared/TextArea";
+import { AccentRow } from "./AccentRow";
+import { useCaptchaRow } from "./CaptchaSettingsScreen";
 import { missingIdeas, nameOnLeave, withIdea, zoneLabel } from "./logic";
-import { chooseAction, Gap, SettingsPage } from "./parts";
+import { chooseAction, Gap, SettingsPage, Uploading } from "./parts";
 
-/** How long "Salvo" stays under the title after a change saved by itself. */
-const SAVED_MS = 1800;
+/** The workspace's logo at the top of Geral (`OrgAvatar`'s corners: one cut, the other three round). */
+const LOGO = 84;
 /** The context saves this long after the last key (and when its field is left). */
 const CONTEXT_SAVE_MS = 800;
 const CONTEXT_LIMIT = { max: FIELD_LIMITS.workspaceContext };
@@ -83,9 +81,9 @@ function useZonePick(): string | null {
 }
 
 /**
- * "Editar workspace" (the web's Geral), from the workspace's settings: its logo, name and time zone, whether agents
- * check what the team already did, the context every agent reads, the workspace's mode (ADR 0159 §4: who configures
- * it switches it on a screen of its own), and the usage report's switch for the installation's owner. Every change
+ * Geral, from the workspace's settings: its logo, name, time zone and colour, how its agents work (when they ask,
+ * whether they check what the team already did) with the workspace's mode (ADR 0159 §4: who configures it switches it
+ * on a screen of its own), the context every agent reads, and the usage report's switch for the installation's owner. Every change
  * saves by itself (the name when its field is left, the zone when picked, the context while typing), and "Salvo"
  * shows under the title; who can't change them reads them. Its owners delete it from the workspace's page
  * (`WorkspaceScreen`), the last row there. In a personal workspace it is About you (ADR 0159 §3): what the agents know
@@ -101,16 +99,15 @@ export function GeneralScreen() {
   const { orgId, org } = useOrg();
   const settings = useSettings(orgId);
   const update = useUpdateSettings(orgId);
+  const contextSave = useUpdateSettings(orgId);
   const editable = can(org, "configure");
   const personal = isPersonal(org);
   const [name, setName] = useState("");
   const [context, setContext] = useState("");
   const [timezone, setTimezone] = useState("");
-  const [saved, setSaved] = useState(false);
   const [uploading, setUploading] = useState(false);
   const loaded = useRef<string | null>(null);
   const contextTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const savedTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const contextField = useRef<TextInputInstance | null>(null);
   const picked = useZonePick();
 
@@ -126,20 +123,21 @@ export function GeneralScreen() {
   // Back while typing: what was typed and not saved yet goes on the way out (only what was typed here, so a
   // change made elsewhere meanwhile isn't undone).
   const typed = useRef({ name: false, context: false });
-  const latest = useRef({ name, context, settings: settings.data, editable });
+  // What the server is about to keep: undone back to the saved text while a save is on its way, that text goes too.
+  const contextKept = (contextSave.isPending ? contextSave.variables.context : undefined) ?? settings.data?.context;
+  const latest = useRef({ name, context, contextKept, settings: settings.data, editable });
   useEffect(() => {
-    latest.current = { name, context, settings: settings.data, editable };
+    latest.current = { name, context, contextKept, settings: settings.data, editable };
   });
   useEffect(
     () => () => {
       clearTimeout(contextTimer.current);
-      clearTimeout(savedTimer.current);
       const now = latest.current;
       if (!now.editable || !now.settings) return;
       const patch: Partial<OrgSettings> = {};
       const next = typed.current.name ? nameOnLeave(now.name, now.settings.name) : null;
       if (next && "save" in next) patch.name = next.save;
-      if (typed.current.context && now.context !== now.settings.context) patch.context = now.context;
+      if (typed.current.context && now.context !== now.contextKept) patch.context = now.context;
       if (Object.keys(patch).length === 0) return;
       void api.orgs.updateSettings(orgId, patch).then(
         (s) => {
@@ -152,17 +150,20 @@ export function GeneralScreen() {
     [api, orgId, qc],
   );
 
-  const save = (patch: Partial<OrgSettings>) => {
+  const save = (patch: Partial<OrgSettings>, by = update) => {
     if (!editable) return;
-    update.mutate(patch, {
-      onSuccess: () => {
-        setSaved(true);
-        AccessibilityInfo.announceForAccessibility(t("settings.savedShort"));
-        clearTimeout(savedTimer.current);
-        savedTimer.current = setTimeout(() => setSaved(false), SAVED_MS);
+    // Its promise, not `mutate`'s callbacks: those are dropped when another field is saved before the answer.
+    by.mutateAsync(patch).then(
+      // The control already shows the change (it moves as it is tapped); a screen reader hears that it stuck.
+      () => AccessibilityInfo.announceForAccessibility(t("settings.savedShort")),
+      () => {
+        // Still in its field, it is typed and not saved again: leaving the field or the screen sends it.
+        const now = latest.current;
+        if (patch.name !== undefined && now.name.trim() === patch.name) typed.current.name = true;
+        if (patch.context !== undefined && now.context === patch.context) typed.current.context = true;
+        toast({ title: t("mobile.app.failed"), icon: "x" });
       },
-      onError: () => toast({ title: t("mobile.app.failed"), icon: "x" }),
-    });
+    );
   };
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: once per zone picked on Fuso (the save reads this render)
@@ -178,6 +179,7 @@ export function GeneralScreen() {
     setName(value);
   };
   const leaveName = () => {
+    if (!typed.current.name) return;
     typed.current.name = false;
     const next = nameOnLeave(name, settings.data?.name);
     if (!next) return;
@@ -191,14 +193,14 @@ export function GeneralScreen() {
     if (overLimit(value, CONTEXT_LIMIT)) return;
     contextTimer.current = setTimeout(() => {
       typed.current.context = false;
-      save({ context: value });
+      save({ context: value }, contextSave);
     }, CONTEXT_SAVE_MS);
   };
   const flushContext = () => {
     clearTimeout(contextTimer.current);
     if (!typed.current.context) return;
     typed.current.context = false;
-    if (settings.data && context !== settings.data.context && !overLimit(context, CONTEXT_LIMIT)) save({ context });
+    if (context !== contextKept && !overLimit(context, CONTEXT_LIMIT)) save({ context }, contextSave);
   };
   const addIdea = (label: string) => {
     changeContext(withIdea(context, label));
@@ -242,7 +244,6 @@ export function GeneralScreen() {
       });
       refreshOrg();
       successHaptic();
-      toast({ title: t("orgLogo.saved") });
     } catch {
       errorHaptic();
       toast({ title: t("mobile.settings.logo.failed"), icon: "x" });
@@ -255,7 +256,6 @@ export function GeneralScreen() {
       await api.orgs.removeLogo(orgId);
       refreshOrg();
       successHaptic();
-      toast({ title: t("orgLogo.removed") });
     } catch {
       errorHaptic();
       toast({ title: t("mobile.app.failed"), icon: "x" });
@@ -265,9 +265,18 @@ export function GeneralScreen() {
     chooseAction(
       t("orgLogo.title"),
       [
-        { label: t("mobile.me.account.fromLibrary"), onPress: () => void uploadLogo("library") },
-        { label: t("mobile.me.account.fromCamera"), onPress: () => void uploadLogo("camera") },
-        ...(org?.logo ? [{ label: t("orgLogo.remove"), destructive: true, onPress: () => void removeLogo() }] : []),
+        { icon: "photos", label: t("mobile.me.account.fromLibrary"), onPress: () => void uploadLogo("library") },
+        { icon: "camera", label: t("mobile.me.account.fromCamera"), onPress: () => void uploadLogo("camera") },
+        ...(org?.logo
+          ? [
+              {
+                icon: "trash" as const,
+                label: t("orgLogo.remove"),
+                destructive: true,
+                onPress: () => void removeLogo(),
+              },
+            ]
+          : []),
       ],
       t("mobile.common.cancel"),
     );
@@ -280,19 +289,21 @@ export function GeneralScreen() {
 
   const logo = (
     <View style={styles.logo}>
-      <OrgAvatar logo={org?.logo} size={84} />
+      <View>
+        <OrgAvatar logo={org?.logo} size={LOGO} />
+        {uploading ? <Uploading style={styles.logoBusy} /> : null}
+      </View>
       {editable ? (
-        <Pressable
-          onPress={changeLogo}
-          disabled={uploading}
-          accessibilityRole="button"
-          hitSlop={12}
-          style={({ pressed }) => (pressed ? styles.pressed : null)}
-        >
-          <Text variant="subhead" tone={uploading ? "faint" : "ink2"} style={styles.semibold}>
-            {org?.logo ? t("orgLogo.change") : t("orgLogo.add")}
-          </Text>
-        </Pressable>
+        // The design system's text button (its press and haptic), centered under the logo by its own box.
+        <View>
+          <Button
+            variant="text"
+            size="sm"
+            label={org?.logo ? t("orgLogo.change") : t("orgLogo.add")}
+            disabled={uploading}
+            onPress={changeLogo}
+          />
+        </View>
       ) : null}
     </View>
   );
@@ -319,34 +330,29 @@ export function GeneralScreen() {
       hint={{ name: t("common.about", { label: t("settings.timezone") }), text: t("settings.timezoneHelp") }}
       {...(editable ? { onPress: () => router.push("/settings/zone") } : {})}
     >
-      <Text variant="callout" numberOfLines={1}>
-        {zoneLabel(timezone || "UTC", i18n.language)}
-      </Text>
+      <Text variant="callout">{zoneLabel(timezone || "UTC", i18n.language)}</Text>
     </GroupedField>
   );
   const actionCheck = t(modeKey(org, "settings.actionCheck"));
-  const checks = (
+  const captcha = useCaptchaRow();
+  const works = (
     <GroupedList>
+      {/* The workspace's level reaches private agents too: owners and administrators only (ADR 0085 addendum of
+          2026-11-17). */}
+      {can(org, "administrator") ? <WorkspaceApprovalsRow key="approvals" /> : null}
       <GroupedRow
+        key="check"
         label={actionCheck}
-        labelLines={2}
         hint={{ name: t("common.about", { label: actionCheck }), text: t(modeKey(org, "settings.actionCheckHelp")) }}
         toggle={settings.data?.actionCheck ?? true}
         disabled={!editable || !settings.data}
         onPress={() => save({ actionCheck: !(settings.data?.actionCheck ?? true) })}
       />
-    </GroupedList>
-  );
-  const approvals = can(org, "manage_agents") ? (
-    <>
-      <WorkspaceApprovalsRow />
-      <Gap />
-    </>
-  ) : null;
-  // Who the workspace is for (ADR 0159 §4): the mode it is in, and for who configures it the screen that switches it.
-  const mode = (
-    <GroupedList>
+      {personal ? null : captcha}
+      {/* Who the workspace is for (ADR 0159 §4): the mode it is in, and for who configures it the screen that switches
+          it. */}
       <GroupedRow
+        key="mode"
         label={t("settings.mode.label")}
         hint={{
           name: t("common.about", { label: t("settings.mode.label") }),
@@ -357,22 +363,20 @@ export function GeneralScreen() {
       />
     </GroupedList>
   );
+  // The context is one field of the form: a group header over it (its ⓘ says who reads it), never a heading of its own.
   const contextPart = (
     <>
-      <View style={styles.contextHead}>
-        <InfoHint
-          name={t("common.about", { label: contextTitle })}
-          text={t("common.joinSentences", {
+      <GroupedHeader
+        hint={{
+          name: t("common.about", { label: contextTitle }),
+          text: t("common.joinSentences", {
             a: t("settings.contextSubtitle"),
             b: t(modeKey(org, "settings.contextHelp"), { name: orgName }),
-          })}
-          variant="title"
-        >
-          <Text variant="title" tone="ink">
-            {contextTitle}
-          </Text>
-        </InfoHint>
-      </View>
+          }),
+        }}
+      >
+        {contextTitle}
+      </GroupedHeader>
       <TextArea
         ref={contextField}
         value={context}
@@ -380,13 +384,14 @@ export function GeneralScreen() {
         onChangeText={changeContext}
         onBlur={flushContext}
         editable={editable}
-        placeholder={t(modeKey(org, "settings.contextPlaceholder"))}
+        // An example to whoever writes it; to a member who can't, it read as what the agents know.
+        {...(editable ? { placeholder: t(modeKey(org, "settings.contextPlaceholder")) } : {})}
         accessibilityLabel={t(modeKey(org, "settings.context"))}
         minHeight={168}
       />
       {editable && missing.length > 0 ? (
         <View style={styles.ideas}>
-          <Text variant="small" tone="muted">
+          <Text variant="footnote" tone="faint" style={styles.ideasLead}>
             {t("settings.contextMissing")}
           </Text>
           <View style={styles.ideaRow}>
@@ -408,22 +413,18 @@ export function GeneralScreen() {
 
   return (
     <SettingsPage
-      title={
-        personal
-          ? t("settings.section.generalPersonal")
-          : editable
-            ? t("mobile.settings.edit")
-            : t("settings.section.general")
-      }
-      subtitle={saved ? t("settings.savedShort") : undefined}
+      title={t(personal ? "settings.section.generalPersonal" : "settings.section.general")}
       frozen={settingsFrozen(org, "general")}
+      readOnly={!editable}
     >
-      {!editable ? (
-        <View style={styles.note}>
-          <Note icon="lock">{t("settings.readOnly")}</Note>
-        </View>
-      ) : null}
-      {personal ? (
+      {/* The form fills from the settings: until they come, the rows' shape (typing into an empty form would be lost). */}
+      {!settings.data ? (
+        settings.isError ? (
+          <LoadFailed error={settings.error} onRetry={() => void settings.refetch()} />
+        ) : (
+          <SkeletonList rows={3} />
+        )
+      ) : personal ? (
         // About you: what the agents know about the person first; the workspace's own rows under "This workspace".
         <>
           {contextPart}
@@ -433,10 +434,7 @@ export function GeneralScreen() {
             {nameField}
           </GroupedList>
           <Gap />
-          {checks}
-          <Gap />
-          {approvals}
-          {mode}
+          {works}
         </>
       ) : (
         <>
@@ -444,18 +442,17 @@ export function GeneralScreen() {
           <GroupedList>
             {nameField}
             {zoneField}
+            <AccentRow key="accent" editable={editable} />
           </GroupedList>
           <Gap />
-          {checks}
-          <Gap />
-          {approvals}
-          {mode}
+          {works}
           {contextPart}
         </>
       )}
 
       <TeamMemory />
       <UsageStatistics />
+      <ProblemReport />
     </SettingsPage>
   );
 }
@@ -478,8 +475,16 @@ function TeamMemoryList() {
   const sheet = useSheet();
   const list = useTeamMemories(orgId);
   const originText = useMemoryOriginText();
+  const rowOrigin = useMemoryRowOrigin();
   const reviews = can(org, "review_memory");
-  if (!list.data) return null;
+  if (!list.data)
+    return list.isError ? (
+      <>
+        <Gap />
+        <GroupedHeader>{t("teamMemory.title")}</GroupedHeader>
+        <LoadFailed error={list.error} onRetry={() => void list.refetch()} />
+      </>
+    ) : null;
   const fix = (m: Memory) =>
     sheet.open(
       <MemoryFix
@@ -506,7 +511,7 @@ function TeamMemoryList() {
               key={m.id}
               label={m.summary ?? memoryLine(t, m)}
               labelLines={6}
-              sub={originText(m)}
+              sub={rowOrigin(m)}
               subLines={2}
               {...(reviews ? { chevron: true, onPress: () => fix(m) } : {})}
             />
@@ -524,12 +529,19 @@ function TeamMemoryList() {
  */
 function UsageStatistics() {
   const { t } = useTranslation();
-  const toast = useToast();
+  const failed = useErrorToast();
   const telemetry = useServerTelemetry();
   const set = useSetServerTelemetry();
   const data = telemetry.data;
-  if (!data) return null;
-  const on = data.enabled && !data.envOff;
+  if (!data)
+    return telemetry.isError ? (
+      <>
+        <GroupedHeader>{t("settings.telemetry.title")}</GroupedHeader>
+        <LoadFailed error={telemetry.error} onRetry={() => void telemetry.refetch()} />
+      </>
+    ) : null;
+  // What is being saved shows at once: the switch moves as it is tapped, not when the server answers.
+  const on = (set.isPending ? set.variables : undefined) ?? (data.enabled && !data.envOff);
   const envOff = data.envOff
     ? t(data.report.install === "desktop" ? "settings.telemetry.envOffDesktop" : "settings.telemetry.envOff")
     : null;
@@ -545,12 +557,31 @@ function UsageStatistics() {
             text: t("settings.telemetry.help"),
           }}
           toggle={on}
-          disabled={data.envOff || set.isPending}
-          onPress={() => set.mutate(!on, { onError: () => toast({ title: t("mobile.app.failed"), icon: "x" }) })}
+          disabled={data.envOff}
+          onPress={() => set.mutate(!on, { onError: failed })}
         />
         <GroupedRow label={t("settings.telemetry.see")} chevron onPress={() => router.push("/settings/telemetry")} />
       </GroupedList>
       {envOff ? <GroupedFooter>{envOff}</GroupedFooter> : null}
+    </>
+  );
+}
+
+/** "Send a report" for anything not tied to one screen: self-hosted servers only. */
+function ProblemReport() {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  if (!useProblemReports()) return null;
+  return (
+    <>
+      <GroupedHeader>{t("problemReport.settingsTitle")}</GroupedHeader>
+      <GroupedList>
+        <GroupedRow label={t("problemReport.button")} chevron onPress={() => setOpen(true)} />
+      </GroupedList>
+      <GroupedFooter>{t("problemReport.settingsText")}</GroupedFooter>
+      <Sheet open={open} onClose={() => setOpen(false)}>
+        {open && <ReportProblemSheet place="settings" onClose={() => setOpen(false)} />}
+      </Sheet>
     </>
   );
 }
@@ -566,19 +597,21 @@ export function TelemetryScreen() {
   }, [refetch]);
   const report = telemetry.data?.report;
   return (
-    <SettingsPage title={t("settings.telemetry.dialogTitle")}>
-      <GroupedFooter>{t("settings.telemetry.dialogText")}</GroupedFooter>
+    <SettingsPage title={t("settings.telemetry.dialogTitle")} subtitle={t("settings.telemetry.dialogText")}>
       <Gap />
       {report ? (
         <GroupedList>
-          <View style={styles.code}>
+          {/* Its lines whole, sliding sideways where one is wider than the card: a wrapped value lost its indent. */}
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.code}>
             <Text selectable style={[styles.mono, { color: c.ink }]}>
               {JSON.stringify(report, null, 2)}
             </Text>
-          </View>
+          </ScrollView>
         </GroupedList>
+      ) : telemetry.isError ? (
+        <LoadFailed error={telemetry.error} onRetry={() => void refetch()} />
       ) : telemetry.isLoading ? (
-        <ActivityIndicator color={c.muted} />
+        <SkeletonList rows={3} />
       ) : null}
     </SettingsPage>
   );
@@ -602,14 +635,20 @@ export function OrgZonePage() {
 }
 
 const styles = StyleSheet.create({
-  note: { paddingHorizontal: 4, paddingTop: 10 },
   logo: { alignItems: "center", gap: 8, paddingTop: 14, paddingBottom: 14 },
-  semibold: { fontWeight: "600" },
-  pressed: { opacity: 0.6 },
+  logoBusy: {
+    width: LOGO,
+    height: LOGO,
+    borderTopLeftRadius: LOGO * 0.3,
+    borderTopRightRadius: LOGO * 0.3,
+    borderBottomRightRadius: LOGO * 0.3,
+    borderBottomLeftRadius: LOGO * 0.09,
+  },
   input: { flex: 1, paddingVertical: 12, paddingHorizontal: 0 },
-  contextHead: { paddingHorizontal: 4, paddingTop: 24, paddingBottom: 10 },
-  ideas: { gap: 8, paddingHorizontal: 4, paddingTop: 10 },
+  // "Still to say:" where a footer's words start, the ideas' buttons from the field's edge under it.
+  ideas: { gap: 8, paddingTop: 10 },
+  ideasLead: { paddingHorizontal: SPACE[1] },
   ideaRow: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  code: { paddingHorizontal: 14, paddingVertical: 12 },
+  code: { padding: 16 },
   mono: { fontFamily: MONO, fontSize: 12, lineHeight: 17 },
 });

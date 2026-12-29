@@ -1,4 +1,5 @@
 import type { AppNotification, Routine, StartChoice } from "../api/types";
+import { type AgentOwnerLike, ownsAgentMe } from "./agent-owner";
 import { isVisible, sortWaiting } from "./notifications";
 import { can } from "./permissions";
 
@@ -46,10 +47,6 @@ export const homeWidgetFailures = (items: AppNotification[], now = Date.now()) =
     .filter((n) => n.kind === "widget_failed" && isVisible(n, now))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
-/** Mentions of me not read yet. */
-export const homeMentions = (items: AppNotification[], now = Date.now()) =>
-  items.filter((n) => n.kind === "mention" && n.readAt === null && isVisible(n, now));
-
 /**
  * "Desde a sua última visita": what an agent finished that I haven't seen, newest first. Unread is the inbox's own
  * "not seen yet", on any device, so no visit time is kept.
@@ -81,10 +78,10 @@ export function upcomingRoutines<T extends Pick<Routine, "active" | "nextRunAt">
 export const stepPermissions = (
   org: { permissions?: readonly string[] } | null | undefined,
   meId: string | null | undefined,
-  agents: readonly { ownerUserId: string | null }[],
+  agents: readonly (AgentOwnerLike & { owns?: boolean })[],
 ) => ({
   createAgents: can(org, "create_agents"),
-  connectAi: can(org, "manage_credentials") || (meId != null && agents.some((a) => a.ownerUserId === meId)),
+  connectAi: can(org, "manage_credentials") || agents.some((a) => ownsAgentMe(a, meId)),
   talk: can(org, "talk_to_agents"),
   invite: can(org, "invite_people"),
   routines: can(org, "manage_routines"),

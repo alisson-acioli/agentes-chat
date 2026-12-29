@@ -5,8 +5,12 @@ import {
   type AgentScope,
   type BrainRouteRequest,
   type BrainTurnRequest,
+  type BrainWarmReply,
+  type BrainWarmRequest,
   type MachineRequest,
   MISSION_RULES_NO_GIT,
+  SHARED_LOGIN_OFF,
+  SHARED_LOGIN_STARTING,
   type TaskStart,
   type ToolNotice,
   type TurnContext,
@@ -16,6 +20,7 @@ import { ACCOUNT_SIGNED_OUT, type AccountManager } from "./accounts";
 import { ACCOUNT_STORES, type AccountUsers, type AgentUser, accountLauncher } from "./agent-users";
 import { BrainManager, type DelegatedFrame, type DelegatedTurn, neutralizeCliInput, redactTokenShapes } from "./brain";
 import { routeWithPlan } from "./brain-route";
+import { VoiceBrains, withVoice } from "./brain-voice";
 import type { ClaudeSharedLogin } from "./config";
 import type { DelegatedBridge } from "./delegated-tools";
 import { RunnerError } from "./errors";
@@ -39,8 +44,6 @@ import { type HostedExit, type HostedTask, TASK_MAX_SECONDS_CAP } from "./tasks"
 const REFRESH_POLL_MS = 200;
 const REFRESH_WAIT_MS = 30_000;
 
-export const SHARED_LOGIN_OFF =
-  "This computer can't run this Claude sign-in right now. Try again later, or remove it in AI accounts and connect Claude again.";
 /** Past this a line is lost, as in a task's own watcher. */
 const TASK_LINE_MAX = 1024 * 1024;
 
@@ -94,22 +97,25 @@ export interface AgentWorkers {
    * `task` doesn't live on that session, so it hears only of the worker's own end.
    */
   hold(agentId: string, dropped: (err: RunnerError) => void, task?: boolean): () => void;
-  reclaimBrains(spare?: string): Promise<boolean>;
+  reclaimBrains(spare?: string, count?: number): Promise<boolean>;
 }
 
 export interface AccountBrainsOptions {
   /** `<runner home>/account-brains`: the system text each session began with. */
   root: string;
   accounts: Pick<AccountManager, "isCliShared" | "cliSharedState" | "sharedCommand" | "noteRateLimit">;
-  users: Pick<AccountUsers, "ensure" | "room" | "bridge" | "carry">;
+  users: Pick<AccountUsers, "ensure" | "room" | "bridge" | "carry" | "setAside">;
   workers: AgentWorkers;
   /** The folders the agent may use besides its own: root's own word, what a turn's cwd is checked against. */
   grants: (agentId: string) => Promise<string[]>;
   /** The runner's own command: the relay the CLI starts. */
   relay: string[];
   shared: () => ClaudeSharedLogin | undefined;
+  /** The self-check again, now that an agent's user is here; settles once it answered. */
+  recheck: () => Promise<void>;
   idleMs?: number;
   maxProcesses?: number;
+  onParked?: (pids: number[]) => void;
   log?: (line: string) => void;
   /** Tests. */
   stores?: string;
@@ -119,18 +125,26 @@ export interface AccountBrainsOptions {
 
 export class AccountBrains {
   readonly brains: BrainManager;
+  /** The agents of such a sign-in that speak in live calls. */
+  private readonly voice: VoiceBrains;
   /** Tasks whose CLI runs now. */
   private readonly tasks = new Map<string, { agentId: string; stop: AbortController }>();
   /** What ends each turn on purpose (`dropTurns`). */
   private readonly turns = new Set<{ agentId: string; drop: (err: RunnerError) => void }>();
 
   constructor(private readonly o: AccountBrainsOptions) {
+    const accounts = {
+      accountDir: () => null,
+      noteRateLimit: (key: string, info: unknown) => o.accounts.noteRateLimit(key, info),
+    };
+    this.voice = new VoiceBrains({ root: path.join(o.root, "voice"), accounts, ...(o.log ? { log: o.log } : {}) });
     this.brains = new BrainManager({
       root: o.root,
-      accounts: { accountDir: () => null, noteRateLimit: (key, info) => o.accounts.noteRateLimit(key, info) },
+      accounts,
       ...(o.idleMs !== undefined ? { idleMs: o.idleMs } : {}),
       ...(o.maxProcesses !== undefined ? { maxProcesses: o.maxProcesses } : {}),
       ...(o.deltaMs !== undefined ? { deltaMs: o.deltaMs } : {}),
+      ...(o.onParked ? { onParked: o.onParked } : {}),
       ...(o.log ? { log: o.log } : {}),
     });
   }
@@ -146,9 +160,24 @@ export class AccountBrains {
     return signIn?.kind === "claude_code" && this.o.accounts.isCliShared("claude_code", signIn.account);
   }
 
-  private mustBeReady(account: string) {
+  /**
+   * Whether a turn may run on the sign-in. The self-check waited for an agent's user to try the network with: this
+   * agent's is made first, and the check asked again.
+   */
+  private async readiness(account: string, agent: AgentScope, signal: AbortSignal) {
+    const before = this.o.accounts.cliSharedState(account);
+    if (before === "deferred" || before === "starting") {
+      await this.o.workers.agentReady(agent, signal);
+      await this.o.recheck();
+    }
     const state = this.o.accounts.cliSharedState(account);
+    return state === "deferred" ? "off" : state;
+  }
+
+  private async mustBeReady(account: string, agent: AgentScope, signal: AbortSignal) {
+    const state = await this.readiness(account, agent, signal);
     if (state === "off") throw new RunnerError("unsupported", SHARED_LOGIN_OFF);
+    if (state === "starting") throw new RunnerError("unsupported", SHARED_LOGIN_STARTING);
     if (state === "signed_out") throw new RunnerError("not_found", ACCOUNT_SIGNED_OUT);
   }
 
@@ -166,14 +195,32 @@ export class AccountBrains {
 
   /** Whether the session `key` (`brainKey`) has an open CLI here. */
   warm(key: string) {
-    return this.brains.warm(key);
+    return this.brains.warm(key) || this.voice.warm(key);
   }
 
-  /** The computer is short of memory: an idle CLI closes, here or a worker's, the waiting turn's own (`spare`) last. */
-  async reclaim(spare: string) {
-    const idle = this.brains.idleCandidate(spare);
-    if (idle && !idle.spare && (await this.brains.reclaimIdle(spare))) return true;
-    return (await this.o.workers.reclaimBrains(spare)) || this.brains.reclaimIdle(spare);
+  /** The accounts an agent thinks with now: its idle CLIs on any other close, a busy one once its turn ends. */
+  keepAccount(account: string | null, also: readonly string[] | undefined, agentId: string) {
+    this.brains.keepAccount(account, also, agentId);
+    this.voice.keepAccount(account, also, agentId);
+  }
+
+  close() {
+    this.brains.close();
+    this.voice.close();
+  }
+
+  /**
+   * The computer is short of memory: idle CLIs close, `count` at once at most, those here before the workers', the waiting
+   * turn's own (`spare`) last.
+   */
+  async reclaim(spare: string, count = 1) {
+    const here: Promise<boolean>[] = [];
+    // `reclaimIdle` takes its CLI out before it waits for the exit, so the next look finds another.
+    while (here.length < count && this.brains.idleCandidate(spare)?.spare === false)
+      here.push(this.brains.reclaimIdle(spare));
+    const left = count - here.length;
+    const closed = await Promise.all([...here, ...(left > 0 ? [this.o.workers.reclaimBrains(spare, left)] : [])]);
+    return closed.includes(true) || this.brains.reclaimIdle(spare);
   }
 
   /** One turn. A worker that goes away under it fails it as `dropped`, so the server resumes it as any agent's turn. */
@@ -185,12 +232,17 @@ export class AccountBrains {
     task?: DelegatedTurn["task"],
   ): Promise<WireBrainEvent> {
     const account = String(req.account);
-    const state = this.o.accounts.cliSharedState(account);
+    const state = await this.readiness(account, agent, scope.signal);
     if (state !== "ready") {
       const final: WireBrainEvent =
-        state === "off"
-          ? { type: "error", code: "unsupported", message: SHARED_LOGIN_OFF, retryable: true }
-          : { type: "error", code: "not_logged_in", message: ACCOUNT_SIGNED_OUT, retryable: true };
+        state === "signed_out"
+          ? { type: "error", code: "not_logged_in", message: ACCOUNT_SIGNED_OUT, retryable: true }
+          : {
+              type: "error",
+              code: "unsupported",
+              message: state === "starting" ? SHARED_LOGIN_STARTING : SHARED_LOGIN_OFF,
+              retryable: true,
+            };
       emit(final);
       return final;
     }
@@ -208,7 +260,7 @@ export class AccountBrains {
     const held = { agentId: agent.id, drop };
     this.turns.add(held);
     try {
-      const final = await this.brains.turn(req, {
+      const final = await (req.voice ? this.voice : this.brains).turn(req, {
         agent,
         folder: "",
         signal: stop.signal,
@@ -227,6 +279,27 @@ export class AccountBrains {
   }
 
   /**
+   * `brain.warm` on the sign-in: its CLI starts here as its turn would start it (`BrainManager.prewarm`), with the
+   * agent's last text on this same sign-in, so nothing of another sign-in's goes into it.
+   */
+  async prewarm(
+    req: BrainWarmRequest,
+    agent: AgentScope,
+    scope: Pick<RequestScope, "signal">,
+  ): Promise<BrainWarmReply> {
+    const account = String(req.account);
+    if ((await this.readiness(account, agent, scope.signal)) !== "ready") return { open: false, started: false };
+    const user = await this.o.workers.agentReady(agent, scope.signal);
+    return (req.voice ? this.voice : this.brains).prewarm(req, {
+      agent,
+      folder: "",
+      signal: scope.signal,
+      emit: () => {},
+      delegated: await this.delegated(account, agent, user, scope.signal),
+    });
+  }
+
+  /**
    * `task.start`. Its worker prepares the task first, so a refusal there (no such folder, the branch taken) is the
    * request's answer; the CLI then runs here, and the server hears of it as of any task, from the worker.
    */
@@ -235,8 +308,9 @@ export class AccountBrains {
     agent: AgentScope,
     prepare: () => Promise<unknown>,
     signedOut: (final: WireBrainEvent) => void,
+    signal: AbortSignal,
   ) {
-    this.mustBeReady(String(req.account));
+    await this.mustBeReady(String(req.account), agent, signal);
     const { host, ...reply } = (await prepare()) as Record<string, unknown> & { host?: unknown };
     const hosted = hostOf(host);
     if (!hosted) throw new RunnerError("internal", "The agent's worker said nothing usable about this task");
@@ -294,7 +368,7 @@ export class AccountBrains {
   /** `brain.route`: the prompt carries other people's messages, and the CLI runs with no tool and nothing of anyone's. */
   async route(req: BrainRouteRequest, agent: AgentScope, scope: Pick<RequestScope, "signal">) {
     const account = String(req.account);
-    this.mustBeReady(account);
+    await this.mustBeReady(account, agent, scope.signal);
     const user = await this.o.workers.agentReady(agent, scope.signal);
     const stop = new AbortController();
     const signal = AbortSignal.any([scope.signal, stop.signal]);
@@ -308,7 +382,11 @@ export class AccountBrains {
       chmodSync(room, 0o750);
       const reply = await routeWithPlan(
         { ...req, prompt: neutralizeCliInput(req.prompt) },
-        { brains: this.brains, signal, shared: { home: d.configDir, dir: room, launch: () => d.launch(at.cwd) } },
+        {
+          brains: withVoice(this.brains, this.voice),
+          signal,
+          shared: { home: d.configDir, dir: room, launch: () => d.launch(at.cwd) },
+        },
       );
       return redactDeep(reply, redactTokenShapes) as typeof reply;
     } finally {
@@ -336,13 +414,16 @@ export class AccountBrains {
       relay: { socketPath, command: this.o.relay },
       where: (cwd) => workers.turnContext(agent, cwd ? { cwd } : {}, signal),
       text: async (cwd) => (await workers.turnContext(agent, { cwd, text: true }, signal)).text ?? "",
+      cli: () => accounts.sharedCommand([])[0] ?? "",
       launch: async (cwd) => {
         await this.refreshOver(configDir, signal);
         const l = (this.o.launcher ?? accountLauncher)(signIn, user, cwd, grants);
         return { command: accounts.sharedCommand(l.prefix), env: l.env, cwd: l.home };
       },
       carry: (from, to) => users.carry(signIn, from, to),
+      setAside: (file) => users.setAside(signIn, file),
       bridge: (frame: DelegatedFrame) => workers.bridge({ ...frame, agent, socketPath }),
+      writing: (process, call) => workers.tell(agent.id, { type: "turn.writing", process, call }),
       cancel: (session) => workers.tell(agent.id, { type: "turn.cancel", session }),
       detach: (session) => workers.tell(agent.id, { type: "turn.detach", session }),
     };

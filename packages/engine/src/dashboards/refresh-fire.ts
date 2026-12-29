@@ -5,11 +5,13 @@ import { type AiStatusDeps, backgroundAiState, rightHandWorkAi } from "../ai-sta
 import type { ModelScope } from "../brains/select";
 import { getMembership, type Membership } from "../organizations";
 import { isRightHand, ownAiPerson, RIGHT_HAND } from "../right-hand";
+import type { RoutineBrief } from "../routine-brief";
+import { AGENTS_PAUSED_WAIT, runState } from "../run-state";
 import { waitModel } from "../task-manager";
 import { mayContinuePause } from "../usage-pause";
 import { dashboardRights, viewerOf } from "./access";
 import { publishWidgetChanged, widgetEvent } from "./events";
-import { holdWidgetForAi } from "./refresh-ledger";
+import { holdWidgetForAi, mixedWords } from "./refresh-ledger";
 import type { DashboardRow, WidgetStatus, WidgetWaitView } from "./types";
 
 const { agentRuns, agents, dashboards, dashboardWidgets, routineRuns, routines } = schema;
@@ -26,8 +28,11 @@ export interface WidgetRunWait extends WidgetWaitView {
   runId: string;
   waitId: string | null;
   orgId: string;
+  agentId: string;
+  channelId: string;
   triggerMessageId: string;
   ownerUserId: string | null;
+  ownerRoleId: string | null;
   routineId: string;
   routineCreatorId: string | null;
 }
@@ -42,16 +47,18 @@ const SCOPES: readonly string[] = ["model", "region", "off", "inactive"];
 export async function widgetRunWaits(db: Executor, routineIds: readonly string[]): Promise<Map<string, WidgetRunWait>> {
   const out = new Map<string, WidgetRunWait>();
   if (routineIds.length === 0) return out;
-  const wait = (field: string) =>
-    sql<string | null>`${agentRuns.transcript}->'waitingForBrain'->>${sql.raw(`'${field}'`)}`;
+  const wait = (field: string) => sql<string | null>`${runState}->'waitingForBrain'->>${sql.raw(`'${field}'`)}`;
   const rows = await db
     .select({
       routineId: routineRuns.routineId,
       routineCreatorId: routines.createdByUserId,
       runId: agentRuns.id,
       orgId: agentRuns.orgId,
+      agentId: agentRuns.agentId,
+      channelId: agentRuns.channelId,
       triggerMessageId: agentRuns.triggerMessageId,
       ownerUserId: agents.ownerUserId,
+      ownerRoleId: agents.ownerRoleId,
       status: agentRuns.status,
       machineId: agentRuns.waitingMachineId,
       code: wait("code"),
@@ -61,8 +68,8 @@ export async function widgetRunWaits(db: Executor, routineIds: readonly string[]
       scope: wait("scope"),
       plan: wait("plan"),
       model: wait("model"),
-      roomSince: sql<string | null>`${agentRuns.transcript}->>'roomWaitSince'`,
-      outageAt: sql<string | null>`${agentRuns.transcript}->'outage'->>'at'`,
+      roomSince: sql<string | null>`${runState}->>'roomWaitSince'`,
+      outageAt: sql<string | null>`${runState}->'outage'->>'at'`,
     })
     .from(routineRuns)
     .innerJoin(agentRuns, eq(agentRuns.id, routineRuns.agentRunId))
@@ -98,15 +105,20 @@ export async function widgetRunWaits(db: Executor, routineIds: readonly string[]
           : { ...base, code: "computer" }
         : !r.code && at(r.outageAt)
           ? { ...base, code: "outage", resetsAt: at(r.outageAt) }
-          : null;
+          : r.code === AGENTS_PAUSED_WAIT
+            ? { ...base, code: "busy" }
+            : null;
     if (view)
       out.set(r.routineId, {
         ...view,
         runId: r.runId,
         waitId: r.waitId,
         orgId: r.orgId,
+        agentId: r.agentId,
+        channelId: r.channelId,
         triggerMessageId: r.triggerMessageId,
         ownerUserId: r.ownerUserId,
+        ownerRoleId: r.ownerRoleId,
         routineId: r.routineId,
         routineCreatorId: r.routineCreatorId,
       });
@@ -115,12 +127,13 @@ export async function widgetRunWaits(db: Executor, routineIds: readonly string[]
 }
 
 /** Whether `userId` may press Continue now on a widget's paused refresh: Continuar agora's people (`mayContinuePause`). */
-export const mayContinueWidgetWait = (db: Executor, userId: string, membership: Membership, wait: WidgetRunWait) =>
+export const mayContinueWidgetWait = (db: Database, userId: string, membership: Membership, wait: WidgetRunWait) =>
   mayContinuePause(db, userId, membership, {
-    run: { orgId: wait.orgId, triggerMessageId: wait.triggerMessageId },
+    run: wait,
     // A routine's run is asked by its brief, its creator's: `mayStopRun` reads that message itself.
     requester: null,
     ownerUserId: wait.ownerUserId,
+    ownerRoleId: wait.ownerRoleId,
     routineId: wait.routineId,
     routineCreatorId: wait.routineCreatorId,
   });
@@ -235,15 +248,15 @@ export async function rightHandWidgetsReady(deps: FiringDeps, orgId: string, vie
 
 export type WidgetFiring =
   /** `aiUserId`: whose AI the right hand's build thinks with (`widgetAi`), for its brief. */
-  | { widget: { widgetId: string; dashboardId: string }; aiUserId?: string | null }
+  | { widget: NonNullable<RoutineBrief["widget"]>; aiUserId?: string | null }
   /** The widget or its board is gone, or its agent has no AI (the widget says so, `holdWidgetForAi`): the slot passes. */
   | { skip: "deleted" | "no_ai" }
   /** Its creator no longer sees the board: the routine pauses, the widget says why. */
   | { pause: "creator_no_access" };
 
 /**
- * Whether a widget routine's slot runs, for its creator (`creatorId`, whose `membership` it is). `asker`: who asked
- * the change this run carries.
+ * Whether a widget routine's slot runs, for who it works as (`creatorId`, whose `membership` it is): its creator, or
+ * `asker`, who asked the change this run carries.
  */
 export async function widgetFiring(
   deps: FiringDeps,
@@ -260,20 +273,35 @@ export async function widgetFiring(
     .where(and(eq(dashboardWidgets.orgId, orgId), eq(dashboardWidgets.id, target.widgetId)));
   if (!row || row.board.deletedAt) return { skip: "deleted" };
   if (!dashboardRights(row.board, viewerOf(membership, creatorId)).see) return { pause: "creator_no_access" };
-  const ai = await widgetAi(deps, row.widget, row.board, { asker, routineCreator: creatorId });
+  const ai = await widgetAi(deps, row.widget, row.board, { asker, routineCreator: asker ? undefined : creatorId });
   if (ai?.noAi) {
     await holdWidgetForAi(deps, row.widget, row.board, ai.noAi.reason);
     return { skip: "no_ai" };
   }
   return {
-    widget: { widgetId: row.widget.id, dashboardId: row.widget.dashboardId },
+    widget: {
+      widgetId: row.widget.id,
+      dashboardId: row.widget.dashboardId,
+      ...(mixedWords(row.widget, creatorId) ? { mixed: true as const } : {}),
+      prompt: row.widget.prompt,
+      alert: row.widget.alertEnabled ? row.widget.alertCondition : null,
+    },
     ...(ai && "person" in ai ? { aiUserId: ai.person } : {}),
   };
 }
 
-/** The refresh starts: the widget is `updating` (its last data stays on screen), or `building` while it has none. */
-export async function widgetRunStarting(deps: { db: Database; pubsub?: PubSub }, orgId: string, widgetId: string) {
-  const [row] = await deps.db
+/**
+ * The refresh starts: the widget is `updating` (its last data stays on screen), or `building` while it has none.
+ * Written in the transaction that starts the refresh, so one that doesn't start leaves the widget as it was. Returns
+ * what tells the apps, for after it.
+ */
+export async function widgetRunStarting(
+  tx: Executor,
+  pubsub: PubSub | undefined,
+  orgId: string,
+  widgetId: string,
+): Promise<(() => Promise<void>) | undefined> {
+  const [row] = await tx
     .update(dashboardWidgets)
     .set({
       status: sql`case when ${dashboardWidgets.spec} is null then 'building' else 'updating' end`,
@@ -288,8 +316,7 @@ export async function widgetRunStarting(deps: { db: Database; pubsub?: PubSub },
       createdByUserId: dashboardWidgets.createdByUserId,
     });
   if (!row) return;
-  const [board] = await deps.db.select().from(dashboards).where(eq(dashboards.id, row.dashboardId));
-  if (board) {
-    await publishWidgetChanged(deps.pubsub, board, widgetEvent(row, row.status as WidgetStatus)).catch(() => {});
-  }
+  const [board] = await tx.select().from(dashboards).where(eq(dashboards.id, row.dashboardId));
+  if (!board) return;
+  return () => publishWidgetChanged(pubsub, board, widgetEvent(row, row.status as WidgetStatus)).catch(() => {});
 }

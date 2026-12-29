@@ -1,9 +1,9 @@
 import type { Artifact, ArtifactContent, ArtifactKind } from "@agenteschat/client";
-import { ApiError, keys } from "@agenteschat/client";
+import { ApiError, isLiveFileKind, keys } from "@agenteschat/client";
 import { fileName } from "@agenteschat/client/lib/artifacts";
 import { artifactPlace } from "@agenteschat/client/lib/drive";
 import { errorText } from "@agenteschat/client/lib/errors";
-import { Button, Dialog, DialogFooter, type IconName, Menu } from "@agenteschat/ui";
+import { Button, Dialog, DialogFooter, type IconName, MoreMenu } from "@agenteschat/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
@@ -12,6 +12,7 @@ import { useApi } from "@/api/context";
 import { MenuEntries } from "@/components/DesktopMenus";
 import { goToTarget } from "@/components/NotificationOpen";
 import { useOrg } from "@/components/org-context";
+import { useZipDownload } from "@/hooks/useZipDownload";
 import type { MenuEntry } from "@/lib/context-menu";
 import { useToast } from "@/lib/toast";
 import { fileSaver } from "./fileSaver";
@@ -35,6 +36,8 @@ export function useDeleteArtifact(onDeleted?: (ids: string[]) => void) {
   const [busy, setBusy] = useState(false);
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: keys.artifacts(org.id) });
+    // A task lists only its files outside the trash: one moved there (or back) leaves (or returns to) its "Anexos".
+    void qc.invalidateQueries({ queryKey: keys.issues(org.id) });
   };
   const restore = async (ids: string | string[]) => {
     const list = typeof ids === "string" ? [ids] : ids;
@@ -99,7 +102,7 @@ export function useDeleteArtifact(onDeleted?: (ids: string[]) => void) {
       }
       description={t("artifacts.deleteBody")}
       closeLabel={t("common.close")}
-      width={460}
+      size="sm"
     >
       <DialogFooter>
         <Button onClick={() => setTargets([])}>{t("common.cancel")}</Button>
@@ -113,7 +116,7 @@ export function useDeleteArtifact(onDeleted?: (ids: string[]) => void) {
   return { ask, dialog, restore };
 }
 
-export type DownloadFormat = "pdf" | "docx" | "csv";
+export type DownloadFormat = "pdf" | "docx" | "csv" | "xlsx" | "pptx" | "md";
 type Downloadable = Pick<Artifact, "id" | "kind" | "title">;
 
 /**
@@ -126,7 +129,14 @@ export function useArtifactDownload() {
   const { t } = useTranslation();
   const { org } = useOrg();
   const api = useApi();
+  const toast = useToast();
   const original = async (a: Downloadable, version?: number, content?: ArtifactContent) => {
+    // A live file's version holds its document: what it downloads as is written by the server (ADR 0198).
+    if (isLiveFileKind(a.kind)) {
+      const url = api.artifacts.fileUrl(org.id, a.id, version ? { version } : {});
+      fileSaver.save(url, fileName(a.title, { kind: a.kind }));
+      return;
+    }
     if (a.kind === "file") {
       const name = content?.kind === "file" ? content.name : a.title;
       fileSaver.save(api.artifacts.fileUrl(org.id, a.id, version ? { version } : {}), name);
@@ -136,32 +146,56 @@ export function useArtifactDownload() {
     fileSaver.save(url, fileName(a.title, content ?? { kind: a.kind }));
   };
   const save = async (a: Downloadable, format?: DownloadFormat, version?: number, content?: ArtifactContent) => {
-    if (!format) return original(a, version, content);
+    // The browser shows nothing until the server answers, and it may first have a PDF or a Word file to make.
+    toast.show(t("artifacts.downloading"), "info", undefined, undefined, "download");
+    if (!format) return original(a, version, content).catch((err) => toast.show(errorText(t, err), "error"));
     fileSaver.save(
       api.artifacts.fileUrl(org.id, a.id, { version, format }),
       fileName(a.title, content ?? { kind: a.kind }).replace(/\.[a-z0-9]+$/i, `.${format}`),
     );
   };
+  /** Folders, with all inside them, and files as one zip. */
+  const zip = useZipDownload();
+  const saveZip = (picked: { files?: string[]; folders?: string[] }) =>
+    zip.save(() => api.artifacts.zip(org.id, picked));
   /** What a kind can be saved as ("Original" for all but tables, whose original is the CSV). */
   const formats = (kind: ArtifactKind): { key: string; format?: DownloadFormat; icon: IconName; label: string }[] => [
+    // A document (a live file, ADR 0200): Word, its Markdown, or a PDF.
     ...(kind === "document"
       ? [
-          { key: "pdf", format: "pdf" as const, icon: "document" as const, label: t("artifacts.formatPdf") },
-          { key: "docx", format: "docx" as const, icon: "page" as const, label: t("artifacts.formatDocx") },
+          { key: "docx", format: "docx" as const, icon: "page" as const, label: t("live.shell.formats.docx") },
+          { key: "md", format: "md" as const, icon: "document" as const, label: t("live.shell.formats.md") },
+          { key: "pdf", format: "pdf" as const, icon: "document" as const, label: t("live.shell.formats.pdf") },
         ]
       : []),
     ...(kind === "table"
       ? [{ key: "csv", format: "csv" as const, icon: "table" as const, label: t("artifacts.formatCsv") }]
       : []),
-    ...(kind !== "table" ? [{ key: "original", icon: "download" as const, label: t("artifacts.formatOriginal") }] : []),
+    // Live files (ADR 0198): a spreadsheet as Excel or CSV, a presentation as PowerPoint or PDF, a canvas as JSON.
+    ...(kind === "spreadsheet"
+      ? [
+          { key: "xlsx", format: "xlsx" as const, icon: "spreadsheet" as const, label: t("live.shell.formats.xlsx") },
+          { key: "csv", format: "csv" as const, icon: "table" as const, label: t("live.shell.formats.csv") },
+        ]
+      : []),
+    ...(kind === "slides"
+      ? [
+          { key: "pptx", format: "pptx" as const, icon: "slides" as const, label: t("live.shell.formats.pptx") },
+          { key: "pdf", format: "pdf" as const, icon: "document" as const, label: t("live.shell.formats.pdf") },
+        ]
+      : []),
+    ...(kind === "canvas" ? [{ key: "json", icon: "code" as const, label: t("live.shell.formats.json") }] : []),
+    ...(kind !== "table" && !isLiveFileKind(kind)
+      ? [{ key: "original", icon: "download" as const, label: t("artifacts.formatOriginal") }]
+      : []),
   ];
-  return { save, formats };
+  return { save, saveZip, zipping: zip.busy, formats };
 }
 
 /**
  * A file's actions, for its "…" (viewer header, Drive rows) and its right click (Drive cards and rows): open and
  * download when given, Compartilhar, its link (through the share dialog while only its conversation sees it), its
- * conversation, versions, move to the trash. The caller renders `dialog`.
+ * conversation, versions, move to the trash. The caller renders `dialog`, which `share` opens too.
  */
 export function useArtifactEntries() {
   const { t } = useTranslation();
@@ -183,7 +217,10 @@ export function useArtifactEntries() {
       },
     ];
   };
-  const build = (artifact: Artifact, { onOpen, onVersions, onDelete, download }: ArtifactMenuOptions): MenuEntry[] => [
+  const build = (
+    artifact: Artifact,
+    { onOpen, onVersions, onDelete, download, share: shareEntry = true, onRename, onMove }: ArtifactMenuOptions,
+  ): MenuEntry[] => [
     ...(onOpen
       ? ([
           { kind: "item", id: "open", label: t("artifacts.openFile"), icon: "external", run: () => onOpen() },
@@ -200,7 +237,7 @@ export function useArtifactEntries() {
           },
         ] satisfies MenuEntry[])
       : []),
-    ...(artifact.inDrive !== false
+    ...(shareEntry && artifact.inDrive !== false
       ? ([
           { kind: "item", id: "share", label: t("share.button"), icon: "personAdd", run: () => share.open(artifact) },
         ] satisfies MenuEntry[])
@@ -208,11 +245,17 @@ export function useArtifactEntries() {
     {
       kind: "item",
       id: "copy-link",
-      label: t("artifacts.copyLink"),
+      label: t("share.copyLink"),
       icon: "link",
       run: () => share.copyLink(artifact),
     },
     ...placeEntry(artifact),
+    ...(onRename
+      ? ([{ kind: "item", id: "rename", label: t("drive.rename"), icon: "edit", run: onRename }] satisfies MenuEntry[])
+      : []),
+    ...(onMove
+      ? ([{ kind: "item", id: "move", label: t("drive.moveToMenu"), icon: "move", run: onMove }] satisfies MenuEntry[])
+      : []),
     ...(onVersions
       ? ([
           { kind: "item", id: "versions", label: t("artifacts.seeVersions"), icon: "waiting", run: onVersions },
@@ -225,7 +268,7 @@ export function useArtifactEntries() {
         ] satisfies MenuEntry[])
       : []),
   ];
-  return Object.assign(build, { dialog: share.dialog });
+  return Object.assign(build, { dialog: share.dialog, share: share.open });
 }
 
 export interface ArtifactMenuOptions {
@@ -235,6 +278,11 @@ export interface ArtifactMenuOptions {
   onDelete: () => void;
   /** "Baixar" the original (Drive's right click; the details and the viewer have their own button). */
   download?: boolean;
+  /** False where a Share button sits beside the menu (the viewer's header). */
+  share?: boolean;
+  /** The Drive's own: "Renomear" and "Mover para" (who adds to the Drive). */
+  onRename?: () => void;
+  onMove?: () => void;
 }
 
 /** "…" on a file (viewer header, Drive rows, the details): its actions (`useArtifactEntries`). */
@@ -252,26 +300,9 @@ export function ArtifactMoreMenu({
   const label = t("artifacts.more", { title: artifact.title });
   return (
     <>
-      <Menu
-        align="end"
-        label={label}
-        trigger={
-          plain ? (
-            <Button iconOnly icon="more" aria-label={label} title={t("artifacts.moreShort")} />
-          ) : (
-            <Button
-              size="sm"
-              variant="ghost"
-              iconOnly
-              icon="more"
-              aria-label={label}
-              title={t("artifacts.moreShort")}
-            />
-          )
-        }
-      >
+      <MoreMenu label={label} title={t("artifacts.moreShort")} plain={plain}>
         <MenuEntries entries={entries(artifact, options)} />
-      </Menu>
+      </MoreMenu>
       {entries.dialog}
     </>
   );

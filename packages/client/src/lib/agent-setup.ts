@@ -6,6 +6,7 @@ import type {
   AgentSetupResult,
   BrainMachine,
   CommandApproval,
+  MachineAccount,
   Model,
   NewAgentSetup,
 } from "../api/types";
@@ -33,8 +34,7 @@ export function setupOfBrain(view: AgentBrain): AgentSetup | null {
     model: view.model,
     effort: view.effort,
     ...(viewSpeedFits(view) ? { speed: view.speed } : {}),
-    contextTokens: view.contextTokens,
-    fallback: view.fallback,
+    contextTokens: isContextLimit(view.contextTokens) ? view.contextTokens : null,
     onlyOwner: view.onlyOwner,
     ...(view.autonomy ? { autonomy: view.autonomy } : {}),
   };
@@ -67,8 +67,9 @@ export function setupOutcome(results: readonly AgentSetupResult[], asked: number
 /** A new agent's Autonomia when nobody chose one, as the engine's `DEFAULT_MISSION_COMMAND_APPROVAL`. */
 export const DEFAULT_AUTONOMY: CommandApproval = "low_risk_auto";
 
-/** "Não pergunta": an Autonomia's name. */
-export const autonomyName = (t: TFunction, a: CommandApproval) => t(`missions.commandApproval.${a}`);
+/** "Nunca perguntar": an Autonomia's name, the same three an agent's Approvals have. */
+export const autonomyName = (t: TFunction, a: CommandApproval) =>
+  t(`approvalsLevel.${a === "low_risk_auto" ? "risky" : a}.title`);
 
 /** "Autonomia: Não pergunta", the last of a setup's words. */
 export const autonomyWords = (t: TFunction, a: CommandApproval) =>
@@ -90,11 +91,15 @@ export function setupResultLine(
   return `${ai} · ${autonomy}`;
 }
 
+/** An agent's line with the computer the setup gives it, where it had none. */
+export const withComputer = (t: TFunction, r: AgentSetupResult | undefined, line: string) =>
+  r?.computer ? `${line} · ${t("agentPage.work.brain.copy.computer", { computer: r.computer.name })}` : line;
+
 function aiLine(t: TFunction, r: AgentSetupResult, o: { now: string; owner?: string | null | undefined }): string {
   const p = r.params ?? {};
   if (r.status === "same") return t("agentPage.work.brain.copy.same");
   if (r.status === "applied") {
-    if (!r.keeps) return t("agentPage.work.brain.copy.now", { brain: o.now });
+    if (!r.keeps) return withComputer(t, r, t("agentPage.work.brain.copy.now", { brain: o.now }));
     return r.keeps.account
       ? t("agentPage.work.brain.copy.keeps", { account: r.keeps.account })
       : t("agentPage.work.brain.copy.keepsOwn");
@@ -127,10 +132,14 @@ function aiLine(t: TFunction, r: AgentSetupResult, o: { now: string; owner?: str
 export type NewAgentStart = (
   | { brain: "model"; model: string; key: string | null; contextTokens: number | null }
   | {
-      brain: "claude_code" | "codex" | "cursor" | "opencode" | "grok" | "antigravity";
+      brain: "claude_code" | "codex" | "cursor" | "opencode" | "grok" | "antigravity" | "devin";
       machineId: string;
       computer: string;
-      account: { id: string; label: string } | null;
+      /** Said as everywhere (`accountTitle`, `accountInLine` for an unnamed one: its maker). */
+      account: Pick<
+        MachineAccount,
+        "id" | "kind" | "label" | "named" | "email" | "plan" | "mine" | "keyHint" | "provider"
+      > | null;
       /** Saved as its "Quem pensa" once the agent exists. */
       input: AgentBrainInput;
     }
@@ -163,14 +172,25 @@ export function newAgentStart(
     brain: s.brain,
     machineId: s.computer.machineId,
     computer: s.computer.name,
-    account: s.account ? { id: s.account.id, label: s.account.label } : null,
+    account: s.account
+      ? {
+          id: s.account.id,
+          kind: s.brain,
+          label: s.account.label,
+          named: s.account.named,
+          email: s.account.email ?? null,
+          plan: s.account.plan ?? null,
+          mine: s.account.mine,
+          keyHint: null,
+          provider: s.account.provider,
+        }
+      : null,
     input: {
       brain: s.brain,
       account: s.account?.id ?? null,
       model: s.model,
       effort: s.effort ?? null,
       contextTokens: s.contextTokens,
-      fallback: s.fallback ?? true,
     },
     ...autonomy,
   };
@@ -204,13 +224,11 @@ export function newAgentStartText(
   const parts = advancedParts(t, language, {
     kind: start.brain,
     autoModel: isAuto(value),
-    apiKey: true,
     now: {
       effort: effortLevel(start.input.effort),
       speed: "standard",
       contextTokens: isContextLimit(start.input.contextTokens) ? start.input.contextTokens : null,
       onlyOwner: true,
-      fallback: start.input.fallback ?? true,
     },
   });
   const plan = planOfAccount({ kind: start.brain, provider: o.provider ?? null });

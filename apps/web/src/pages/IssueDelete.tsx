@@ -1,7 +1,7 @@
 import type { Issue } from "@agenteschat/client";
 import { useIssue, useIssueAction } from "@agenteschat/client";
 import { canDeleteIssue, deleteIssueText } from "@agenteschat/client/lib/issues";
-import { Button, Dialog, DialogFooter } from "@agenteschat/ui";
+import { Button, Dialog, DialogFooter, MenuItem, MoreMenu } from "@agenteschat/ui";
 import { createContext, type ReactNode, useCallback, useContext, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useActors } from "@/components/actors";
@@ -17,21 +17,17 @@ export function useIssueDeleting() {
   return { ask, mayDelete: (issue: Issue) => canDeleteIssue(org, issue, me.user.id) };
 }
 
-/** "Excluir tarefa" on the task's own page and dialog, for who may. */
-export function IssueDeleteButton({ issue }: { issue: Issue }) {
+/** The task's own page: "Excluir tarefa" behind ⋯, as in its dialog, for who may. */
+export function IssueDeleteMore({ issue }: { issue: Issue }) {
   const { t } = useTranslation();
   const { ask, mayDelete } = useIssueDeleting();
   if (!mayDelete(issue)) return null;
   return (
-    <Button
-      size="sm"
-      variant="ghost"
-      iconOnly
-      icon="trash"
-      aria-label={t("issues.delete.action")}
-      title={t("issues.delete.action")}
-      onClick={() => ask(issue)}
-    />
+    <MoreMenu label={t("issues.moreOptions")}>
+      <MenuItem icon="trash" danger onSelect={() => ask(issue)}>
+        {t("issues.delete.action")}
+      </MenuItem>
+    </MoreMenu>
   );
 }
 
@@ -64,7 +60,7 @@ function ConfirmDelete({ issue, onClose, onDeleted }: { issue: Issue; onClose: (
       title={t("issues.delete.title", { number: issue.number })}
       description={deleteIssueText(t, full, working)}
       closeLabel={t("common.close")}
-      width={440}
+      size="sm"
     >
       <DialogFooter>
         <Button disabled={action.isPending} onClick={onClose}>
@@ -73,18 +69,16 @@ function ConfirmDelete({ issue, onClose, onDeleted }: { issue: Issue; onClose: (
         <Button
           variant="danger"
           loading={action.isPending}
-          onClick={() =>
-            action.mutate(
-              { type: "delete", id: issue.id },
-              {
-                onSuccess: () => {
-                  onClose();
-                  onDeleted();
-                  toast.show(t("issues.delete.done", { number: issue.number }));
-                },
-              },
-            )
-          }
+          onClick={() => {
+            // The task leaves the board at once, so the dialog and its page go now. The call's own promise: this
+            // dialog is gone when the answer comes (a refusal brings the task back, and its toast says why).
+            onClose();
+            onDeleted();
+            void action.mutateAsync({ type: "delete", id: issue.id }).then(
+              () => toast.show(t("issues.delete.done", { number: issue.number })),
+              () => undefined,
+            );
+          }}
         >
           {t("issues.delete.confirm")}
         </Button>

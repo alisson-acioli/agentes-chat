@@ -21,19 +21,19 @@ import {
 import { modeKey } from "@agenteschat/client/lib/workspace-mode";
 import { AgentSticker, Button, Message, MessageText, WAVE_SECONDS } from "@agenteschat/ui";
 import { useState } from "react";
-import { Trans, useTranslation } from "react-i18next";
+import { useTranslation } from "react-i18next";
 import { MESSAGE_STICKER } from "@/chat/ChatMedia";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import { usePlanHold } from "@/components/ai/ConnectAiSteps";
-import { useConnectAi } from "@/components/ConnectAi";
+import { usePlanHold } from "@/components/ai/plan-hold";
 import { useChannelActions } from "@/components/channel-actions";
+import { useConnectAi } from "@/components/connect-ai-context";
 import { FirstRunCard, useFirstRun } from "@/components/FirstRun";
 import { useOrg } from "@/components/org-context";
-import { AuthorStatus } from "@/components/Presence";
 import { ProfileTrigger } from "@/components/ProfileCard";
-import { RequestCard, RequestChoices, RequestKeys, RequestNote } from "@/components/RequestCard";
+import { AnswerWords, RequestCard, RequestChoices, RequestNote } from "@/components/RequestCard";
 import { TextAction } from "@/components/UsagePauseCard";
 import { useDirectory } from "@/hooks/useDirectory";
+import { Trans } from "@/i18n/Trans";
 import { lookOf } from "@/lib/look";
 import { useToast } from "@/lib/toast";
 
@@ -58,6 +58,7 @@ export function RightHandIntro({ agent, channelId }: { agent: Agent; channelId: 
   const wave = useRightHandWave(org.id, agent.id);
   const team = dir.agents.filter((a) => !isRightHand(a));
   const held = usePlanHold() !== null;
+  const lead = introLeadKey(held, team.length > 0);
   const setup = useComputerSetup(org.id);
   const checklist = useFirstRun(agent).state;
   // A hold is known with the edition: until then no card, so Connect doesn't flash before the checklist.
@@ -83,18 +84,16 @@ export function RightHandIntro({ agent, channelId }: { agent: Agent; channelId: 
   return (
     <Message
       agent
+      className="dm-intro"
       avatar={
         <ProfileTrigger {...profile} decorative>
           <AgentAvatar agentId={agent.id} name={agent.name} presence />
         </ProfileTrigger>
       }
       author={
-        <>
-          <ProfileTrigger {...profile} className="profile-trigger--name">
-            {agent.name}
-          </ProfileTrigger>
-          <AuthorStatus actor={profile.actor} />
-        </>
+        <ProfileTrigger {...profile} className="profile-trigger--name">
+          {agent.name}
+        </ProfileTrigger>
       }
       time={<time dateTime={agent.createdAt}>{formatTime(i18n.language, agent.createdAt)}</time>}
     >
@@ -104,7 +103,8 @@ export function RightHandIntro({ agent, channelId }: { agent: Agent; channelId: 
           <p>
             <b>{t(modeKey(org, "rightHand.intro.greeting"), agentGrammar(agent.name))}</b>
           </p>
-          <p>{t(modeKey(org, introLeadKey(held, team.length > 0)))}</p>
+          <p>{t("rightHand.intro.who")}</p>
+          {lead && <p>{t(modeKey(org, lead))}</p>}
         </div>
       </MessageText>
       {wave && (
@@ -118,7 +118,6 @@ export function RightHandIntro({ agent, channelId }: { agent: Agent; channelId: 
       )}
       {cards.includes("connect") && connect && (
         <RequestNote
-          agent={agent}
           title={t(modeKey(org, "rightHand.intro.connect.title"))}
           hint={t(modeKey(org, "rightHand.intro.connect.hint"))}
           actions={
@@ -142,8 +141,7 @@ export function RightHandIntro({ agent, channelId }: { agent: Agent; channelId: 
         checklist,
         welcomed,
       }) && (
-        <p className="rh-intro__again small muted">
-          {t(modeKey(org, "rightHand.intro.again.question"))}{" "}
+        <p className="rh-intro__again small">
           <TextAction onClick={() => actions?.resend(t(modeKey(org, "rightHand.intro.again.message")))}>
             {t(modeKey(org, "rightHand.intro.again.action"))}
           </TextAction>
@@ -173,6 +171,7 @@ function StyleCard({
   const toast = useToast();
   const save = useSetAgentStyle(org.id);
   const question = t("rightHand.intro.style.question");
+  const answer = picked ? t(`rightHand.intro.style.${picked}`) : "";
   const pick = (style: AgentStyle) =>
     save.mutate(style, {
       onSuccess: () => onPicked(style),
@@ -195,8 +194,8 @@ function StyleCard({
               text: (
                 <Trans
                   i18nKey="question.answeredByYou"
-                  values={{ answer: t(`rightHand.intro.style.${picked}`) }}
-                  components={{ b: <b /> }}
+                  values={{ answer }}
+                  components={{ b: <AnswerWords text={answer} /> }}
                 />
               ),
             }
@@ -220,7 +219,6 @@ function StyleCard({
           </>
         )
       }
-      actions={<RequestKeys count={STYLES.length} />}
     />
   );
 }

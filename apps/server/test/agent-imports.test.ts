@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { and, eq, schema } from "@agenteschat/db";
-import { ARTIFACT_LIMITS, setOrgLimits, zip } from "@agenteschat/engine";
+import { ARTIFACT_LIMITS, listZip, setOrgLimits, zip } from "@agenteschat/engine";
 import {
   type Browser,
   browser,
@@ -349,6 +349,16 @@ describe("imports and the export", () => {
 
     expect((await b(imports, { json: { bundle: { ...BUNDLE, format: "other" }, dryRun: true } })).status).toBe(400);
     expect((await b(imports, { json: { bundle: { ...BUNDLE, version: 2 }, dryRun: true } })).status).toBe(400);
+    // How much an agent asks is one of two levels; a to-do on the computer is a kind the route takes.
+    const asking = (approvals: string) => ({
+      ...BUNDLE,
+      source: { ...BUNDLE.source, ref: "pkg-asks" },
+      agents: BUNDLE.agents.map((a) => ({ ...a, approvals })),
+      todo: [{ kind: "computer", label: "/work/room", agents: [BUNDLE.agents[0]?.key] }],
+    });
+    expect((await b(imports, { json: { bundle: asking("sometimes"), dryRun: true } })).status).toBe(400);
+    const asks = (await (await b(imports, { json: { bundle: asking("never"), dryRun: true } })).json()) as Plan;
+    expect(asks.items.find((i) => i.kind === "agent")).toMatchObject({ action: "create", approvals: "never" });
 
     // A member where an admin took Criar agentes off Todos: refused, the import and the export.
     const member = await joinByInvitation(t as TestServer, b, orgId, "member@example.com");
@@ -379,7 +389,7 @@ describe("imports and the export", () => {
     );
     const exported = (await res.json()) as typeof BUNDLE & { agents: { key: string; handle: string }[] };
     expect(exported.source).toMatchObject({ app: "agenteschat", ref: orgId, name: "Acme" });
-    expect(exported.agents.map((a) => a.handle)).toEqual(["dev", "scout"]);
+    expect(exported.agents.map((a) => a.handle)).toEqual(["lodi", "dev", "scout"]);
     expect(JSON.stringify(exported).includes("sk-ant-api-secret-9876")).toBe(false);
 
     const other = browser(t as TestServer);
@@ -389,7 +399,9 @@ describe("imports and the export", () => {
     };
     const into = `/api/app/organizations/${created.organization.id}/imports`;
     const plan = (await (await other(into, { json: { bundle: exported, dryRun: false } })).json()) as Plan;
+    // The right hand lands on the one this workspace has.
     expect(plan.items.filter((i) => i.action !== "create").map((i) => [i.kind, i.action, i.reason])).toEqual([
+      ["agent", "unchanged", undefined],
       ["channel", "update", "exists"],
     ]);
     // The channel it found here was joined, not brought: it isn't counted as what came.
@@ -407,6 +419,41 @@ describe("imports and the export", () => {
       notes: x.notes.map((n) => n.content),
     });
     expect(names(copy)).toEqual(names(exported));
+  });
+});
+
+describe("the export as a zip", () => {
+  test("asked about first, then streamed; for who may export, whose refusals never use up the workspace's 6 an hour", async () => {
+    const { b, orgId } = await owner({});
+    const base = `/api/app/organizations/${orgId}`;
+    const form = new FormData();
+    form.append("file", new File(["hello"], "notes.txt", { type: "text/plain" }));
+    expect((await b(`${base}/artifacts/files`, { method: "POST", body: form })).status).toBe(201);
+    expect((await b(`${base}/wiki/pages`, { json: { title: "Guide", body: "Hi" } })).status).toBe(201);
+
+    const member = await joinByInvitation(t as TestServer, b, orgId, "member@example.com");
+    for (let i = 0; i < 7; i++) expect((await member(`${base}/export/zip?check=1`)).status).toBe(403);
+    expect((await member(`${base}/export/zip`)).status).toBe(403);
+    expect((await browser(t as TestServer)(`${base}/export/zip`)).status).toBe(401);
+
+    const check = await b(`${base}/export/zip?check=1`);
+    expect(check.status).toBe(200);
+    const { name } = (await check.json()) as { name: string };
+    expect(name).toMatch(/^agentes-chat-\d{4}-\d{2}-\d{2}\.zip$/);
+    const res = await b(`${base}/export/zip`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("application/zip");
+    expect(res.headers.get("content-disposition")).toContain(`filename="${name}"`);
+    expect(res.headers.get("cache-control")).toContain("no-store");
+    const paths = listZip(new Uint8Array(await res.arrayBuffer())).map((e) => e.path);
+    expect(paths).toEqual(["agentes-chat.json", "wiki/Guide.md", "drive/notes.txt"]);
+
+    for (let i = 1; i < 6; i++) expect((await b(`${base}/export/zip?check=1`)).status).toBe(200);
+    const refused = await b(`${base}/export/zip?check=1`);
+    expect(refused.status).toBe(429);
+    expect(await refused.json()).toMatchObject({ error: { code: "rate_limited" } });
+    // What an earlier check let through still downloads.
+    expect((await b(`${base}/export/zip`)).status).toBe(200);
   });
 });
 
@@ -540,7 +587,7 @@ describe("an imported agent's own files into the Drive", () => {
       uploadBytesPerDay: null,
       platformUsdPerMonth: null,
     });
-    // And 50 MB a file.
+    // And 256 MB a file.
     const big = await send(b, `${base}/imports/files`, {
       file: new File([new Uint8Array(ARTIFACT_LIMITS.fileBytes + 1)], "video.mp4"),
       agentId: scout,

@@ -6,45 +6,43 @@ import {
   useRemoveCommandRule,
   useSetAgentMissionDefault,
   useSetCommandApproval,
-  useSetMissionBrain,
   useSetMissionExecutor,
   useSetResumeTasks,
 } from "@agenteschat/client";
+import { autonomyName } from "@agenteschat/client/lib/agent-setup";
 import { errorText } from "@agenteschat/client/lib/errors";
 import { whenAt } from "@agenteschat/client/lib/format";
 import { agentGrammar } from "@agenteschat/client/lib/grammar";
-import { isAuto } from "@agenteschat/client/lib/providers";
+
 import {
-  AutonomyPixels,
   Button,
   Chip,
+  CloseButton,
   DetailsDialog,
-  Field,
+  Disclosure,
   Icon,
   OptionList,
-  Select,
+  Section,
   SettingNote,
   SettingRow,
-  SettingsMore,
-  SettingsSection,
   Switch,
 } from "@agenteschat/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { AgentAvatar } from "@/components/AgentAvatar";
 import { brainModelLabel } from "@/components/AgentBrain";
+import { AiChoicePicker } from "@/components/ai/AiChoice";
+import { ErrorState, LoadingLine } from "@/components/Loading";
 import { MachineIcon } from "@/components/machine-bits";
 import { useOrg } from "@/components/org-context";
 import { useDirectory } from "@/hooks/useDirectory";
-import { lookOf } from "@/lib/look";
 import { useToast } from "@/lib/toast";
 import { COMMAND_APPROVALS, ExecutorMark } from "./MissionBits";
 import { ruleText } from "./MissionCommandCard";
 
 /**
  * "Configurações da missão", opened from the
- * header's ⋯: Autonomia (three rows with the agent's pixel illustrations),
+ * header's ⋯: Autonomia (three rows),
  * O que já foi liberado (the "Aprovar sempre" rules, ×), Próximas missões
  * do agente ("Usar como padrão") and, folded, Mais opções (who does the
  * work and the computer; what to do if it turns off). Every change saves at
@@ -74,14 +72,8 @@ export function MissionSettingsDialog({
         onOpenChange(o);
       }}
       className="mi-cfg"
-      eyebrow={t("missions.settings.eyebrow")}
-      title={t("missions.settings.title")}
-      subtitle={
-        <span className="mi-cfg__sub">
-          <AgentAvatar agentId={m.agentId} name={agentName} size="xs" />
-          <span>{m.title}</span>
-        </span>
-      }
+      eyebrow={m.title}
+      title={t("missions.menu.settings")}
       closeLabel={t("common.close")}
       footer={
         <div className="mi-cfg__foot">
@@ -118,7 +110,6 @@ function SettingsBody({
   const dir = useDirectory(org.id);
   const toast = useToast();
   const g = agentGrammar(agentName);
-  const look = lookOf(dir.agentById.get(m.agentId));
   const settings = useMissionSettings(org.id, m.id);
   const setApproval = useSetCommandApproval(org.id, m.id);
   const removeRule = useRemoveCommandRule(org.id, m.id);
@@ -129,11 +120,9 @@ function SettingsBody({
   const [more, setMore] = useState(false);
   // Who does the work and its model sit under Mais opções: loaded when it opens.
   const brain = useMissionBrain(org.id, m.id, more);
-  const setBrain = useSetMissionBrain(org.id, m.id);
   const resumeId = useId();
-  const modelId = useId();
   const mode = m.commandApproval;
-  const name = (v: CommandApproval) => t(`missions.commandApproval.${v}` as const);
+  const name = (v: CommandApproval) => autonomyName(t, v);
   const fail = (error: unknown) => toast.show(errorText(t, error), "error");
   const saved = (detail: string, undo?: () => void) => {
     onSaved();
@@ -184,7 +173,13 @@ function SettingsBody({
 
   return (
     <div className="mi-cfg__body">
-      <SettingsSection title={t("missions.commandApproval.label")} description={t("missions.settings.autonomy.sub")}>
+      <Section
+        title={t("missions.commandApproval.label")}
+        info={{
+          name: t("common.about", { label: t("missions.commandApproval.label") }),
+          text: t("missions.settings.autonomy.sub"),
+        }}
+      >
         {!m.canAct && <SettingNote icon="lock">{t("missions.settings.readOnly")}</SettingNote>}
         <OptionList
           aria-label={t("missions.commandApproval.label")}
@@ -196,22 +191,33 @@ function SettingsBody({
           options={COMMAND_APPROVALS.map((v) => ({
             value: v,
             title: name(v),
-            tag: v === "low_risk_auto" ? t("missions.commandApproval.recommended") : undefined,
             description: t(`missions.commandApproval.${v}Text` as const),
-            leading: <AutonomyPixels kind={v} color={look?.color} eyes={look?.eyes} alive={v === mode} />,
           }))}
         />
         <SettingNote icon="bulb" live key={mode}>
           {t(`missions.settings.autonomy.ex_${mode}` as const)}
         </SettingNote>
         <SettingNote icon="lock">{t("missions.settings.autonomy.alwaysAsks")}</SettingNote>
-        <SettingNote icon="clock" quiet>
-          {t("missions.settings.autonomy.stats", stats)}
-        </SettingNote>
-      </SettingsSection>
+        {/* Until something was allowed, asked or blocked, a line of zeros says nothing. */}
+        {stats.auto + stats.asked + stats.blocked > 0 && (
+          <SettingNote icon="clock" quiet>
+            {t("missions.settings.autonomy.stats", stats)}
+          </SettingNote>
+        )}
+      </Section>
 
-      <SettingsSection title={t("missions.settings.rules.title")} description={t("missions.settings.rules.sub")}>
-        {data && data.rules.length > 0 ? (
+      <Section
+        title={t("missions.settings.rules.title")}
+        info={{
+          name: t("common.about", { label: t("missions.settings.rules.title") }),
+          text: t("missions.settings.rules.sub"),
+        }}
+      >
+        {settings.isError && !data ? (
+          <ErrorState error={settings.error} onRetry={() => void settings.refetch()} />
+        ) : settings.isLoading ? (
+          <LoadingLine />
+        ) : data && data.rules.length > 0 ? (
           <ul className="ac-setlist" aria-label={t("missions.settings.rules.title")}>
             {data.rules.map((r) => {
               const command = ruleText(r.rule);
@@ -225,19 +231,12 @@ function SettingsBody({
                     </span>
                   </span>
                   {m.canAct && (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      iconOnly
-                      icon="close"
-                      aria-label={t("missions.settings.rules.remove", { command })}
-                      title={t("missions.settings.rules.remove", { command })}
-                      disabled={removeRule.isPending}
+                    <CloseButton
+                      label={t("missions.settings.rules.remove", { command })}
                       onClick={() =>
-                        removeRule.mutate(r.id, {
-                          onSuccess: () => saved(t("missions.settings.rules.removed", { command })),
-                          onError: fail,
-                        })
+                        void removeRule
+                          .mutateAsync(r.id)
+                          .then(() => saved(t("missions.settings.rules.removed", { command })), fail)
                       }
                     />
                   )}
@@ -251,9 +250,9 @@ function SettingsBody({
             {t("missions.settings.rules.emptyText")}
           </div>
         )}
-      </SettingsSection>
+      </Section>
 
-      <SettingsSection title={t("missions.settings.defaults.title", g)}>
+      <Section title={t("missions.settings.defaults.title", g)}>
         <SettingRow
           title={t("missions.settings.defaults.startWith", { value: name(mode) })}
           status={
@@ -282,133 +281,108 @@ function SettingsBody({
         {agentDefault && !isDefault && !agentDefault.canSet && (
           <SettingNote icon="lock">{t("missions.settings.defaults.cannot", g)}</SettingNote>
         )}
-      </SettingsSection>
+      </Section>
 
-      <SettingsMore
-        title={t("missions.settings.more.title")}
-        description={t("missions.settings.more.sub")}
-        open={more}
-        onOpenChange={setMore}
-      >
-        <SettingsSection
-          title={t("missions.settings.executor.title")}
-          description={t("missions.settings.executor.sub")}
-        >
-          <OptionList
-            aria-label={t("missions.settings.executor.title")}
-            value={m.executor as MissionExecutor}
-            disabled={started || m.role !== "owner"}
-            onValueChange={(v) =>
-              setExecutor.mutate(
-                { missionId: m.id, executor: v },
-                {
-                  onSuccess: () => {
-                    // Its model follows who does the work.
-                    void qc.invalidateQueries({ queryKey: keys.missionPart(org.id, m.id, "brain") });
-                    saved(t("missions.settings.executor.saved", { name: executorName(v) }));
-                  },
-                  onError: fail,
-                },
-              )
-            }
-            options={executors.map((e) => ({
-              value: e,
-              title: (
-                <>
-                  <ExecutorMark executor={e} agentId={m.agentId} agentName={agentName} />
-                  {executorName(e)}
-                </>
-              ),
-              description:
-                e === "agent"
-                  ? t("missions.settings.executor.agentText", g)
-                  : t(`missions.settings.executor.${e}Text` as const),
-            }))}
-          />
-          {brainView && brainOption && brainOption.models.length > 0 && (
-            <Field
-              label={t("brain.mission.modelLabel")}
-              id={modelId}
-              hint={{
-                name: t("common.about", { label: t("brain.mission.modelLabel") }),
-                text: t("brain.mission.modelHint"),
+      <Disclosure summary={t("missions.settings.more.title")} open={more} onOpenChange={setMore}>
+        {/* Only once opened: the executor's model is read then. */}
+        {more && (
+          <>
+            <Section
+              title={t("missions.settings.executor.title")}
+              info={{
+                name: t("common.about", { label: t("missions.settings.executor.title") }),
+                text: t("missions.settings.executor.sub"),
               }}
             >
-              <Select
-                value={brainView.effectiveModel ?? undefined}
-                disabled={!brainView.canSetModel || setBrain.isPending}
-                onValueChange={(model) =>
-                  setBrain.mutate(
-                    { model },
+              <OptionList
+                aria-label={t("missions.settings.executor.title")}
+                value={m.executor as MissionExecutor}
+                disabled={started || m.role !== "owner"}
+                onValueChange={(v) =>
+                  setExecutor.mutate(
+                    { missionId: m.id, executor: v },
                     {
-                      onSuccess: () => saved(t("brain.mission.saved", { model: brainModelLabel(brainOption, model) })),
+                      onSuccess: () => {
+                        // Its model follows who does the work.
+                        void qc.invalidateQueries({ queryKey: keys.missionPart(org.id, m.id, "brain") });
+                        saved(t("missions.settings.executor.saved", { name: executorName(v) }));
+                      },
                       onError: fail,
                     },
                   )
                 }
-                options={[
-                  ...brainOption.models.map((o) => ({
-                    value: o.value,
-                    label: o.label,
-                    description: o.recommended ? t("brain.recommended") : undefined,
-                  })),
-                  // The agent's own model when it isn't one of the list (a typed one, a coding plan's, "Automático").
-                  ...(brainView.effectiveModel && !brainOption.models.some((o) => o.value === brainView.effectiveModel)
-                    ? [
-                        {
-                          value: brainView.effectiveModel,
-                          label: isAuto(brainView.effectiveModel)
-                            ? t("brain.auto.label")
-                            : brainModelLabel(brainOption, brainView.effectiveModel),
-                        },
-                      ]
-                    : []),
-                ]}
+                options={executors.map((e) => ({
+                  value: e,
+                  title: (
+                    <>
+                      <ExecutorMark executor={e} agentId={m.agentId} agentName={agentName} />
+                      {executorName(e)}
+                    </>
+                  ),
+                  description:
+                    e === "agent"
+                      ? t("missions.settings.executor.agentText", g)
+                      : t(`missions.settings.executor.${e}Text` as const),
+                }))}
               />
-            </Field>
-          )}
-          <ul className="ac-setlist mi-cfg__computer">
-            <li className="ac-setlist__row ac-setlist__row--pad">
-              <span className="ac-setlist__text">
-                <span className="ac-setlist__title">
-                  <MachineIcon machineId={m.machine?.id} size={16} />
-                  {m.machine?.name ?? t("missions.settings.executor.noComputer")}
-                </span>
-              </span>
-              {m.machine && (
-                <Chip icon={m.machine.online ? "check" : "pause"}>
-                  {m.machine.online ? t("missions.settings.executor.online") : t("missions.settings.executor.offline")}
-                </Chip>
+              {brainView && brainOption && brainOption.models.length > 0 && (
+                <AiChoicePicker
+                  orgId={org.id}
+                  target={{ kind: "mission", missionId: m.id }}
+                  parts={["model"]}
+                  modelHint={t("brain.mission.modelHint")}
+                  onSaved={(c) =>
+                    saved(t("brain.mission.saved", { model: brainModelLabel(brainOption, c.model ?? null) }))
+                  }
+                />
               )}
-            </li>
-          </ul>
-          <SettingNote icon={started ? "lock" : "clock"}>
-            {started ? t("missions.settings.executor.locked") : t("missions.settings.executor.open")}
-          </SettingNote>
-        </SettingsSection>
-        <SettingsSection title={t("missions.settings.recovery.title")}>
-          <SettingRow
-            title={t("missions.settings.recovery.label")}
-            hint={{
-              name: t("common.about", { label: t("missions.settings.recovery.label") }),
-              text: t("missions.settings.recovery.hint"),
-            }}
-            htmlFor={resumeId}
-          >
-            <Switch
-              id={resumeId}
-              checked={m.resumeTasks}
-              disabled={!m.canAct || setResume.isPending}
-              onCheckedChange={(on) =>
-                setResume.mutate(on, {
-                  onSuccess: () => saved(on ? t("missions.settings.recovery.on") : t("missions.settings.recovery.off")),
-                  onError: fail,
-                })
-              }
-            />
-          </SettingRow>
-        </SettingsSection>
-      </SettingsMore>
+              <ul className="ac-setlist mi-cfg__computer">
+                <li className="ac-setlist__row ac-setlist__row--pad">
+                  <span className="ac-setlist__text">
+                    <span className="ac-setlist__title">
+                      <MachineIcon machineId={m.machine?.id} size={16} />
+                      {m.machine?.name ?? t("missions.settings.executor.noComputer")}
+                    </span>
+                  </span>
+                  {m.machine && (
+                    <Chip icon={m.machine.online ? "check" : "pause"}>
+                      {m.machine.online
+                        ? t("missions.settings.executor.online")
+                        : t("missions.settings.executor.offline")}
+                    </Chip>
+                  )}
+                </li>
+              </ul>
+              <SettingNote icon={started ? "lock" : "clock"}>
+                {started ? t("missions.settings.executor.locked") : t("missions.settings.executor.open")}
+              </SettingNote>
+            </Section>
+            <Section title={t("missions.settings.recovery.title")}>
+              <SettingRow
+                title={t("missions.settings.recovery.label")}
+                hint={{
+                  name: t("common.about", { label: t("missions.settings.recovery.label") }),
+                  text: t("missions.settings.recovery.hint"),
+                }}
+                htmlFor={resumeId}
+              >
+                <Switch
+                  id={resumeId}
+                  checked={m.resumeTasks}
+                  disabled={!m.canAct}
+                  onCheckedChange={(on) =>
+                    setResume.mutate(on, {
+                      onSuccess: () =>
+                        saved(on ? t("missions.settings.recovery.on") : t("missions.settings.recovery.off")),
+                      onError: fail,
+                    })
+                  }
+                />
+              </SettingRow>
+            </Section>
+          </>
+        )}
+      </Disclosure>
     </div>
   );
 }

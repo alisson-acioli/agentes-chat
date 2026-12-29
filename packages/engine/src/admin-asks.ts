@@ -1,10 +1,15 @@
 import { and, eq, isNull, schema } from "@agenteschat/db";
 import { recordAudit } from "./audit";
-import { ConflictError, NotFoundError } from "./errors";
-import { adminsOf } from "./notification-producers";
+import { CONNECTOR_CATALOG } from "./connectors/catalog";
+import { serverKey } from "./connectors/oauth-mcp";
+import { mcpPreset, serverUrlShown } from "./connectors/presets";
+import { ConflictError, NotFoundError, ValidationError } from "./errors";
+import { adminsOf, cardAskGroup } from "./notification-producers";
 import { type NotificationDeps, notify, resolveNotifications } from "./notifications";
 import { can, requirePermission } from "./organizations";
 import type { RolePermission } from "./permissions";
+import { speechOwnerIn } from "./speech-settings";
+import { hostOf } from "./vault/views";
 
 /**
  * "Pedir a um admin": what a person can't do here themselves, sent to who can as an inbox row (`admin_ask`) that does
@@ -12,17 +17,25 @@ import type { RolePermission } from "./permissions";
  * `channel_agent`: add an agent to a channel (after "@" picked one that isn't there); done once it is added.
  * `create_agents`: let the asker create agents (Members, where roles are given).
  * `webhook`: set up a service's webhook for routines (`provider`: github, sentry).
+ * `voice`: choose what turns voice into text on this server (Settings › Voice): only its owner can, so only they hear it.
+ * `connector`: connect the service an agent's Connect card names (`messageId`, `offer_connect_app`), or the one the
+ * asker was refused at (`connector`: its id in the connectors catalog, or a server's address); connecting it
+ * anywhere answers the ask, settles the card and wakes that agent (`settleConnectCards`).
  */
 export type AdminAsk =
   | { what: "channel_agent"; channelId: string; agentId: string }
   | { what: "create_agents" }
-  | { what: "webhook"; provider: string };
+  | { what: "webhook"; provider: string }
+  | { what: "voice" }
+  | { what: "connector"; messageId: string }
+  | { what: "connector"; connector: string };
 
-/** Who answers each ask, by the permission it needs. */
-const DECIDES: Record<AdminAsk["what"], RolePermission> = {
+/** Who answers each ask, by the permission it needs; `voice` by who owns the server. */
+const DECIDES: Record<Exclude<AdminAsk["what"], "voice">, RolePermission> = {
   channel_agent: "manage_channels",
   create_agents: "manage_roles",
   webhook: "manage_connectors",
+  connector: "manage_connectors",
 };
 
 const SERVICE_NAMES: Record<string, string> = { github: "GitHub", sentry: "Sentry" };
@@ -32,7 +45,11 @@ export const adminAskKey = (orgId: string, ask: AdminAsk, askerId: string) =>
     ? `admin-ask:channel_agent:${ask.channelId}:${ask.agentId}`
     : ask.what === "webhook"
       ? `admin-ask:webhook:${orgId}:${ask.provider}`
-      : `admin-ask:create_agents:${askerId}`;
+      : ask.what === "voice"
+        ? `admin-ask:voice:${orgId}`
+        : ask.what === "connector"
+          ? `admin-ask:connector:${"messageId" in ask ? ask.messageId : `${orgId}:${serverKey(ask.connector)}`}`
+          : `admin-ask:create_agents:${askerId}`;
 
 /**
  * Sends the ask to everyone who may do it. Refused to someone who may do it themselves (`admin_ask.self`). Asking again
@@ -40,8 +57,10 @@ export const adminAskKey = (orgId: string, ask: AdminAsk, askerId: string) =>
  */
 export async function askAdmins(deps: NotificationDeps, actorId: string, orgId: string, ask: AdminAsk) {
   const membership = await requirePermission(deps.db, actorId, orgId, "read");
-  if (can(membership, DECIDES[ask.what])) throw new ConflictError("You can do this yourself", "admin_ask.self");
-  const source: { channelId?: string; agentId?: string; label?: string } = {};
+  const voiceOwner = ask.what === "voice" ? await speechOwnerIn(deps.db, orgId) : null;
+  const mine = ask.what === "voice" ? voiceOwner?.userId === actorId : can(membership, DECIDES[ask.what]);
+  if (mine) throw new ConflictError("You can do this yourself", "admin_ask.self");
+  const source: { channelId?: string; agentId?: string; connector?: string; label?: string } = {};
   if (ask.what === "channel_agent") {
     const [channel] = await deps.db
       .select({ name: schema.channels.name })
@@ -60,9 +79,16 @@ export async function askAdmins(deps: NotificationDeps, actorId: string, orgId: 
     if (!channel || !agent) throw new NotFoundError("Channel or agent not found");
     Object.assign(source, { channelId: ask.channelId, agentId: ask.agentId, label: channel.name });
   }
+  if (ask.what === "connector" && "connector" in ask) Object.assign(source, serviceSource(ask.connector));
+  if (ask.what === "connector" && "messageId" in ask) {
+    Object.assign(source, await connectCardSource(deps, orgId, ask.messageId));
+    // Sent on, it no longer waits on who sent it. It still waits on whoever it did among those who get the ask.
+    await resolveNotifications(deps, orgId, { groupKey: cardAskGroup(ask.messageId), userIds: [actorId] });
+  }
   const sent = await notify(deps, {
     orgId,
-    userIds: await adminsOf(deps, orgId, DECIDES[ask.what]),
+    userIds:
+      ask.what === "voice" ? (voiceOwner ? [voiceOwner.userId] : []) : await adminsOf(deps, orgId, DECIDES[ask.what]),
     kind: "admin_ask",
     groupKey: adminAskKey(orgId, ask, actorId),
     waiting: ask.what === "channel_agent",
@@ -71,6 +97,7 @@ export async function askAdmins(deps: NotificationDeps, actorId: string, orgId: 
     latest: {
       reason: ask.what,
       ...(ask.what === "webhook" ? { title: SERVICE_NAMES[ask.provider] ?? ask.provider } : {}),
+      ...(ask.what === "connector" ? { title: source.label } : {}),
     },
   });
   await recordAudit(deps.db, {
@@ -78,9 +105,36 @@ export async function askAdmins(deps: NotificationDeps, actorId: string, orgId: 
     actor: { type: "person", id: actorId },
     action: "admin.ask",
     target: { type: "organization", id: orgId },
-    details: { ...ask },
+    // The admin's row has the address whole, to connect it. The log has it as it shows any other.
+    details: "connector" in ask ? { ...ask, connector: serverUrlShown(ask.connector) } : { ...ask },
   });
   return { sent: sent.length };
+}
+
+/** The service an ask names itself: a catalog entry, else a server by its address, called by its host. */
+function serviceSource(connector: string) {
+  const label = CONNECTOR_CATALOG[connector]?.label ?? mcpPreset(connector)?.label;
+  if (label) return { connector, label };
+  const url = connector.length <= 1000 && URL.canParse(connector) ? new URL(connector) : null;
+  if (!url || !["https:", "http:"].includes(url.protocol) || url.username || url.password) {
+    throw new ValidationError("Name a connector of the catalog, or a server's address");
+  }
+  return { connector: url.toString(), label: url.hostname };
+}
+
+/** The service a Connect card names (the catalog's name, else its server's host), read from the card itself. */
+async function connectCardSource(deps: NotificationDeps, orgId: string, messageId: string) {
+  const [row] = await deps.db
+    .select({ meta: schema.messages.meta, channelId: schema.messages.channelId })
+    .from(schema.messages)
+    .where(and(eq(schema.messages.orgId, orgId), eq(schema.messages.id, messageId)));
+  const card = row?.meta.actionCard as { kind?: unknown; params?: { connector?: unknown; url?: unknown } } | undefined;
+  if (!row || card?.kind !== "connect_app") throw new NotFoundError("Connect card not found");
+  const connector = typeof card.params?.connector === "string" ? card.params.connector : null;
+  const url = typeof card.params?.url === "string" ? card.params.url : null;
+  const label =
+    (connector && (CONNECTOR_CATALOG[connector]?.label ?? mcpPreset(connector)?.label)) || (url && hostOf(url));
+  return { label: label || "MCP" };
 }
 
 /** An agent joined a channel: whoever was asked to add it there is answered. */

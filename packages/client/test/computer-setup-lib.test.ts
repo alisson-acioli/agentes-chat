@@ -22,8 +22,11 @@ import {
   setupPending,
   setupPortrait,
   setupView,
+  specsValues,
   statusRestatesChip,
+  storageText,
   WORKSPACE_COMPUTER_KIND,
+  workspaceComputerOn,
 } from "../src/lib/computer";
 import { errorText, holdText, restrictionLine, supportLineOf } from "../src/lib/errors";
 import { canReduceAccess } from "../src/lib/machines";
@@ -50,6 +53,18 @@ const external = (patch: Partial<ComputerSetup> = {}): ComputerSetup => ({
 });
 
 describe("the workspace's own computer (ADR 0056 §10)", () => {
+  test("its storage reads in the reader's unit, a terabyte once the disk passes 1,024 GB", () => {
+    expect(storageText("en", 75)).toBe("75 GB");
+    expect(storageText("en", 1050)).toBe("1 TB");
+    expect(storageText("pt-BR", 1536)).toBe("1,5 TB");
+    expect(specsValues("en", { cpus: 6, memoryGb: 12, diskGb: 2048 })).toEqual({
+      cpus: 6,
+      memoryGb: 12,
+      diskGb: 2048,
+      storage: "2\u00a0TB",
+    });
+  });
+
   test("nothing to show where people connect their own computers, or before the answer", () => {
     expect(setupView(undefined)).toBeNull();
     expect(setupView({ ...external(), mode: "pair", state: null })).toBeNull();
@@ -195,6 +210,20 @@ describe("the workspace's own computer (ADR 0056 §10)", () => {
     expect(setupPending(at("waiting"))).toBe(true);
     expect(setupPending(at("ready"))).toBe(false);
     expect(setupPending(null)).toBe(false);
+  });
+
+  test("on now only once ready and online in the list; none of its own where people connect theirs", () => {
+    const at = (state: ComputerSetup["state"]) => setupView(external({ state }));
+    const listed = (online: boolean) => [
+      { kind: "connected" as const, online: true },
+      { kind: "managed" as const, online },
+    ];
+    expect(workspaceComputerOn(at("ready"), listed(true))).toBe(true);
+    expect(workspaceComputerOn(at("ready"), listed(false))).toBe(false);
+    expect(workspaceComputerOn(at("ready"), undefined)).toBe(false);
+    for (const state of ["waiting", "preparing", "problem", null] as const)
+      expect(workspaceComputerOn(at(state), listed(true))).toBe(false);
+    expect(workspaceComputerOn(setupView(external({ mode: "pair", state: null })), listed(true))).toBeNull();
   });
 
   test("beside its chip, its one-line status says nothing more while in line or before a step", () => {

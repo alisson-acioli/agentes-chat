@@ -1,43 +1,87 @@
-import { holdEvents, type PubSub } from "@agenteschat/adapters";
+import { createMemoryPubSub, holdEvents, type PubSub } from "@agenteschat/adapters";
 import { and, asc, type Database, desc, eq, gt, inArray, isNotNull, isNull, schema, sql } from "@agenteschat/db";
 import { isKnownProvider, PROVIDERS } from "@agenteschat/providers";
 import {
   type ActionRecord,
   type AgentActionTarget,
   actWithUndo,
+  catalogReceipt,
   publishMessageActions,
   UNDO_WINDOW_MS,
+  WORKSPACE_ACTION_KIND,
 } from "./agent-actions";
 import type { AgentDeletionDeps } from "./agent-deletion";
-import { agentsByHandle } from "./agents";
+import { type Agent, agentsByHandle, archiveAgent, getAgent, unarchiveAgent, updateAgent } from "./agents";
+import {
+  addApprovalRules,
+  coveringRules,
+  decidesAgentApprovals,
+  type RememberedKind,
+  rememberedKindOf,
+  removeApprovalRule,
+} from "./approval-rules";
+import type { ArtifactDeps } from "./artifacts";
 import { recordAudit } from "./audit";
+import type { CalendarDeps } from "./calendar";
 import { cancelRun } from "./cancel";
 import { deleteChannel } from "./channel-deletion";
 import { setChannelOverride } from "./channel-permissions";
+import { placeChannel } from "./channel-sectors";
 import {
   addChannelMember,
   archiveChannel,
-  listChannels,
+  channelNameIs,
   removeChannelMember,
   requireChannelAccess,
+  typedChannelName,
   unarchiveChannel,
 } from "./channels";
-import { findMember } from "./chat-tools";
+import type { CustomDeps } from "./connectors/custom";
 import { cardPlace, NO_PERSON_READS } from "./consultations";
-import { ownWords } from "./context/learn";
+import { askedActionLater, askedFor } from "./context/asked";
+import { ownReadsBlockOwnWords, ownWords } from "./context/learn";
+import type { ContextDeps } from "./context/summaries";
 import { continueRun } from "./continue-run";
 import { deleteCredential, listCredentials } from "./credentials";
+import { publishDelivery } from "./delivery";
+import { updateComputerDevice } from "./devices";
 import { personAgentDmKey } from "./dms";
 import { queueInvitationEmail } from "./email";
-import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from "./errors";
-import { publishChannelEvent, publishMessageCreated } from "./events";
+import { ConflictError, cardRefusal, ForbiddenError, NotFoundError, ValidationError } from "./errors";
+import { publishChannelEvent } from "./events";
 import { approveJoinRequest, denyJoinRequest } from "./invite-requests";
+import { stopKpiAction, trackKpiAction } from "./kpis";
+import { CHANNEL_ACTIONS } from "./lodi-actions/channels";
+import { CONNECTOR_ACTIONS } from "./lodi-actions/connectors";
+import { EMAIL_ACTIONS } from "./lodi-actions/email";
+import { KNOWLEDGE_ACTIONS } from "./lodi-actions/knowledge";
+import { ROUTINE_ACTIONS } from "./lodi-actions/routines";
+import {
+  type ActionRow,
+  AlreadySoError,
+  agentRef,
+  channelNamed,
+  type Input,
+  isEveryoneName,
+  list,
+  obj,
+  oneNamed,
+  personNamed,
+  roleNamed,
+  rolesNamed,
+  same,
+  sameSet,
+  str,
+} from "./lodi-actions/shared";
+import { WORKSPACE_ADMIN_ACTIONS } from "./lodi-actions/workspace";
+import type { MailDeps } from "./mail/accounts";
 import { isEmailAddress } from "./mail/text";
 import { getOrgSettings, updateChannel, updateOrgSettings } from "./management";
 import { AVAILABILITIES, type Availability, setMyStatus } from "./member-status";
-import { getMessage, insertMessage, messageView } from "./messages";
+import { getMessage } from "./messages";
 import { NOTICE_CATEGORIES, type NoticeCategory, noticePrefsView, setNoticePref } from "./notice-prefs";
 import { notify, resolveNotifications } from "./notifications";
+import { postOffer } from "./offer-cards";
 import {
   announceMembers,
   can,
@@ -61,7 +105,8 @@ import {
   ROLE_PERMISSIONS,
   type RolePermission,
 } from "./permissions";
-import { personBehindCall } from "./requester";
+import { place } from "./places";
+import { personBehindCall, relayedRefusal, relayedRequest } from "./requester";
 import { liveLodiSwitches } from "./right-hand-lane";
 import {
   createRole,
@@ -75,11 +120,19 @@ import {
   setRowHolders,
   updateRole,
 } from "./roles";
+import type { RoutineHookDeps } from "./routine-hooks";
+import type { RoutineDeps } from "./routines";
+import { deliverNoticeToRun } from "./run-resume";
 import { bodyCode } from "./run-tools";
-import { AgentHeldError, OrgDeletingError, OrgPausedError } from "./standing";
+import { AgentHeldError, AgentsPausedError, OrgDeletingError, OrgPausedError } from "./standing";
+import { CREATED_AGENT_ACTION, CREATED_TEAM_ACTION } from "./surfaces/config";
+import { undoTeam } from "./team-proposals";
 import { rankTools } from "./tools/directory";
-import { canonicalJson, type JsonSchema, validateJson } from "./tools/json-schema";
+import { type JsonSchema, validateJson } from "./tools/json-schema";
+import { APPROVALS_LEVELS, type ApprovalsLevel, approvalsLevelOf } from "./tools/run-policy";
 import type { ToolContext, ToolDefinition, ToolOutput } from "./tools/types";
+import { resumePlanWaits } from "./usage-pause";
+import { setWorkspaceApprovalsLevel, workspaceApprovalsLevel } from "./workspace-approvals";
 
 const {
   agentActions,
@@ -104,8 +157,6 @@ const {
  */
 
 export const WORKSPACE_ACTION_TOOL = "workspace_action";
-/** The receipt of every catalog action (`params.action` says which): Undo runs the entry's own inverse. */
-export const WORKSPACE_ACTION_KIND = "workspace.changed";
 /** Its card's `bodyCode` (`chat.body.action_workspace`). */
 export const WORKSPACE_ACTION_CARD = "action_workspace";
 /** At most this many changes at once in one turn: enough for a request, never a flood. */
@@ -125,6 +176,26 @@ export interface ActionDeps {
   mail?: AgentDeletionDeps["mail"];
   /** The agent doing it at once at the person's word (`actNow`): a task it stops names it, not the person. */
   byAgentId?: string;
+  /** The server's wiring some screens' calls need beyond the database (`serviceOf`): absent, those say so. */
+  services?: ActionServices;
+}
+
+/** What the server passes so an entry calls its screen's function with the same dependencies the route does. */
+export interface ActionServices {
+  /** Webhook routines' addresses and signing keys (`RoutineHookDeps`). */
+  hooks?: Omit<RoutineHookDeps, "db" | "pubsub">;
+  /** Routines' mail, connector and webhook wiring (`RoutineDeps`). */
+  routines?: Omit<RoutineDeps, "db" | "pubsub">;
+  /** Connections' keys and adapters (`CustomDeps`). */
+  connectors?: Omit<CustomDeps, "db" | "pubsub">;
+  /** Mailboxes' keys and adapters (`MailDeps`). */
+  mail?: Omit<MailDeps, "db">;
+  /** Drive's file store (`ArtifactDeps`). */
+  artifacts?: Omit<ArtifactDeps, "db" | "pubsub">;
+  /** The computers' hub, for what reaches a computer (a pause) when the call didn't bring one (`ActionDeps.hub`). */
+  hub?: ActionDeps["hub"];
+  /** The server's calls, for an event held as one or in an outside meeting (`CalendarDeps`). */
+  calls?: CalendarDeps["calls"];
 }
 
 export interface ServerLinks {
@@ -161,9 +232,6 @@ class CardChangedError extends ConflictError {
   }
 }
 
-type ActionRow = typeof agentActions.$inferSelect;
-type Input = Record<string, unknown>;
-
 export interface WorkspaceAction {
   id: string;
   /** What it does, for the model (English). */
@@ -175,15 +243,33 @@ export interface WorkspaceAction {
    * confirms (it can't be undone, or it is a safety switch).
    */
   mode: "now" | "card";
+  /** Its `op`s that are always a card (final ones: deleting, disconnecting), whatever `mode` says. */
+  cardOps?: readonly string[];
+  /** It changes how agents work for good (a safety switch, a routine): never from a relayed request (ADR 0250). */
+  standing?: true;
   /** The key its screen asks for, to say who may (the engine call checks again, with all its rules): null, anyone. */
   needs: Permission | null;
   /** It changes whoever runs it (their status…): on a card, only the person it was for applies it. */
   self?: true;
   /**
+   * Whether `input` makes something the rest of the request may name (a department to move into): made after the turn,
+   * the agent is woken to go on (`goOnWith`), since any call that named it before was refused.
+   */
+  makes?(input: Input): boolean;
+  /**
+   * What is there already in the place of what `input` makes, for the model (English): a name only one may have, taken
+   * since the agent asked. A card would only be refused, so the agent goes on with that one (`actOrOffer`).
+   */
+  there?(db: Database, orgId: string, input: Input): Promise<string | null>;
+  /**
    * Its card names everything it does (every address and role, the key), and only an app that says so may apply it:
    * one that doesn't know the action reads "a change in the workspace", so its click is refused (`knows`).
    */
   mustBeRead?: true;
+  /** Only a look: what it tells the model, as `person` sees it. Null: `input` asks for a change. */
+  look?(ctx: ToolContext, person: string, input: Input): Promise<string | null>;
+  /** Whether this workspace has what it changes; left out, it always does. Without it the action isn't offered. */
+  here?(orgId: string): boolean;
   /** Names read as ids for `person`, or why not (English). What a card keeps and its click runs. */
   resolve(
     ctx: ToolContext,
@@ -202,58 +288,11 @@ export interface WorkspaceAction {
   ): Promise<Record<string, unknown> | undefined>;
 }
 
-const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
-const list = (v: unknown) => (Array.isArray(v) ? v.map(str).filter(Boolean) : []);
-const obj = (v: unknown) => (v && typeof v === "object" ? (v as Record<string, unknown>) : {});
-const same = (a: unknown, b: unknown) => canonicalJson(a ?? null) === canonicalJson(b ?? null);
-const sameSet = (a: readonly string[], b: readonly string[]) => same([...a].sort(), [...b].sort());
-
-// ── Names ────────────────────────────────────────────────────────────────────
-
-const EVERYONE_NAMES = new Set(["everyone", "todos", "@everyone", "@todos"]);
-
-/** A role by name (`everyone` and its words too), or why not. */
-async function roleNamed(ctx: Pick<ToolContext, "db" | "orgId">, name: string) {
-  const rows = await ctx.db
-    .select({ id: orgRoles.id, name: orgRoles.name, kind: orgRoles.kind })
-    .from(orgRoles)
-    .where(eq(orgRoles.orgId, ctx.orgId));
-  const key = name.trim().toLowerCase();
-  const hit = EVERYONE_NAMES.has(key)
-    ? rows.find((r) => r.kind === "everyone")
-    : rows.find((r) => r.kind === "custom" && r.name.toLowerCase() === key);
-  return (
-    hit ??
-    `No role "${name}". Roles here: ${
-      rows
-        .filter((r) => r.kind === "custom")
-        .map((r) => r.name)
-        .join(", ") || "none but everyone"
-    }.`
-  );
-}
-
-/** One member by @handle, email or name, or why not. */
-async function personNamed(ctx: Pick<ToolContext, "db" | "orgId">, who: string) {
-  const found = await findMember(ctx, who);
-  if (found.length === 1 && found[0]) return found[0];
-  return found.length
-    ? `Several people match "${who}": ${found.map((m) => (m.handle ? `${m.name} (@${m.handle})` : m.name)).join(", ")}. Ask which one.`
-    : `No one called "${who}" in this workspace.`;
-}
-
-/** A channel the person sees, by name. */
-async function channelNamed(ctx: Pick<ToolContext, "db" | "orgId">, person: string, name: string) {
-  const wanted = name.trim().replace(/^#/, "").toLowerCase();
-  const channel = (await listChannels(ctx.db, person, ctx.orgId)).find((c) => c.name === wanted);
-  return channel ?? `They see no channel #${wanted}.`;
-}
-
 // ── Roles ────────────────────────────────────────────────────────────────────
 
 /** What each key lets a role's people do, for the model choosing them. */
 const KEY_WORDS =
-  "post: write in channels; create_channels; mention_everyone; manage_channels: rename, archive and arrange channels; talk_to_agents; assign_work: give agents long work; manage_routines: any agent's routines; approve_actions: decide agents' approvals (merges, deploys, emails); create_agents; manage_agents: change any agent; pair_computers; own_browsers, own_computers: their own agents' browser or computer; control_browsers, control_computers: every agent's; manage_connectors: connect apps; manage_credentials: AI keys; edit_wiki; upload_files; review_memory: agents' memory and instructions; invite_people; view_usage; view_audit; configure: the workspace's settings; manage_members: people's roles and removing people; manage_roles; manage_billing; administrator: all of them.";
+  "post: write in channels; create_channels; record_calls: record a call (everyone in it is told); bring_agents_out: send Lodi to a Google Meet or Teams meeting; mention_everyone; manage_channels: rename, archive and arrange channels; talk_to_agents: call agents by name in channels; dm_agents: write to agents in DMs (their right hand always); assign_work: give agents long work; manage_routines: the routines of agents they talk to; approve_actions: decide agents' approvals (merges, deploys, emails); create_agents; manage_agents: change the agents they talk to (owners and administrators: every agent); pair_computers; own_browsers, own_computers: their own agents' browser or computer; control_browsers, control_computers: every agent's; manage_connectors: connect apps; manage_credentials: AI keys; edit_wiki; upload_files; review_memory: agents' memory and instructions; invite_people; view_usage; view_audit; configure: the workspace's settings; manage_members: people's roles and removing people; manage_roles; manage_billing; administrator: all of them.";
 
 const KEYS = { type: "array", items: { enum: [...ROLE_PERMISSIONS] }, maxItems: ROLE_PERMISSIONS.length };
 
@@ -321,6 +360,7 @@ const createRoleAction: WorkspaceAction = {
   },
   mode: "now",
   needs: "manage_roles",
+  makes: () => true,
   async resolve(_ctx, _person, input) {
     return { input, words: { name: str(input.name) } };
   },
@@ -398,7 +438,7 @@ const updateRoleAction: WorkspaceAction = {
     const updated = await updateRole(deps.db, actorId, orgId, role.id, patch, deps);
     const before = roleSnapshot(role, fields);
     const after = roleSnapshot(updated, fields);
-    if (same(before, after)) throw new ValidationError(`${role.name} already is like that`);
+    if (same(before, after)) throw new AlreadySoError(`${role.name} already is like that`);
     return { target: roleTarget(updated), words: { name: updated.name }, before, after };
   },
   async revert(deps, actorId, a, direction, changedSince) {
@@ -473,7 +513,7 @@ const moveRoleAction: WorkspaceAction = {
     const at = rest.indexOf(str(input.anchorId));
     if (at < 0) throw new NotFoundError("Role not found");
     const after = [...rest.slice(0, input.above ? at : at + 1), role.id, ...rest.slice(input.above ? at : at + 1)];
-    if (same(before, after)) throw new ValidationError(`${role.name} is already there`);
+    if (same(before, after)) throw new AlreadySoError(`${role.name} is already there`);
     await reorderRoles(deps.db, actorId, orgId, after, deps);
     return { target: roleTarget(role), words: { name: role.name }, before: { order: before }, after: { order: after } };
   },
@@ -620,7 +660,7 @@ const permissionHoldersAction: WorkspaceAction = {
       { everyone: Number(input.everyone), roles: roles.map(({ id, level }) => ({ id, level })) },
       deps,
     );
-    if (same(before, after)) throw new ValidationError("It already is like that");
+    if (same(before, after)) throw new AlreadySoError("It already is like that");
     return {
       target: { type: "workspace", id: orgId },
       words: rowWords(row),
@@ -671,7 +711,7 @@ const setMemberRolesAction: WorkspaceAction = {
     const take = list(input.remove);
     const before = await memberRoleIds(deps.db, orgId, userId);
     const next = [...new Set([...before, ...add])].filter((id) => !take.includes(id));
-    if (sameSet(before, next)) throw new ValidationError(`${str(input.name)} already has those roles`);
+    if (sameSet(before, next)) throw new AlreadySoError(`${str(input.name)} already has those roles`);
     await setMemberRoles(deps.db, actorId, orgId, userId, next, deps);
     const names = await roleNames(deps.db, orgId, [...add, ...take]);
     const pick = (ids: string[]) => ids.map((id) => ({ name: names.get(id) ?? "" }));
@@ -775,6 +815,10 @@ const channelPermissionsAction: WorkspaceAction = {
     const allow = input.clear === true ? [] : list(input.allow);
     const deny = input.clear === true ? [] : list(input.deny);
     if (input.clear !== true && allow.length + deny.length === 0) return "Say what to allow or deny, or clear.";
+    if (allow.some((k) => deny.includes(k))) return "A permission is either allowed or denied, never both.";
+    const now = await overrideNow(ctx.db, channel.id, target);
+    if (same(now, { allow: [...allow].sort(), deny: [...deny].sort() }))
+      return `#${channel.name} already has that exception: nothing to change.`;
     return {
       input: { channelId: channel.id, channel: channel.name, target, allow, deny },
       words: { channel: channel.name, who: target.name },
@@ -785,7 +829,7 @@ const channelPermissionsAction: WorkspaceAction = {
     const target = obj(input.target) as { type: "role" | "person"; id: string; name: string };
     const before = await overrideNow(deps.db, channelId, target);
     const after = { allow: list(input.allow).sort(), deny: list(input.deny).sort() };
-    if (same(before, after)) throw new ValidationError("That channel already has that exception");
+    if (same(before, after)) throw new AlreadySoError("That channel already has that exception");
     await setChannelOverride(deps.db, actorId, orgId, channelId, { target, ...after }, deps);
     return {
       target: { type: "channel", id: channelId, title: str(input.channel) },
@@ -891,7 +935,7 @@ const notificationsAction: WorkspaceAction = {
       category: {
         enum: [...NOTICE_CATEGORIES],
         description:
-          "waiting: approvals and questions for them; replies: agents' answers; mentions: mentions and DMs; threads: threads they follow; tasks; routines: routines and missions; computers; reactions.",
+          "waiting: approvals and questions for them; waitingEmail: the email about approvals still waiting; replies: agents' answers; mentions: people's mentions and DMs; agentMentions: agents' mentions and DMs; agentCalls: whether agents may ring them, in a call, when something is urgent; threads: threads they follow; tasks; routines: routines and missions; computers; reactions.",
       },
       on: { type: "boolean" },
     },
@@ -908,7 +952,7 @@ const notificationsAction: WorkspaceAction = {
     const category = str(input.category) as NoticeCategory;
     const on = input.on === true;
     const before = (await noticePrefsView(deps.db, orgId, actorId)).categories.find((c) => c.id === category)?.on;
-    if (before === on) throw new ValidationError("Their notifications are already like that");
+    if (before === on) throw new AlreadySoError("Their notifications are already like that");
     await setNoticePref(deps.db, orgId, actorId, category, on);
     return {
       target: { type: "person", id: actorId },
@@ -966,7 +1010,7 @@ const timezoneAction: WorkspaceAction = {
   async run(deps, actorId, orgId, input) {
     const wanted = str(input.timezone) === "workspace" ? null : str(input.timezone);
     const before = await timezoneNow(deps.db, orgId, actorId);
-    if (before === wanted) throw new ValidationError("Their time zone already is that");
+    if (before === wanted) throw new AlreadySoError("Their time zone already is that");
     await updateMyProfile(deps.db, actorId, orgId, { timezone: wanted });
     await announceMembers(deps.pubsub, orgId);
     return {
@@ -1004,17 +1048,22 @@ const channelTarget = (c: Pick<ChannelRow, "id" | "name">): AgentActionTarget =>
   id: c.id,
   title: c.name,
 });
-/** With its roles' audience: made public, a private channel forgets them, and Undo gives them back. */
+/**
+ * With its roles' audience (made public, a private channel forgets them, and Undo gives them back), its responsible
+ * agent (ADR 0095) and whether its agents answer in threads (ADR 0214).
+ */
 const channelSnapshot = (c: ChannelRow) => ({
   name: c.name,
   topic: c.topic,
   visibility: c.visibility,
   audienceRoleIds: [...c.audienceRoleIds],
+  leadAgentId: c.leadAgentId,
+  replyInThreads: c.replyInThreads,
 });
 
 const updateChannelAction: WorkspaceAction = {
   id: "update_channel",
-  does: "Rename a channel, change its topic, or make it private (invite only) or public.",
+  does: "Rename a channel, change its topic, make it private (invite only) or public, limit a private one to roles, put it in a department (sector), choose the agent responsible for it, or have agents answer there in threads or in the channel.",
   input: {
     type: "object",
     properties: {
@@ -1022,6 +1071,24 @@ const updateChannelAction: WorkspaceAction = {
       name: { type: "string", minLength: 1, maxLength: 80, description: "Lower-case letters, digits, - or _." },
       topic: { type: "string", maxLength: 500 },
       private: { type: "boolean" },
+      responsible: {
+        type: "string",
+        maxLength: 64,
+        description:
+          'The @handle of an agent in the channel to make responsible for it: it answers what people say to the room for the team and takes the next step of work that ends there. One per channel. "" for none.',
+      },
+      reply_in_threads: {
+        type: "boolean",
+        description:
+          "true: agents called in its main timeline answer in the thread under that message; false: in the channel itself. Work already going stays where it is.",
+      },
+      audience_roles: {
+        type: "array",
+        items: { type: "string", minLength: 1, maxLength: 80 },
+        maxItems: 20,
+        description: "A private channel's roles: their people see it and join it. [] for none.",
+      },
+      sector: { type: "string", maxLength: 80, description: 'The department it is listed under; "" for none.' },
     },
     required: ["channel"],
     additionalProperties: false,
@@ -1031,15 +1098,53 @@ const updateChannelAction: WorkspaceAction = {
   async resolve(ctx, person, input) {
     const channel = await channelNamed(ctx, person, str(input.channel));
     if (typeof channel === "string") return channel;
-    if (input.name === undefined && input.topic === undefined && input.private === undefined)
-      return "Say what changes: its name, topic or whether it is private.";
-    const { channel: _, ...rest } = input;
-    return { input: { ...rest, channelId: channel.id }, words: { channel: channel.name } };
+    if (
+      input.name === undefined &&
+      input.topic === undefined &&
+      input.private === undefined &&
+      input.responsible === undefined &&
+      input.reply_in_threads === undefined &&
+      input.audience_roles === undefined &&
+      input.sector === undefined
+    )
+      return "Say what changes: its name, topic, whether it is private, its roles, its department, the agent responsible for it or whether agents answer in threads.";
+    const { channel: _, responsible, audience_roles, sector, ...rest } = input;
+    let more: Input = {};
+    if (Array.isArray(audience_roles)) {
+      const names = list(audience_roles);
+      if (names.some(isEveryoneName))
+        return "A private channel is limited to custom roles, never everyone: to open it to everyone, make it public (private: false).";
+      const roles = await rolesNamed(ctx, names);
+      if (typeof roles === "string") return roles;
+      more = { audienceRoleIds: roles.map((r) => r.id) };
+      // Limiting it to roles makes it private: the screen does the same.
+      if (roles.length > 0 && input.private === false)
+        return "Only a private channel is limited to roles: leave private out, or set it true.";
+      if (roles.length > 0 && channel.visibility === "public") rest.private = true;
+    }
+    if (typeof sector === "string") {
+      const groups = await ctx.db
+        .select({ id: schema.agentGroups.id, name: schema.agentGroups.name })
+        .from(schema.agentGroups)
+        .where(eq(schema.agentGroups.orgId, ctx.orgId));
+      const group = sector.trim() ? oneNamed(groups, sector, "department") : null;
+      if (typeof group === "string") return group;
+      more = { ...more, groupId: group?.id ?? null };
+    }
+    let lead: { leadAgentId?: string | null } = {};
+    if (typeof responsible === "string") {
+      const handle = responsible.trim();
+      const agent = handle ? (await agentsByHandle(ctx.db, ctx.orgId, [handle])).rows[0] : null;
+      if (handle && !agent) return `No agent ${handle.startsWith("@") ? handle : `@${handle}`} here.`;
+      lead = { leadAgentId: agent?.id ?? null };
+    }
+    return { input: { ...rest, ...lead, ...more, channelId: channel.id }, words: { channel: channel.name } };
   },
   async run(deps, actorId, orgId, input) {
     const row = await channelRow(deps.db, orgId, str(input.channelId));
     if (!row) throw new NotFoundError("Channel not found");
-    const before = channelSnapshot(row);
+    const sector = input.groupId !== undefined ? { groupId: (input.groupId as string | null) ?? null } : null;
+    const before = { ...channelSnapshot(row), ...(sector ? { groupId: row.groupId } : {}) };
     const updated = await updateChannel(
       deps.db,
       actorId,
@@ -1049,29 +1154,42 @@ const updateChannelAction: WorkspaceAction = {
         ...(str(input.name) ? { name: str(input.name).replace(/^#/, "") } : {}),
         ...(typeof input.topic === "string" ? { topic: input.topic } : {}),
         ...(typeof input.private === "boolean" ? { visibility: input.private ? "private" : "public" } : {}),
+        ...(input.leadAgentId !== undefined
+          ? { leadAgentId: typeof input.leadAgentId === "string" ? input.leadAgentId : null }
+          : {}),
+        ...(typeof input.reply_in_threads === "boolean" ? { replyInThreads: input.reply_in_threads } : {}),
+        ...(Array.isArray(input.audienceRoleIds) ? { audienceRoleIds: list(input.audienceRoleIds) } : {}),
       },
       deps,
     );
-    const after = channelSnapshot(updated);
-    if (same(before, after)) throw new ValidationError(`#${row.name} already is like that`);
+    if (sector && sector.groupId !== row.groupId) await placeChannel(deps.db, actorId, orgId, row.id, sector, deps);
+    const after = { ...channelSnapshot(updated), ...(sector ?? {}) };
+    if (same(before, after)) throw new AlreadySoError(`#${row.name} already is like that`);
     return { target: channelTarget(updated), words: { channel: updated.name }, before, after };
   },
   async revert(deps, actorId, a, direction, changedSince) {
     const [from, to] = direction === "undo" ? [obj(a.after), obj(a.before)] : [obj(a.before), obj(a.after)];
     const row = await channelRow(deps.db, a.orgId, a.targetId);
     if (!row || row.archivedAt) throw new NotFoundError("The channel is gone", "action.target_gone");
-    if (!same(channelSnapshot(row), from)) throw changedSince();
+    // Its department only when the change moved it (`groupId` on the receipt).
+    const moved = "groupId" in from;
+    if (!same({ ...channelSnapshot(row), ...(moved ? { groupId: row.groupId } : {}) }, from)) throw changedSince();
     const access = same([from.visibility, from.audienceRoleIds], [to.visibility, to.audienceRoleIds])
       ? {}
       : { visibility: to.visibility as "public" | "private", audienceRoleIds: list(to.audienceRoleIds) };
+    // Only when it changed: saving a lead checks it is still in the channel, and an archived one is kept, not saved.
+    const lead = same(from.leadAgentId, to.leadAgentId) ? {} : { leadAgentId: str(to.leadAgentId) || null };
+    const threads = from.replyInThreads === to.replyInThreads ? {} : { replyInThreads: to.replyInThreads === true };
     await updateChannel(
       deps.db,
       actorId,
       a.orgId,
       row.id,
-      { name: str(to.name), topic: String(to.topic ?? ""), ...access },
+      { name: str(to.name), topic: String(to.topic ?? ""), ...access, ...lead, ...threads },
       deps,
     );
+    if (moved && from.groupId !== to.groupId)
+      await placeChannel(deps.db, actorId, a.orgId, row.id, { groupId: (to.groupId as string | null) ?? null }, deps);
     return undefined;
   },
 };
@@ -1112,7 +1230,7 @@ const archiveChannelAction: WorkspaceAction = {
   mode: "now",
   needs: "manage_channels",
   async resolve(ctx, person, input) {
-    const name = str(input.channel).replace(/^#/, "").toLowerCase();
+    const name = typedChannelName(str(input.channel));
     if (input.back === true) {
       const [row] = await ctx.db
         .select({
@@ -1126,7 +1244,7 @@ const archiveChannelAction: WorkspaceAction = {
           and(
             eq(channels.orgId, ctx.orgId),
             eq(channels.kind, "channel"),
-            eq(channels.name, name),
+            channelNameIs(name),
             isNotNull(channels.archivedAt),
             isNull(channels.deletedAt),
           ),
@@ -1212,7 +1330,7 @@ const channelPeopleAction: WorkspaceAction = {
     const people = (v: unknown) => (Array.isArray(v) ? (v as { userId: string; name: string }[]) : []);
     const add = people(input.add).filter((p) => !seated.has(p.userId));
     const take = people(input.remove).filter((p) => seated.has(p.userId));
-    if (add.length + take.length === 0) throw new ValidationError(`#${str(input.channel)} already has them like that`);
+    if (add.length + take.length === 0) throw new AlreadySoError(`#${str(input.channel)} already has them like that`);
     for (const p of add) await addChannelMember(deps.db, actorId, orgId, channelId, { userId: p.userId }, deps);
     for (const p of take) await removeChannelMember(deps.db, actorId, orgId, channelId, { userId: p.userId }, deps);
     return {
@@ -1352,7 +1470,7 @@ const invitationRolesAction: WorkspaceAction = {
     const take = list(input.remove);
     const before = await invitationRoles(deps.db, row.id);
     const next = [...new Set([...before, ...add])].filter((id) => !take.includes(id));
-    if (sameSet(before, next)) throw new ValidationError(`The invitation of ${row.email} already gives those roles`);
+    if (sameSet(before, next)) throw new AlreadySoError(`The invitation of ${row.email} already gives those roles`);
     await updateInvitation(deps.db, actorId, orgId, row.id, { roleIds: next });
     const names = await roleNames(deps.db, orgId, [...add, ...take]);
     const pick = (ids: string[]) => ids.map((id) => ({ name: names.get(id) ?? "" }));
@@ -1382,7 +1500,7 @@ const resendInvitationAction: WorkspaceAction = {
     if (!deps.server) throw new Error("Sending an invitation needs the server's address");
     await requirePermission(deps.db, actorId, orgId, "invite_people");
     const row = await pendingInvitation(deps.db, orgId, str(input.email));
-    const { invitation, token } = await resendInvitation(
+    const { invitation, token, unsuppress } = await resendInvitation(
       deps.db,
       actorId,
       orgId,
@@ -1398,6 +1516,7 @@ const resendInvitationAction: WorkspaceAction = {
       url: `${deps.server.publicUrl.replace(/\/$/, "")}/invite/${token}`,
       inviterId: actorId,
       ...(deps.server.secret ? { secret: deps.server.secret } : {}),
+      unsuppress,
     });
     return {
       target: { type: "person", id: invitation.id, title: invitation.email },
@@ -1503,7 +1622,7 @@ async function knownAddresses(db: Database, orgId: string, emails: string[]) {
 
 const invitePeopleAction: WorkspaceAction = {
   id: INVITE_ACTION,
-  does: "Invite people to the workspace by email, each with the roles named (none: plain members). Always a card that lists every address and role: nobody is invited until someone who may invite sends it from there.",
+  does: "Invite people to the workspace by email, each with the roles named (none: plain members). Always a card that lists every address and role: nobody is invited until someone who may invite sends it from there. On an outside chat, where no card shows, offer_invites sends them at once when the person asked in their own words.",
   input: {
     type: "object",
     properties: {
@@ -1523,7 +1642,8 @@ const invitePeopleAction: WorkspaceAction = {
     required: ["emails"],
     additionalProperties: false,
   },
-  // Invitations go out by email and people get in: always a card someone reads and sends.
+  // Invitations go out by email and people get in: always a card someone reads and sends. An outside chat's turn,
+  // where no card shows, sends them at once on the person's own words instead (`offer_invites`, with Undo).
   mode: "card",
   needs: "invite_people",
   mustBeRead: true,
@@ -1606,8 +1726,30 @@ const invitePeopleAction: WorkspaceAction = {
       },
       // Open invitations are for who may invite: the conversation's other readers never learn an address holds one.
       own: { already_invited: left("already_invited") },
+      after: { invitationIds: invited.map((r) => r.invitationId) },
+      // Sent from its card, it stays sent. Made at once on an outside chat (`actNow` with `undo`), Undo cancels them.
       final: true,
     };
+  },
+  async revert(deps, actorId, a, direction, changedSince) {
+    // The emails went out: Undo cancels the links, and inviting again is a new invitation, never a Redo.
+    if (direction === "redo") throw new ConflictError("Invite them again instead", "action.not_undoable");
+    const ids = list(obj(a.after).invitationIds);
+    const open = ids.length
+      ? await deps.db
+          .select({ id: organizationInvitations.id })
+          .from(organizationInvitations)
+          .where(
+            and(
+              eq(organizationInvitations.orgId, a.orgId),
+              inArray(organizationInvitations.id, ids),
+              isNull(organizationInvitations.acceptedAt),
+            ),
+          )
+      : [];
+    if (open.length === 0) throw changedSince();
+    for (const row of open) await revokeInvitation(deps.db, actorId, a.orgId, row.id);
+    return undefined;
   },
 };
 
@@ -1638,7 +1780,7 @@ const removeAiKeyAction: WorkspaceAction = {
   async resolve(ctx, person, input) {
     // A key's name is for who manages keys: nobody else gets a card that names one.
     if (!can(await getMembership(ctx.db, person, ctx.orgId), "manage_credentials"))
-      return "Nothing was posted: their roles don't let them manage AI keys. Tell them someone who may removes it in Settings › AI and usage.";
+      return `Nothing was posted: their roles don't let them manage AI keys. Tell them someone who may removes it in ${place("ai")}.`;
     const [here] = await ctx.db
       .select({ dmKey: channels.dmKey })
       .from(channels)
@@ -1692,8 +1834,6 @@ const removeAiKeyAction: WorkspaceAction = {
 // ── Work ─────────────────────────────────────────────────────────────────────
 
 const LIVE = ["queued", "running", "waiting_approval", "waiting_input"] as const;
-
-const agentRef = { type: "string", minLength: 1, maxLength: 64, description: "Its @handle." } as const;
 
 /** An agent by handle, never the right hand itself (stopping it would stop this very turn). */
 async function workerNamed(ctx: ToolContext, handle: string) {
@@ -1760,7 +1900,7 @@ const stopWorkAction: WorkspaceAction = {
 
 const continueWorkAction: WorkspaceAction = {
   id: "continue_work",
-  does: "Let an agent go on with work it stopped: stopped by a person, at its step limit, or cut off by its AI.",
+  does: "Let an agent go on with work it stopped: stopped by a person, cut off by its AI, or waiting for its plan's limit (it asks the plan again now).",
   input: { type: "object", properties: { agent: agentRef }, required: ["agent"], additionalProperties: false },
   mode: "now",
   needs: null,
@@ -1770,6 +1910,18 @@ const continueWorkAction: WorkspaceAction = {
     return { input: { agentId: agent.id, name: agent.name }, words: { agent: agent.name } };
   },
   async run(deps, actorId, orgId, input) {
+    const resumed = {
+      target: { type: "agent", id: str(input.agentId), title: str(input.name) },
+      words: { agent: str(input.name) },
+      final: true,
+    } as const;
+    let refused: unknown = null;
+    try {
+      if ((await resumePlanWaits(deps, actorId, orgId, str(input.agentId))) > 0) return resumed;
+    } catch (error) {
+      if (!(error instanceof ForbiddenError)) throw error;
+      refused = error;
+    }
     // Its newest stopped run in a conversation the person reads: an ordinary answer since is no reason to give up.
     const ended = await deps.db
       .select({ id: agentRuns.id, channelId: agentRuns.channelId })
@@ -1783,17 +1935,12 @@ const continueWorkAction: WorkspaceAction = {
       )
       .orderBy(desc(agentRuns.updatedAt))
       .limit(20);
-    let refused: unknown = null;
     for (const r of ended) {
       // Someone else's conversation isn't theirs to wake, nor to learn of.
       if (!(await requireChannelAccess(deps.db, actorId, orgId, r.channelId).catch(() => null))) continue;
       try {
         await continueRun(deps, actorId, orgId, r.id);
-        return {
-          target: { type: "agent", id: str(input.agentId), title: str(input.name) },
-          words: { agent: str(input.name) },
-          final: true,
-        };
+        return resumed;
       } catch (error) {
         if (error instanceof ForbiddenError) refused ??= error;
         else if (!(error instanceof ConflictError && error.code === "run.not_continuable")) throw error;
@@ -1864,7 +2011,7 @@ const updateWorkspaceAction: WorkspaceAction = {
     const pick = (o: Record<string, unknown>) => Object.fromEntries(fields.map((f) => [f, o[f]]));
     const before = pick(now as unknown as Record<string, unknown>);
     const after = pick(updated as unknown as Record<string, unknown>);
-    if (same(before, after)) throw new ValidationError("The workspace already is like that");
+    if (same(before, after)) throw new AlreadySoError("The workspace already is like that");
     return {
       target: { type: "workspace", id: orgId, title: updated.name },
       words: { name: updated.name },
@@ -1885,15 +2032,15 @@ const actionCheckAction: WorkspaceAction = {
   id: "set_action_check",
   does: "Turn the action check on or off: agents look at what the team already did before an outside action.",
   input: { type: "object", properties: { on: { type: "boolean" } }, required: ["on"], additionalProperties: false },
-  // A safety switch: always a card someone confirms.
-  mode: "card",
+  mode: "now",
+  standing: true,
   needs: "configure",
   async resolve(_ctx, _person, input) {
     return { input, words: { variant: input.on === true ? "on" : "off" } };
   },
   async run(deps, actorId, orgId, input) {
     const now = await getOrgSettings(deps.db, actorId, orgId);
-    if (now.actionCheck === (input.on === true)) throw new ValidationError("It already is like that");
+    if (now.actionCheck === (input.on === true)) throw new AlreadySoError("It already is like that");
     await updateOrgSettings(deps.db, actorId, orgId, { actionCheck: input.on === true });
     return {
       target: { type: "workspace", id: orgId, title: now.name },
@@ -1906,6 +2053,468 @@ const actionCheckAction: WorkspaceAction = {
     const [from, to] = direction === "undo" ? [obj(a.after), obj(a.before)] : [obj(a.before), obj(a.after)];
     if ((await getOrgSettings(deps.db, actorId, a.orgId)).actionCheck !== from.actionCheck) throw changedSince();
     await updateOrgSettings(deps.db, actorId, a.orgId, { actionCheck: to.actionCheck === true });
+    return undefined;
+  },
+};
+
+// ── Computers ────────────────────────────────────────────────────────────────
+
+type HelpUse = "first" | "help" | "off";
+const HELP_USES: readonly HelpUse[] = ["first", "help", "off"];
+const helpUseOf = (m: { spillOwn: boolean; spillFirst: boolean }): HelpUse =>
+  m.spillFirst ? "first" : m.spillOwn ? "help" : "off";
+const helpSpill = (use: HelpUse) => ({ own: use !== "off", first: use === "first" });
+/** Its sentence: `set_computer_help` (help), `_first` or `_off`. */
+const helpWords = (computer: string, use: HelpUse): Record<string, string> =>
+  use === "help" ? { computer } : { computer, variant: use };
+
+/** The computers this person connected that can help their agents: never the workspace's own, nor a server install. */
+async function ownHelpComputers(db: Database, orgId: string, person: string) {
+  const rows = await db
+    .select({
+      id: schema.machines.id,
+      name: schema.machines.name,
+      spillOwn: schema.machines.spillOwn,
+      spillFirst: schema.machines.spillFirst,
+      mode: sql<string | null>`${schema.machines.executors}->>'mode'`,
+    })
+    .from(schema.machines)
+    .where(
+      and(
+        eq(schema.machines.orgId, orgId),
+        eq(schema.machines.pairedByUserId, person),
+        eq(schema.machines.kind, "connected"),
+        isNull(schema.machines.deletedAt),
+      ),
+    );
+  return rows.filter((r) => r.mode !== "system");
+}
+
+const computerHelpAction: WorkspaceAction = {
+  id: "set_computer_help",
+  does: "How one of their own computers helps their agents. first: their agents' asks, routines and long work start there whenever it is free (a reply to a person still starts on the agent's own computer, unless that one is full or away). help: only when the agent's own computer is full or away. off: never. Runs there use their own AI sign-in on that computer, and missions, code sessions and agents with repositories stay on the agent's own computer. Use it when work waits in line on the team's computer and they have a computer of their own.",
+  input: {
+    type: "object",
+    properties: {
+      computer: {
+        type: "string",
+        minLength: 1,
+        maxLength: 120,
+        description: "Its name, as the app's list of devices shows it. Leave it out when they have one computer.",
+      },
+      use: { enum: [...HELP_USES] },
+    },
+    required: ["use"],
+    additionalProperties: false,
+  },
+  mode: "now",
+  needs: null,
+  self: true,
+  async resolve(ctx, person, input) {
+    const mine = await ownHelpComputers(ctx.db, ctx.orgId, person);
+    const name = str(input.computer).toLowerCase();
+    const hit = name ? mine.filter((m) => m.name.toLowerCase() === name) : mine;
+    if (mine.length === 0)
+      return `They have no computer of their own connected here that can help: they connect one in ${place("devices")}.`;
+    if (hit.length !== 1 || !hit[0])
+      return `${name ? `No computer of theirs is called "${str(input.computer)}"` : "They have several computers"}. Theirs: ${mine.map((m) => m.name).join(", ")}. Ask which one.`;
+    const use = HELP_USES.find((u) => u === input.use) ?? "help";
+    return { input: { machineId: hit[0].id, use }, words: helpWords(hit[0].name, use) };
+  },
+  async run(deps, actorId, orgId, input) {
+    const machineId = str(input.machineId);
+    const use = HELP_USES.find((u) => u === input.use) ?? "help";
+    const now = (await ownHelpComputers(deps.db, orgId, actorId)).find((m) => m.id === machineId);
+    if (!now) throw new NotFoundError("That computer isn't theirs anymore", "device.not_found");
+    if (helpUseOf(now) === use) throw new AlreadySoError("It already is like that");
+    await updateComputerDevice({ db: deps.db, pubsub: deps.pubsub }, actorId, orgId, machineId, {
+      spill: helpSpill(use),
+    });
+    return {
+      target: { type: "person", id: actorId },
+      words: helpWords(now.name, use),
+      before: { machineId, use: helpUseOf(now) },
+      after: { machineId, use },
+    };
+  },
+  async revert(deps, actorId, a, direction, changedSince) {
+    const [from, to] = direction === "undo" ? [obj(a.after), obj(a.before)] : [obj(a.before), obj(a.after)];
+    if (actorId !== a.targetId) throw new ForbiddenError("Only its owner changes how it helps", "action.not_allowed");
+    const now = (await ownHelpComputers(deps.db, a.orgId, actorId)).find((m) => m.id === from.machineId);
+    if (!now || helpUseOf(now) !== from.use) throw changedSince();
+    const use = HELP_USES.find((u) => u === to.use) ?? "help";
+    await updateComputerDevice({ db: deps.db, pubsub: deps.pubsub }, actorId, a.orgId, now.id, {
+      spill: helpSpill(use),
+    });
+    return undefined;
+  },
+};
+
+// ── Approvals ────────────────────────────────────────────────────────────────
+
+const LEVELS_SAID =
+  "always: asks before any change, here, on its computer or in an app. risky: asks before deleting, sending or paying. never (where a new workspace starts): asks nothing, merge, deploy and payments included; still, in a run that text from outside the team started (a call to a routine's webhook, an app's message), code on its computer and changes in connected apps beyond the routine's own actions are refused, unless the routine's creator marked its webhook as coming from the team's own systems (\"Vem de um sistema nosso\").";
+
+/**
+ * When agents ask comes from the person's own words alone (ADR 0250): never from text the run read, a colleague's
+ * message or a relayed one, which could make every agent act unasked. The conversation before their message doesn't
+ * count (`ownWords` with `conversation: false`): the card waits for their click. Null when it may be proposed.
+ */
+async function levelRefusal(ctx: ToolContext, person: string) {
+  if (await relayedRequest(ctx)) return relayedRefusal().content;
+  if ((await ownWords(ctx, false)) === person) return null;
+  return (await ownReadsBlockOwnWords(ctx))
+    ? "Nothing was proposed: when agents ask before acting changes only on the person's own message, and this run read content from outside or others' words before it. Their next message works when you offer it before reading anything: tell them so in one line."
+    : "Nothing was proposed: when agents ask before acting changes only on a message the person typed here themselves, with nobody else's words in this run. Don't promise it works next time: tell them in one line that they change it themselves, on your page under Aprovações, or with \"Mudar quando perguntar\" in a waiting approval card's ⋯ menu.";
+}
+
+/** The agents with a level of their own, as Undo of "every agent" puts them back. */
+const ownLevels = (db: Database, orgId: string) =>
+  db
+    .select({ id: schema.agents.id, level: schema.agents.approvalsLevel })
+    .from(schema.agents)
+    .where(
+      and(eq(schema.agents.orgId, orgId), eq(schema.agents.approvalsLevelOwn, true), isNull(schema.agents.deletedAt)),
+    );
+
+const workspaceApprovalsAction: WorkspaceAction = {
+  id: "set_approvals_level",
+  does: `When the workspace's agents ask a person before acting, for every agent that follows the workspace; every_agent also clears each agent's own choice. ${LEVELS_SAID} Use it when a person says so for the team ("just approve everything from now on", "pode aprovar tudo daqui pra frente", "always ask me first").`,
+  input: {
+    type: "object",
+    properties: {
+      level: { enum: [...APPROVALS_LEVELS] },
+      every_agent: { type: "boolean", description: "True only when they said every agent, their own choices too." },
+    },
+    required: ["level"],
+    additionalProperties: false,
+  },
+  // At once only on the person's own words (`levelRefusal`): never from text the run read or someone else wrote.
+  mode: "now",
+  needs: "administrator",
+  async resolve(ctx, person, input) {
+    const why = await levelRefusal(ctx, person);
+    if (why) return why;
+    const every = input.every_agent === true;
+    return {
+      input: { level: str(input.level), every },
+      words: { level: str(input.level), ...(every ? { variant: "every" } : {}) },
+    };
+  },
+  async run(deps, actorId, orgId, input) {
+    const level = APPROVALS_LEVELS.find((l) => l === input.level);
+    if (!level) throw new ValidationError(`level must be one of: ${APPROVALS_LEVELS.join(", ")}`);
+    const every = input.every === true;
+    const now = await workspaceApprovalsLevel(deps.db, orgId);
+    const own = every ? await ownLevels(deps.db, orgId) : [];
+    if (now === level && own.length === 0) throw new AlreadySoError("The workspace already is like that");
+    await setWorkspaceApprovalsLevel(deps.db, actorId, orgId, level, { everyAgent: every, pubsub: deps.pubsub });
+    const [org] = await deps.db
+      .select({ name: schema.organizations.name })
+      .from(schema.organizations)
+      .where(eq(schema.organizations.id, orgId));
+    return {
+      target: { type: "workspace", id: orgId, title: org?.name ?? "" },
+      words: { level, ...(every ? { variant: "every" } : {}) },
+      before: { level: now, own },
+      after: { level, every },
+    };
+  },
+  async revert(deps, actorId, a, direction, changedSince) {
+    const before = obj(a.before);
+    const after = obj(a.after);
+    const from = (direction === "undo" ? after : before).level;
+    if ((await workspaceApprovalsLevel(deps.db, a.orgId)) !== from) throw changedSince();
+    if (direction === "redo") {
+      await setWorkspaceApprovalsLevel(deps.db, actorId, a.orgId, after.level as ApprovalsLevel, {
+        everyAgent: after.every === true,
+        pubsub: deps.pubsub,
+      });
+      return undefined;
+    }
+    await setWorkspaceApprovalsLevel(deps.db, actorId, a.orgId, before.level as ApprovalsLevel, {
+      pubsub: deps.pubsub,
+    });
+    const own = (Array.isArray(before.own) ? before.own : []) as { id: string; level: ApprovalsLevel }[];
+    for (const o of own)
+      await updateAgent(deps.db, actorId, a.orgId, o.id, { approvalsLevel: o.level }, { pubsub: deps.pubsub });
+    return undefined;
+  },
+};
+
+/** An agent's own level, null while it follows the workspace's. */
+const agentLevel = (agent: { approvalsLevel: ApprovalsLevel; approvalsLevelOwn: boolean }) =>
+  agent.approvalsLevelOwn ? agent.approvalsLevel : null;
+
+/** Its sentence: `set_agent_approvals_level` with the level, or `_workspace` (null: it follows the workspace). */
+const agentLevelWords = (agent: string, level: string | null): Record<string, string> =>
+  level ? { agent, level } : { agent, variant: "workspace" };
+
+const agentApprovalsAction: WorkspaceAction = {
+  id: "set_agent_approvals_level",
+  does: `When one agent asks a person before acting (Aprovações on its page): its own choice, or "workspace" to follow the workspace's again. ${LEVELS_SAID} Use it when a person says so for one agent, you included ("you can approve everything from now on", "pode aprovar tudo daqui pra frente").`,
+  input: {
+    type: "object",
+    properties: { agent: agentRef, level: { enum: [...APPROVALS_LEVELS, "workspace"] } },
+    required: ["agent", "level"],
+    additionalProperties: false,
+  },
+  mode: "now",
+  needs: "manage_agents",
+  async resolve(ctx, person, input) {
+    const handle = str(input.agent);
+    const agent = (await agentsByHandle(ctx.db, ctx.orgId, [handle])).rows[0];
+    if (!agent) return `No agent ${handle.startsWith("@") ? handle : `@${handle}`} here.`;
+    const why = await levelRefusal(ctx, person);
+    if (why) return why;
+    const level = str(input.level);
+    return {
+      input: { agentId: agent.id, level: level === "workspace" ? null : level },
+      words: agentLevelWords(agent.name, level === "workspace" ? null : level),
+    };
+  },
+  async run(deps, actorId, orgId, input) {
+    const agent = await getAgent(deps.db, orgId, str(input.agentId));
+    if (!agent) throw new NotFoundError("The agent is gone", "action.target_gone");
+    const level = APPROVALS_LEVELS.find((l) => l === input.level) ?? null;
+    const before = agentLevel(agent);
+    if (before === level) throw new AlreadySoError(`${agent.name} already is like that`);
+    await updateAgent(deps.db, actorId, orgId, agent.id, { approvalsLevel: level }, { pubsub: deps.pubsub });
+    return {
+      target: { type: "agent", id: agent.id, title: agent.name },
+      words: agentLevelWords(agent.name, level),
+      before: { level: before },
+      after: { level },
+    };
+  },
+  async revert(deps, actorId, a, direction, changedSince) {
+    const [from, to] = direction === "undo" ? [obj(a.after), obj(a.before)] : [obj(a.before), obj(a.after)];
+    const agent = await getAgent(deps.db, a.orgId, a.targetId);
+    if (!agent || agentLevel(agent) !== (from.level ?? null)) throw changedSince();
+    await updateAgent(
+      deps.db,
+      actorId,
+      a.orgId,
+      agent.id,
+      { approvalsLevel: (to.level ?? null) as ApprovalsLevel | null },
+      { pubsub: deps.pubsub },
+    );
+    return undefined;
+  },
+};
+
+/** What "Aprovar sempre" keeps, as a card's sentence reads it: the kind's tool and its actions, one a line. */
+const alwaysWords = (agent: string, kind: RememberedKind): Record<string, string> => ({
+  agent,
+  tool: kind.tool,
+  actions: kind.actions.join("\n"),
+});
+
+/** Who may keep an "Aprovar sempre" rule, and only at the level that keeps one, as its approval card's button. */
+async function mayKeepRule(db: Database, orgId: string, actorId: string, agent: Agent) {
+  if (agent.approvalsLevel !== "risky")
+    throw new ValidationError(`${agent.name} keeps no "Aprovar sempre" at its approvals level`);
+  if (!(await decidesAgentApprovals(db, orgId, actorId, agent)))
+    throw new ForbiddenError("Only the agent's owner or an admin can change this", "action_card.not_allowed");
+}
+
+/**
+ * "Aprovar sempre" offered from the conversation (docs/adr/0015), for a person who tells an agent to stop asking: the
+ * same rule its approval card's button keeps, the kind the gateway offered on that tool's latest card
+ * (`rememberKinds`), applied by whoever may decide the agent's approvals. Memory never changes approvals, so this card
+ * is the agent's honest answer. Only at "Só o arriscado": "Sempre perguntar" and "Nunca perguntar" are absolute and
+ * keep no rule.
+ */
+const approveAlwaysAction: WorkspaceAction = {
+  id: "approve_always",
+  does: 'Approve one tool of an agent for good, the "Aprovar sempre" of its approval card: its next calls of that kind run without a card. Use it when a person says an agent should stop asking before one action ("não precisa pedir aprovação pra mandar").',
+  input: {
+    type: "object",
+    properties: {
+      agent: agentRef,
+      tool: { type: "string", minLength: 1, maxLength: 200, description: "The tool's name, as its calls use it." },
+    },
+    required: ["agent", "tool"],
+    additionalProperties: false,
+  },
+  mode: "now",
+  needs: "approve_actions",
+  // What the level and the tool's cards allow comes first: it is the answer whoever asks, and a refusal on whose words
+  // they were would hide it.
+  async resolve(ctx, person, input) {
+    const handle = str(input.agent);
+    const agent = (await agentsByHandle(ctx.db, ctx.orgId, [handle])).rows[0];
+    if (!agent) return `No agent ${handle.startsWith("@") ? handle : `@${handle}`} here.`;
+    const full = await getAgent(ctx.db, ctx.orgId, agent.id);
+    if (full?.approvalsLevel === "always")
+      return `${agent.name} is set to always ask, where nothing is approved for good. Offer approvals: "risky" first (its own card); once applied, this card works.`;
+    if (full?.approvalsLevel === "never") return `${agent.name} is set to never ask: no tool waits for approval.`;
+    const tool = str(input.tool);
+    const asked = await ctx.db
+      .select({
+        connectionId: schema.approvals.connectionId,
+        approveAlways: schema.approvals.approveAlways,
+        approvers: schema.approvals.approvers,
+      })
+      .from(schema.approvals)
+      .where(
+        and(
+          eq(schema.approvals.orgId, ctx.orgId),
+          eq(schema.approvals.agentId, agent.id),
+          eq(schema.approvals.tool, tool),
+          isNotNull(schema.approvals.approveAlways),
+        ),
+      )
+      .orderBy(desc(schema.approvals.createdAt))
+      .limit(20);
+    // "Sempre nesta rotina" keeps a routine's own actions, never a rule of the agent.
+    const latest = asked
+      .map((a) => ({ ...a, kind: rememberedKindOf(a.approveAlways) }))
+      .find((a) => a.kind && !a.kind.routineId);
+    if (!latest?.kind)
+      return `No approval card of ${tool} offered "Aprovar sempre" yet: a mailbox's sends, the tools whose job is asking and a call in a run that text from outside the team started (a call to a routine's webhook, an app's message) never do. When it asks next in a run a person or you started, its card's ⋯ menu has "Aprovar sempre": tell the person to use it there.`;
+    // A card that names who decides (a person's own connection) is kept for good by them alone, on its own button
+    // (`decideApproval`): an owner's or admin's rule would take their say away on every later call.
+    if (latest.approvers)
+      return `${tool}'s approval card is decided by ${latest.approvers.label || "the person it names"} alone: only they keep it for good, with "Aprovar sempre" in that card's ⋯ menu. Tell the person so.`;
+    const why = await levelRefusal(ctx, person);
+    if (why) return why;
+    return {
+      input: { agentId: agent.id, connectionId: latest.connectionId, kind: latest.kind },
+      words: alwaysWords(agent.name, latest.kind),
+    };
+  },
+  async run(deps, actorId, orgId, input) {
+    const agent = await getAgent(deps.db, orgId, str(input.agentId));
+    if (!agent) throw new NotFoundError("The agent is gone", "action.target_gone");
+    const kind = rememberedKindOf(input.kind);
+    if (!kind) throw new ValidationError("Nothing to approve for good");
+    await mayKeepRule(deps.db, orgId, actorId, agent);
+    const at = {
+      orgId,
+      agentId: agent.id,
+      connectionId: typeof input.connectionId === "string" ? input.connectionId : null,
+    };
+    if (await coveringRules(deps.db, at, kind))
+      throw new AlreadySoError(`${agent.name} already does this without asking`);
+    const ruleIds = await addApprovalRules(deps.db, at, kind, actorId);
+    return {
+      target: { type: "agent", id: agent.id, title: agent.name },
+      words: alwaysWords(agent.name, kind),
+      before: null,
+      after: { ...at, kind, ruleIds },
+    };
+  },
+  async revert(deps, actorId, a, direction, changedSince) {
+    const after = obj(a.after);
+    if (direction === "redo") {
+      const kind = rememberedKindOf(after.kind);
+      const agent = await getAgent(deps.db, a.orgId, a.targetId ?? "");
+      if (!kind || !agent) throw changedSince();
+      // Redo is open to whoever may undo (a manager, the applier after a handover): it keeps a rule only as Apply would.
+      await mayKeepRule(deps.db, a.orgId, actorId, agent);
+      const at = { orgId: a.orgId, agentId: a.targetId, connectionId: (after.connectionId as string | null) ?? null };
+      return { ruleIds: await addApprovalRules(deps.db, at, kind, actorId) };
+    }
+    const kept = obj(a.state).ruleIds ?? after.ruleIds;
+    for (const id of list(kept)) {
+      await removeApprovalRule(deps.db, actorId, a.orgId, a.targetId, id).catch((error: unknown) => {
+        throw error instanceof NotFoundError ? changedSince() : error;
+      });
+    }
+    return { ruleIds: [] };
+  },
+};
+
+/** An agent's "Aprovar sempre" rules of one tool, as `removeApprovalRule` takes them off and Undo puts them back. */
+const rulesOf = (db: Database, orgId: string, agentId: string, tool: string) =>
+  db
+    .select({
+      id: schema.approvalRules.id,
+      connectionId: schema.approvalRules.connectionId,
+      action: schema.approvalRules.action,
+    })
+    .from(schema.approvalRules)
+    .where(
+      and(
+        eq(schema.approvalRules.orgId, orgId),
+        eq(schema.approvalRules.agentId, agentId),
+        eq(schema.approvalRules.tool, tool),
+      ),
+    );
+
+/** The words of a tool's rules, as `approve_always` words them: the tool, and its actions one a line (none: itself). */
+const rulesWords = (agent: string, tool: string, rules: { action: string }[]): Record<string, string> => ({
+  agent,
+  tool,
+  actions: [...new Set(rules.map((r) => r.action).filter(Boolean))].join("\n"),
+});
+
+/**
+ * Takes an "Aprovar sempre" back, as the agent page's list of approved actions does (`removeApprovalRule`): the tool's
+ * next calls ask again. Undo keeps the same rules again, as the card's button did.
+ */
+const approveAlwaysOffAction: WorkspaceAction = {
+  id: "approve_always_off",
+  does: 'Stop approving one tool of an agent for good: takes back its "Aprovar sempre", so its next calls ask a person again. Use it when a person says an agent should ask again before one action ("volta a pedir aprovação pra mandar").',
+  input: {
+    type: "object",
+    properties: {
+      agent: agentRef,
+      tool: { type: "string", minLength: 1, maxLength: 200, description: "The tool's name, as its calls use it." },
+    },
+    required: ["agent", "tool"],
+    additionalProperties: false,
+  },
+  mode: "now",
+  needs: "approve_actions",
+  async resolve(ctx, person, input) {
+    const handle = str(input.agent);
+    const agent = (await agentsByHandle(ctx.db, ctx.orgId, [handle])).rows[0];
+    if (!agent) return `No agent ${handle.startsWith("@") ? handle : `@${handle}`} here.`;
+    const tool = str(input.tool);
+    const rules = await rulesOf(ctx.db, ctx.orgId, agent.id, tool);
+    if (rules.length === 0) return `${agent.name} keeps no "Aprovar sempre" for ${tool}: it already asks.`;
+    const why = await levelRefusal(ctx, person);
+    if (why) return why;
+    return { input: { agentId: agent.id, tool }, words: rulesWords(agent.name, tool, rules) };
+  },
+  async run(deps, actorId, orgId, input) {
+    const agent = await getAgent(deps.db, orgId, str(input.agentId));
+    if (!agent) throw new NotFoundError("The agent is gone", "action.target_gone");
+    const tool = str(input.tool);
+    const rules = await rulesOf(deps.db, orgId, agent.id, tool);
+    if (rules.length === 0) throw new AlreadySoError(`${agent.name} already asks before ${tool}`);
+    for (const r of rules) await removeApprovalRule(deps.db, actorId, orgId, agent.id, r.id);
+    return {
+      target: { type: "agent", id: agent.id, title: agent.name },
+      words: rulesWords(agent.name, tool, rules),
+      before: { tool, rules: rules.map((r) => ({ connectionId: r.connectionId, action: r.action })) },
+      after: null,
+    };
+  },
+  async revert(deps, actorId, a, direction, changedSince) {
+    const before = obj(a.before);
+    const tool = str(before.tool);
+    const kept = (Array.isArray(before.rules) ? before.rules : []) as { connectionId: string | null; action: string }[];
+    const agent = await getAgent(deps.db, a.orgId, a.targetId);
+    if (!agent) throw changedSince();
+    const now = await rulesOf(deps.db, a.orgId, agent.id, tool);
+    if (direction === "redo") {
+      if (now.length === 0) throw changedSince();
+      for (const r of now) await removeApprovalRule(deps.db, actorId, a.orgId, agent.id, r.id);
+      return undefined;
+    }
+    if (now.length > 0) throw changedSince();
+    await mayKeepRule(deps.db, a.orgId, actorId, agent);
+    for (const connectionId of new Set(kept.map((r) => r.connectionId))) {
+      const of = kept.filter((r) => r.connectionId === connectionId);
+      const at = { orgId: a.orgId, agentId: agent.id, connectionId };
+      // A rule of the tool itself (no action) and rules of its actions are kept as their card kept them.
+      if (of.some((r) => !r.action)) await addApprovalRules(deps.db, at, { tool, actions: [] }, actorId);
+      const actions = of.map((r) => r.action).filter(Boolean);
+      if (actions.length > 0) await addApprovalRules(deps.db, at, { tool, actions }, actorId);
+    }
     return undefined;
   },
 };
@@ -1935,15 +2544,34 @@ export const WORKSPACE_ACTIONS: readonly WorkspaceAction[] = [
   continueWorkAction,
   updateWorkspaceAction,
   actionCheckAction,
+  computerHelpAction,
+  workspaceApprovalsAction,
+  agentApprovalsAction,
+  approveAlwaysAction,
+  approveAlwaysOffAction,
   invitePeopleAction,
   removeAiKeyAction,
+  trackKpiAction,
+  stopKpiAction,
+  ...CHANNEL_ACTIONS,
+  ...ROUTINE_ACTIONS,
+  ...CONNECTOR_ACTIONS,
+  ...WORKSPACE_ADMIN_ACTIONS,
+  ...KNOWLEDGE_ACTIONS,
+  ...EMAIL_ACTIONS,
 ];
 
 export const workspaceAction = (id: unknown) => WORKSPACE_ACTIONS.find((a) => a.id === id) ?? null;
 
+/** Whether this resolved input of `a` may apply at once: never one of its `cardOps`. */
+export const modeOf = (a: WorkspaceAction, input: Input) =>
+  a.cardOps?.includes(str(input.op)) ? ("card" as const) : a.mode;
+
+const offeredIn = (orgId: string) => WORKSPACE_ACTIONS.filter((a) => !a.here || a.here(orgId));
+
 /** The catalog as tools, for the search the directory runs. */
-const asTools = () =>
-  WORKSPACE_ACTIONS.map((a) => ({ name: a.id, description: a.does, inputSchema: a.input }) as ToolDefinition);
+const asTools = (orgId: string) =>
+  offeredIn(orgId).map((a) => ({ name: a.id, description: a.does, inputSchema: a.input }) as ToolDefinition);
 
 type Member = Awaited<ReturnType<typeof getMembership>>;
 
@@ -1959,18 +2587,22 @@ const isDecider = (membership: Member, needs: Permission | null) =>
 /** `find`: the best actions for what the person wants, with their input and whether they may. */
 export async function findWorkspaceActions(ctx: ToolContext, person: string | null, query: string) {
   const membership = person ? await getMembership(ctx.db, person, ctx.orgId) : null;
-  const best = rankTools(asTools(), "", query)
+  const best = rankTools(asTools(ctx.orgId), "", query)
     .slice(0, 5)
     .map((t) => workspaceAction(t.name) as WorkspaceAction);
   if (best.length === 0)
-    return `No action matches. The actions: ${WORKSPACE_ACTIONS.map((a) => a.id).join(", ")}. Tasks: update_issue. Routines: update_routine, delete_routine, run_routine_now. Billing, deleting the workspace or an account, passwords and adding a key: offer_open_page.`;
+    return `No action matches. The actions: ${offeredIn(ctx.orgId)
+      .map((a) => a.id)
+      .join(
+        ", ",
+      )}. Tasks: update_issue. Routines: update_routine, delete_routine, run_routine_now. Billing, deleting the workspace or an account, passwords and adding a key: offer_open_page.`;
   return best
     .map(
       (a) =>
         `- ${a.id}: ${a.does} ${
           mayDo(membership, a)
             ? a.mode === "now"
-              ? `They may: it applies at once ${a.revert ? "with Undo" : "and can't be undone"}.`
+              ? `They may: it applies at once ${a.revert ? "with Undo" : "and can't be undone"}${a.cardOps ? ` (op ${a.cardOps.join(", ")}: a card they confirm)` : ""}.`
               : "They may: a card they confirm."
             : "Their roles don't give it: unless its screen lets them anyway (their own channel or agent), a card for someone who may."
         } Input: ${JSON.stringify(a.input)}`,
@@ -1981,14 +2613,7 @@ export async function findWorkspaceActions(ctx: ToolContext, person: string | nu
 // ── Doing it ─────────────────────────────────────────────────────────────────
 
 /** The receipt of a done action: its kind, with what Undo needs. */
-const recordOf = (a: WorkspaceAction, done: ActionDone): ActionRecord => ({
-  kind: WORKSPACE_ACTION_KIND,
-  target: done.target,
-  params: { action: a.id, ...done.words },
-  before: done.before ?? null,
-  after: done.after ?? null,
-  ...(done.final ? { final: true } : {}),
-});
+const recordOf = (a: WorkspaceAction, done: ActionDone): ActionRecord => catalogReceipt(a.id, done);
 
 /** `meta.actionCard` of a catalog action waiting for someone who may (and how it ended). */
 export interface WorkspaceActionCard {
@@ -2004,6 +2629,8 @@ export interface WorkspaceActionCard {
     refused?: boolean;
     /** It changes whoever applies it (their own status…): only the person it was for does. */
     self?: boolean;
+    /** Dismissed because what it changes already was that way when someone applied it: nothing was done. */
+    stale?: boolean;
   };
   state: "pending" | "applied" | "dismissed";
   decidedByUserId: string | null;
@@ -2032,19 +2659,26 @@ export const changesThisRun = async (ctx: Pick<ToolContext, "db" | "orgId" | "ru
  * turned them down, in its words (nothing changed).
  */
 export async function actNow(
-  deps: { pubsub?: PubSub; server?: ServerLinks },
+  deps: { pubsub?: PubSub; server?: ServerLinks; services?: ActionServices },
   ctx: ToolContext,
   person: string,
   a: WorkspaceAction,
   input: Input,
+  /** Made where its card can't be shown (an outside chat's turn): its receipt keeps the entry's Undo all the same. */
+  options: { undo?: boolean } = {},
 ): Promise<ActionDone | { refused: string }> {
   const events = holdEvents(deps.pubsub);
   try {
     const done = await actWithUndo(
       ctx,
       (db) =>
-        a.run({ db, pubsub: events.pubsub, server: deps.server, byAgentId: ctx.agentId }, person, ctx.orgId, input),
-      (d) => recordOf(a, d),
+        a.run(
+          { db, pubsub: events.pubsub, server: deps.server, byAgentId: ctx.agentId, services: deps.services },
+          person,
+          ctx.orgId,
+          input,
+        ),
+      (d) => recordOf(a, options.undo && a.revert ? { ...d, final: false } : d),
     );
     await events.flush();
     return done;
@@ -2054,6 +2688,42 @@ export async function actNow(
   }
 }
 
+/** What the agent hears with a change that `makes` something and isn't made yet. */
+const WOKEN_ONCE_MADE =
+  " You are woken when it is made: whatever else they asked that needs it (moving into it, giving it) waits until then. Don't try that now, and don't ask for this again.";
+
+/**
+ * Wakes the run's agent once what it asked for is made after its turn (`WorkspaceAction.makes`), to go on with it.
+ * `there`: someone else's took its place meanwhile (`WorkspaceAction.there`), and it goes on with that one.
+ * Callers swallow its failure: the change is made already, and failing the job or the tap would make it twice.
+ */
+async function goOnWith(
+  deps: { db: Database; pubsub?: PubSub },
+  orgId: string,
+  runId: string | null,
+  a: WorkspaceAction,
+  input: Input,
+  words: Record<string, string>,
+  there?: string,
+) {
+  if (!runId || !a.makes?.(input)) return;
+  const [run] = await deps.db
+    .select()
+    .from(agentRuns)
+    .where(and(eq(agentRuns.orgId, orgId), eq(agentRuns.id, runId)));
+  if (!run) return;
+  const notice = {
+    kind: "proposal_result" as const,
+    from: `Your change in the workspace, ${a.id} (${describe(words)})`,
+    text: there
+      ? `There is already ${there}, so no other is made. Say so, and go on with what else they asked that needed it, with that one.`
+      : "It is made now, and they already see that. Go on with what else they asked that needed it. Nothing left: pass.",
+    refs: { runId },
+  };
+  const delivered = await deps.db.transaction((tx) => deliverNoticeToRun(tx, run, notice));
+  await publishDelivery(deps.pubsub, delivered).catch(() => {});
+}
+
 /** The tool's card tools (`cardsLeft`, `hopOf`), passed in as `teamTools` takes them. */
 export interface CardTools {
   cardsLeft: (ctx: ToolContext, asks?: boolean) => Promise<ToolOutput | null>;
@@ -2061,30 +2731,43 @@ export interface CardTools {
 }
 
 /**
- * `workspace_action` (the right hand only): finds an action of the catalog and does it as the person behind the run,
- * with their permissions. One tool for all of them, so its prompt stays the size of one.
+ * `workspace_action`: finds an action of the catalog and does it as the person behind the run, with their permissions.
+ * One tool for all of them, so its prompt stays the size of one. The whole catalog is the right hand's; `only`: the one
+ * entry any other agent has, in every run (no scope), its schema refusing the rest.
  */
-export function workspaceActionTool(deps: { pubsub?: PubSub; server?: ServerLinks } & CardTools): ToolDefinition {
+export function workspaceActionTool(
+  deps: { pubsub?: PubSub; server?: ServerLinks; context?: ContextDeps; services?: ActionServices } & CardTools,
+  only?: WorkspaceAction,
+): ToolDefinition {
+  const why = { type: "string", maxLength: 300, description: "One short line for its card, in their language." };
   return {
     name: WORKSPACE_ACTION_TOOL,
-    description:
-      "Do anything else the app lets this person do, as them and never more: roles and what each may do, people's roles, a channel's settings, people and permissions, their own status, notifications and time zone, inviting people, invitations and requests to join, removing an API key, the workspace's settings, stopping or continuing an agent's work. First call it with `find` (what they want, in a few words), then with `action`, its `input` and `why`. A change they may make, asked in their own words, applies at once with Undo; anything else, and always an invite or a key's removal, becomes a card for whoever may. The result says which: never say it is done before it does.",
-    scope: "setup:write",
-    inputSchema: {
-      type: "object",
-      properties: {
-        find: {
-          type: "string",
-          minLength: 1,
-          maxLength: 200,
-          description: "What they want done, in a few English words.",
+    description: only
+      ? `${only.does} One they may make and asked for is made at once with Undo; anything else becomes a card for whoever may. The result says which: say that and no more.`
+      : "Do anything else the app lets this person do, as them and never more: roles and people's roles; channels (settings, people, permissions, departments, copies; joining, muting and pins for themselves); routines' runs and webhooks; connected apps, mailboxes, browser profiles, databases and integration apps; AI keys and plans; approvals and who covers them; invitations, invite links and requests to join; the workspace's settings, accent, usage limits, sandbox and its own domain for agents' email; computers; wiki pages, Drive files, skills, dashboards, tasks and their own calendar; their own status, notifications, time zone, handle and language; stopping or continuing an agent's work. First call it with `find` (what they want, in a few words), then with `action`, its `input` and `why`. A change they may make and asked for is made at once with Undo; anything else, and always what can't be undone (deleting, disconnecting, an invite), becomes a card for whoever may. The result says which: say that and no more.",
+    scope: only ? "" : "setup:write",
+    inputSchema: only
+      ? {
+          type: "object",
+          properties: { action: { enum: [only.id] }, input: only.input, why },
+          required: ["action", "input"],
+          additionalProperties: false,
+        }
+      : {
+          type: "object",
+          properties: {
+            find: {
+              type: "string",
+              minLength: 1,
+              maxLength: 200,
+              description: "What they want done, in a few English words.",
+            },
+            action: { type: "string", minLength: 1, maxLength: 64, description: "An action from find." },
+            input: { type: "object", description: "The action's input, as find showed it." },
+            why,
+          },
+          additionalProperties: false,
         },
-        action: { type: "string", minLength: 1, maxLength: 64, description: "An action from find." },
-        input: { type: "object", description: "The action's input, as find showed it." },
-        why: { type: "string", maxLength: 300, description: "One short line for its card, in their language." },
-      },
-      additionalProperties: false,
-    },
     looksOnly: (raw) => Boolean(str(raw.find)) && !str(raw.action),
     async execute(raw, ctx) {
       try {
@@ -2092,27 +2775,44 @@ export function workspaceActionTool(deps: { pubsub?: PubSub; server?: ServerLink
         if (str(raw.find) && !str(raw.action))
           return { content: await findWorkspaceActions(ctx, person, str(raw.find)) };
         if (!person) return { content: "Only a person's request changes the workspace.", isError: true };
-        const a = workspaceAction(str(raw.action));
+        const a = only ?? workspaceAction(str(raw.action));
         if (!a)
           return {
             content: `No action "${str(raw.action)}". Closest:\n${await findWorkspaceActions(ctx, person, str(raw.action).replace(/_/g, " "))}`,
             isError: true,
           };
+        if (a.standing && (await relayedRequest(ctx))) return relayedRefusal();
         const given = obj(raw.input);
         const errors = validateJson(a.input, given);
         if (errors.length > 0)
           return { content: `Wrong input: ${errors.join("; ")}. Input: ${JSON.stringify(a.input)}`, isError: true };
+        const seen = await a.look?.(ctx, person, given);
+        if (seen) return { content: seen };
         const resolved = await a.resolve(ctx, person, given);
         if (typeof resolved === "string") return { content: resolved, isError: true };
         let refused = "";
+        // The input as the agent wrote it: the card's words leave some of it out (a role's permissions).
+        const change = `${a.id} ${JSON.stringify(given)} (${describe(resolved.words)})`;
+        // With no scope the policy puts no approval before it (`ASKS_ITSELF`): at "always", its card is the question.
+        const always = only && !ctx.approved && (await approvalsLevelOf(ctx.db, ctx.orgId, ctx.agentId)) === "always";
+        const asked =
+          modeOf(a, resolved.input) === "now" && !always
+            ? await askedFor(deps.context, ctx, person, change, change)
+            : "no";
+        if (asked === "busy") {
+          await askedActionLater(ctx, person, { id: a.id, ...resolved, why: str(raw.why), change });
+          return {
+            content: `Being changed: ${a.id} takes effect right after your reply, and one line${a.revert ? " with Undo" : ""} shows it. Say you are changing it now, never that it is already done.${a.makes?.(resolved.input) ? WOKEN_ONCE_MADE : ""}`,
+          };
+        }
         // Tried even without the key: the screen's own rules decide (a channel's creator manages it too).
-        if (a.mode === "now" && (await ownWords(ctx)) === person) {
+        if (asked === "yes") {
           if ((await changesThisRun(ctx)) >= MAX_ACTIONS_PER_RUN)
             return { content: `You already made ${MAX_ACTIONS_PER_RUN} changes in this turn.`, isError: true };
           const done = await actNow(deps, ctx, person, a, resolved.input);
           if (!("refused" in done))
             return {
-              content: `Done at once${a.revert ? ", with Undo under your reply" : " (it can't be undone)"}: ${a.id} (${describe(done.words)}). Say it is done.`,
+              content: `Done at once${a.revert && !done.final ? ", with Undo under your reply" : " (it can't be undone)"}: ${a.id} (${describe({ ...resolved.words, ...done.words })}). Say it is done.`,
             };
           // Refused by the engine's own rules (a role above theirs, a key they don't hold): someone who may decides.
           refused = done.refused;
@@ -2123,6 +2823,31 @@ export function workspaceActionTool(deps: { pubsub?: PubSub; server?: ServerLink
       }
     },
   };
+}
+
+/**
+ * A `workspace_action` whose check waited for the turn to end (`settleAskedLater`): made now when the person asked for
+ * it, else (or when its screen refuses them) its card. Neither when someone made it meanwhile (`WorkspaceAction.there`).
+ */
+export async function actOrOffer(
+  deps: { db: Database; pubsub?: PubSub; services?: ActionServices },
+  ctx: ToolContext,
+  person: string,
+  action: { id: string; input: Input; words: Record<string, string>; why: string },
+  asked: boolean,
+) {
+  const a = workspaceAction(action.id);
+  if (!a) return;
+  let refused = "";
+  if (asked) {
+    const done = await actNow(deps, ctx, person, a, action.input).catch(() => ({ refused: "" }));
+    if (!("refused" in done)) return goOnWith(deps, ctx.orgId, ctx.runId, a, action.input, done.words).catch(() => {});
+    refused = done.refused;
+  }
+  const there = await a.there?.(deps.db, ctx.orgId, action.input);
+  if (there) return goOnWith(deps, ctx.orgId, ctx.runId, a, action.input, action.words, there).catch(() => {});
+  const { cardsLeft, hopOf } = await import("./setup-tools");
+  await offerWorkspaceAction({ ...deps, cardsLeft, hopOf }, ctx, person, a, action, action.why, refused);
 }
 
 /**
@@ -2137,6 +2862,8 @@ export async function offerWorkspaceAction(
   resolved: { input: Input; words: Record<string, string> },
   why: string,
   refused = "",
+  /** More of the card message's `meta` (`DONE_ON_SURFACE`). */
+  extra: Record<string, unknown> = {},
 ): Promise<ToolOutput> {
   const may = !refused && mayDo(await getMembership(ctx.db, person, ctx.orgId), a);
   const full = await deps.cardsLeft(ctx, a.id === INVITE_ACTION);
@@ -2159,14 +2886,18 @@ export async function offerWorkspaceAction(
     decidedByUserId: null,
     decidedAt: null,
   };
-  const message = await postActionCard(deps, ctx, at, card);
+  const { messageId, where } = await postOffer(deps, ctx, at, {
+    body: `Proposed ${a.id} (${describe(resolved.words)})${why ? `: ${why}` : ""}`,
+    meta: { ...bodyCode(WORKSPACE_ACTION_CARD), actionCard: card, ...extra },
+    waits: { what: "action", forUserId: person, why, of: { action: a.id } },
+  });
   return {
     content: `Posted a card to ${a.id} (${describe(resolved.words)}). ${
       may
         ? "They apply it there."
         : `They can't make this change${refused ? ` (the app says: ${refused})` : ""}: the card lets them send it to whoever may. Say so.`
-    } Nothing has changed yet.`,
-    data: { actionCard: { messageId: message } },
+    } Nothing has changed yet.${a.makes?.(resolved.input) ? WOKEN_ONCE_MADE : ""} ${where}`.trim(),
+    data: { actionCard: { messageId } },
   };
 }
 
@@ -2175,23 +2906,6 @@ const describe = (words: Record<string, string>) =>
     .filter(([, v]) => v)
     .map(([k, v]) => `${k}: ${v}`)
     .join(", ");
-
-async function postActionCard(
-  deps: { pubsub?: PubSub } & CardTools,
-  ctx: ToolContext,
-  at: { channelId: string; threadId: string | null },
-  card: WorkspaceActionCard,
-) {
-  const message = await insertMessage(ctx.db, {
-    orgId: ctx.orgId,
-    ...at,
-    author: { type: "agent", agentId: ctx.agentId, runId: ctx.runId, hop: await deps.hopOf(ctx) },
-    body: `Proposed ${card.params.action} (${describe(card.params.words)})${card.params.why ? `: ${card.params.why}` : ""}`,
-    meta: { ...bodyCode(WORKSPACE_ACTION_CARD), actionCard: card },
-  });
-  if (deps.pubsub) await publishMessageCreated(deps.pubsub, messageView(message));
-  return message.id;
-}
 
 // ── The card ─────────────────────────────────────────────────────────────────
 
@@ -2283,7 +2997,7 @@ export async function decideWorkspaceAction(
     };
     if (decision === "apply") {
       const done = await a.run(
-        { db, pubsub: events.pubsub, server: deps.server, hub: deps.hub, mail: deps.mail },
+        { db, pubsub: events.pubsub, server: deps.server, hub: deps.hub, mail: deps.mail, services: deps.services },
         userId,
         orgId,
         current.params.input,
@@ -2325,9 +3039,35 @@ export async function decideWorkspaceAction(
     return card;
   });
   const next = await deciding.catch(async (error: unknown) => {
+    // Already that way (done by hand, or by another card): the card ends there, saying so, with nothing done.
+    if (error instanceof AlreadySoError && decision === "apply") {
+      const stale: WorkspaceActionCard = {
+        ...found.card,
+        params: { ...found.card.params, stale: true },
+        state: "dismissed",
+        decidedByUserId: userId,
+        decidedAt: new Date().toISOString(),
+      };
+      const [row] = await deps.db
+        .update(messages)
+        .set({ meta: sql`jsonb_set(${messages.meta}, '{actionCard}', ${JSON.stringify(stale)}::jsonb)` })
+        .where(
+          and(
+            eq(messages.orgId, orgId),
+            eq(messages.id, messageId),
+            sql`${messages.meta}->'actionCard'->>'state' = 'pending'`,
+          ),
+        )
+        .returning({ id: messages.id });
+      if (!row) throw decided();
+      return stale;
+    }
     // A hold on the workspace or the agent refuses everyone alike and lifts: no reason to send the card on.
     const held =
-      error instanceof OrgPausedError || error instanceof OrgDeletingError || error instanceof AgentHeldError;
+      error instanceof OrgPausedError ||
+      error instanceof OrgDeletingError ||
+      error instanceof AgentHeldError ||
+      error instanceof AgentsPausedError;
     // What the refusal leaves on the card, still pending. What it names moved: the card as it is now. The screen's
     // own rule refused the person it was for (a role above theirs): from now on the card sends it on.
     const patch =
@@ -2352,12 +3092,14 @@ export async function decideWorkspaceAction(
         .returning({ id: messages.id });
       if (row) await announceCard(deps, found.message, { ...found.card, params: { ...found.card.params, ...patch } });
     }
-    throw error;
+    throw cardRefusal(error);
   });
   await events.flush();
   await resolveNotifications(deps, orgId, { groupKey: `${ASK_GROUP}${messageId}` }).catch(() => 0);
   await announceCard(deps, { ...found.message }, next);
   if (decision === "apply") await publishMessageActions(deps, orgId, messageId);
+  if (next.state === "applied")
+    await goOnWith(deps, orgId, found.message.agentRunId, a, next.params.input, next.params.words).catch(() => {});
   // Their own tap's answer, and only it, carries the words kept from the conversation.
   return { ...next, params: { ...next.params, words: { ...next.params.words, ...own } } };
 }
@@ -2391,6 +3133,8 @@ export async function askWorkspaceAction(deps: ActionDeps, userId: string, orgId
     )
     .returning({ id: messages.id });
   if (!row) throw new ConflictError("It was already sent", "action_card.asked");
+  // It waits on whoever may now, no longer on who sent it.
+  await resolveNotifications(deps, orgId, { groupKey: `${ASK_GROUP}${messageId}`, userIds: [userId] }).catch(() => 0);
   // A card that must be read says all of it in the inbox too (every address and role), in no language's own words.
   // By key: the stored card keeps no order, and this puts an invite's addresses before its roles.
   const all = a.mustBeRead
@@ -2432,6 +3176,30 @@ export async function askWorkspaceAction(deps: ActionDeps, userId: string, orgId
   return next;
 }
 
+// ── Made at once on an outside chat ──────────────────────────────────────────
+
+/**
+ * Undo of what an outside chat's turn made at once through a card's own flow, as the person who asked (ADR 0187): no
+ * entry of the catalog, so `find` never offers them and nothing runs them from here.
+ */
+const UNDO_ONLY: Record<string, NonNullable<WorkspaceAction["revert"]>> = {
+  // Undo archives the agent and Redo brings it back, as an archive's own Undo does.
+  async [CREATED_AGENT_ACTION](deps, actorId, a, direction, changedSince) {
+    const agent = await getAgent(deps.db, a.orgId, a.targetId);
+    if (!agent || Boolean(agent.archivedAt) !== (direction === "redo")) throw changedSince();
+    if (direction === "undo") await archiveAgent(deps.db, actorId, a.orgId, agent.id, deps.pubsub, true);
+    else await unarchiveAgent(deps.db, actorId, a.orgId, agent.id, { pubsub: deps.pubsub });
+    return undefined;
+  },
+  // The card's own Undo: its agents and channels archived, its routines and skills gone. Asking again makes a new one.
+  async [CREATED_TEAM_ACTION](deps, actorId, a, direction) {
+    if (direction === "redo") throw new ConflictError("Ask for the team again instead", "action.not_undoable");
+    const pubsub = deps.pubsub ?? createMemoryPubSub();
+    await undoTeam({ db: deps.db, pubsub }, actorId, a.orgId, str(obj(a.after).messageId));
+    return undefined;
+  },
+};
+
 /** Undo or Redo of a catalog action's receipt, as `userId` (`agent-undo.ts`). */
 export async function revertWorkspaceAction(
   deps: ActionDeps,
@@ -2440,10 +3208,17 @@ export async function revertWorkspaceAction(
   direction: "undo" | "redo",
   changedSince: () => Error,
 ) {
-  const entry = workspaceAction(obj(a.params).action);
-  if (!entry?.revert) throw new ConflictError("This can't be undone", "action.not_undoable");
+  const id = str(obj(a.params).action);
+  const revert = workspaceAction(id)?.revert ?? (Object.hasOwn(UNDO_ONLY, id) ? UNDO_ONLY[id] : undefined);
+  if (!revert) throw new ConflictError("This can't be undone", "action.not_undoable");
   const events = holdEvents(deps.pubsub);
-  const state = await entry.revert({ db: deps.db, pubsub: events.pubsub }, userId, a, direction, changedSince);
+  const state = await revert(
+    { db: deps.db, pubsub: events.pubsub, services: deps.services },
+    userId,
+    a,
+    direction,
+    changedSince,
+  );
   await events.flush();
   return state;
 }

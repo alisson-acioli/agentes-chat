@@ -56,12 +56,17 @@ export async function chooseBrain(box: HTMLElement, name: RegExp) {
 const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const startsWith = (name: string | RegExp) => (typeof name === "string" ? new RegExp(`^${escaped(name)}`) : name);
 
-/**
- * Opens "Quem pensa" from the sentence under the agent's name (`button`: that cell's name, in English "Change who
- * thinks"). `name`: the dialog's name on the screen it opens on; at its limit that is "A conta da … está no limite".
- */
-export async function brainDialog(name: string | RegExp = /^Quem pensa/, button = "Mudar quem pensa") {
-  await clicked(screen().getByRole("button", { name: button }));
+/** "Quem pensa" as every place opens it, from the account's row in the overview's Como trabalha. */
+export async function whoThinks(name: string | RegExp = /^Quem pensa/) {
+  const work = screen().getByRole("region", { name: "Como a Ada trabalha" });
+  await clicked(within(work).getByRole("button", { name: /^Conta/ }));
+  return screen().getByRole("dialog", { name });
+}
+
+/** Past "Quem pensa"'s "Mais opções", back on the page's own first screen: everything the agent's page knows of it. */
+export async function brainDialog(name: string | RegExp = /^Quem pensa/) {
+  await toScreen(await whoThinks(name), "Mais opções");
+  await toScreen(screen().getByRole("dialog"), "Voltar");
   return screen().getByRole("dialog", { name });
 }
 
@@ -71,7 +76,7 @@ export const brainScreen = (d: HTMLElement) => d.querySelector(".arrival-lede__t
 /**
  * Goes in by a line or a button whose name starts with `line`: "Modelo", "Mais opções", "Trocar de conta",
  * "Computador", "Usar em outros agentes", "Voltar"; on "Mais opções" the lines that open under themselves
- * ("Esforço", "Velocidade", "Janela de contexto").
+ * ("Janela de contexto").
  */
 export async function toScreen(d: HTMLElement, line: string) {
   const [button] = within(d).getAllByRole("button", { name: startsWith(line) });
@@ -97,7 +102,7 @@ export interface BrainListRow {
   still: boolean;
   /** The label over its group ("Em uso", "Suas", "Chaves do workspace", a maker…); "" where there is none. */
   group: string;
-  /** Its plan's limit as drawn on the row ("40%"); null where nothing says. */
+  /** Its plan's limit as drawn on the row ("5 horas 40% usado"); null where nothing says. */
   room: string | null;
   /** Its maker's mark ("claude", "openai", "zai"…); null for a key's plain icon or a model's row. */
   mark: string | null;
@@ -115,7 +120,7 @@ export function brainRows(d: HTMLElement): BrainListRow[] {
       off: r.hasAttribute("data-disabled"),
       still: r.hasAttribute("data-still"),
       group: label?.textContent ?? "",
-      room: r.querySelector(".arrival-have__pct")?.textContent ?? null,
+      room: r.querySelector(".aa-room")?.textContent ?? null,
       mark: r.querySelector(".ac-brand")?.getAttribute("data-mark") ?? null,
     };
   });
@@ -131,7 +136,8 @@ export async function pickRow(d: HTMLElement, which: string | RegExp | ((row: Br
   const at = rows.findIndex((r) => !r.still && test(r));
   const row = d.querySelectorAll(".arrival-have__row")[at];
   if (at < 0 || !row) throw new Error(`No row ${which} in: ${rows.map((r) => r.title).join(", ")}`);
-  await clicked(row.querySelector('[role="radio"]') as Element);
+  // A list whose pick waits for its confirm has radios; one whose pick acts at once has buttons.
+  await clicked(row.querySelector('[role="radio"]') ?? row);
 }
 
 /** The footer's main button ("Trocar para …", "Usar …", "Concluído"), to read or press with `confirmScreen`. */
@@ -146,3 +152,82 @@ export async function confirmScreen(d: HTMLElement) {
 
 /** "Concluído": on "Mais opções" it saves; on the first screen and after a switch it closes the dialog. */
 export const done = (d: HTMLElement, name = "Concluído") => clicked(within(d).getByRole("button", { name }));
+
+/*
+ * The Conta field of "Quem pensa": one list of every way the agent can think (the accounts in their groups, its
+ * computer's own sign-in, the keys), "Conectar uma IA" and "Gerenciar contas" at its foot. Picking switches at once;
+ * the notes under the field say what happened, with "Desfazer".
+ */
+
+/** One option of the open Conta list, as drawn. */
+export interface AccountOptionRow {
+  title: string;
+  /** The line under the name: its plan and whose it is, or what it is. */
+  sub: string;
+  /** Its group's heading ("Suas contas", "Do time", "Chaves de API"). */
+  group: string;
+  off: boolean;
+  checked: boolean;
+  /** One of the viewer's accounts that signed out: "Entrar de novo" at its end. */
+  again: boolean;
+  /** What its end says: its room ("53%"), why it can't be picked, "Entrar de novo". */
+  end: string;
+  mark: string | null;
+}
+
+/** The options of the open Conta list, in order. */
+export function accountOptions(): AccountOptionRow[] {
+  return Array.from(document.querySelectorAll<HTMLElement>('.ac-tz__list [role="option"]')).map((o) => ({
+    title: o.querySelector(".aa-row > span:first-child")?.textContent ?? "",
+    sub: o.querySelector(".aa-row > .ac-menu__desc")?.textContent ?? "",
+    group: o.closest('[role="group"]')?.getAttribute("aria-label") ?? "",
+    off: o.getAttribute("aria-disabled") === "true",
+    checked: o.getAttribute("aria-selected") === "true",
+    again: o.querySelector(".aa-row__again") !== null,
+    end: o.querySelector(".aa-row__end > :first-child")?.textContent ?? "",
+    mark: o.querySelector(".ac-brand")?.getAttribute("data-mark") ?? null,
+  }));
+}
+
+/** Opens the Conta list of the dialog: its options. */
+export async function openAccounts(d: HTMLElement) {
+  if (!document.querySelector(".ac-tz__list")) {
+    const conta = within(d).getByRole("combobox", { name: "Conta" });
+    conta.focus();
+    await act(async () => fireEvent.keyDown(conta, { key: "Enter" }));
+    await settle(3);
+  }
+  return accountOptions();
+}
+
+/**
+ * Picks an option of the Conta list (opening it): the first whose title starts with `which` (a string) or matches it
+ * (a RegExp), or the first `which` holds true for.
+ */
+export async function pickAccount(d: HTMLElement, which: string | RegExp | ((o: AccountOptionRow) => boolean)) {
+  const rows = await openAccounts(d);
+  const test = typeof which === "function" ? which : (o: AccountOptionRow) => startsWith(which).test(o.title);
+  const at = rows.findIndex(test);
+  const option = document.querySelectorAll('.ac-tz__list [role="option"]')[at];
+  if (at < 0 || !option) throw new Error(`No account ${which} in: ${rows.map((r) => r.title).join(", ")}`);
+  await clicked(option);
+}
+
+/** "Conectar uma IA" at the foot of the Conta list: the one flow, in the agent's dialog's place. */
+export async function addAi(d: HTMLElement) {
+  await openAccounts(d);
+  await clicked(screen().getByRole("button", { name: /^Conectar uma IA.*Claude, ChatGPT/ }));
+  return screen().getByRole("dialog", { name: "Conectar uma IA" });
+}
+
+/** IA e uso's "Conectar uma IA" on its API key's step: the dialog, which stays the same one to its end. */
+export async function addKey() {
+  await clicked(screen().getByRole("button", { name: "Conectar uma IA" }));
+  const add = screen().getByRole("dialog", { name: "Conectar uma IA" });
+  await clicked(within(add).getByRole("button", { name: /^Chave de API/ }));
+  return add;
+}
+
+/** The notes the first screen shows (what a switch did, why it can't think now…), in order. */
+export const brainNotes = (d: HTMLElement) =>
+  Array.from(d.querySelectorAll(".ac-setnote")).map((n) => n.textContent ?? "");

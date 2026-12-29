@@ -10,20 +10,31 @@ import {
   type VaultScope,
 } from "@agenteschat/client";
 import { errorText } from "@agenteschat/client/lib/errors";
-import { canMoveVaultItem } from "@agenteschat/client/lib/vault";
+import { agentGrammar } from "@agenteschat/client/lib/grammar";
+import { CERTIFICATE_NAME_MAX, canMoveVaultItem, deleteWords, ownKeyFirst } from "@agenteschat/client/lib/vault";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ActivityIndicator, StyleSheet, View } from "react-native";
-import { GroupedFooter, GroupedHeader, GroupedList, GroupedRow, useToast } from "@/ui";
+import { StyleSheet, View } from "react-native";
+import {
+  confirmAction,
+  GROUPED_ROW,
+  GroupedField,
+  GroupedFooter,
+  GroupedHeader,
+  GroupedList,
+  GroupedRow,
+  SkeletonList,
+  Text,
+  useToast,
+} from "@/ui";
 import { router } from "@/ui/navigation";
 import { Note } from "../ai/parts";
-import { confirmAction, Gap, SettingsPage } from "../settings/parts";
+import { Gap, NEXT_FIELD, SettingsPage, useUnsavedGuard } from "../settings/parts";
 import { Face } from "../shared/Face";
-import { useColors, useNow, useOrgId } from "../shared/hooks";
-import { goBack, successHaptic } from "../shared/parts";
+import { LoadFailed } from "../shared/FirstUse";
+import { useNow, useOrgId } from "../shared/hooks";
+import { copyText, goBack, MONO, successHaptic } from "../shared/parts";
 import {
-  accessSentence,
-  agentsSummary,
   CONTACT_FIELDS,
   editProblem,
   formOf,
@@ -33,14 +44,13 @@ import {
   LIMITS,
   PROBLEM_KEY,
   patchEmpty,
-  peopleSummary,
   usageFacts,
   usageWords,
   type VaultForm,
   vaultHref,
   websiteOrigin,
 } from "./logic";
-import { InputField, SavedValue, useVaultNames } from "./parts";
+import { AccessRows, CertificateFields, DescriptionField, InputField, SavedValue, useVaultNames } from "./parts";
 
 /**
  * An item's page (ADR 0144), the web's item dialog as a pushed screen: its fields by kind (a password or a key only
@@ -50,19 +60,20 @@ import { InputField, SavedValue, useVaultNames } from "./parts";
  */
 export function VaultItemScreen({ id }: { id: string }) {
   const { t } = useTranslation();
-  const c = useColors();
   const orgId = useOrgId();
   const item = useVaultItem(orgId, id);
   if (!item.data) {
     const gone = item.error instanceof ApiError && item.error.status === 404;
     return (
       <SettingsPage title={t("settings.section.vault")}>
-        {item.isError ? (
+        {item.isError && gone ? (
           <View style={styles.note}>
-            <Note icon="x">{gone ? t("mobile.vault.item.gone") : t("common.loadFailed")}</Note>
+            <Note icon="x">{t("mobile.vault.item.gone")}</Note>
           </View>
+        ) : item.isError ? (
+          <LoadFailed error={item.error} onRetry={() => void item.refetch()} />
         ) : (
-          <ActivityIndicator color={c.muted} style={styles.loading} />
+          <SkeletonList rows={4} />
         )}
       </SettingsPage>
     );
@@ -79,7 +90,8 @@ function ItemPage({ item }: { item: VaultItemDetail }) {
   const update = useUpdateVaultItem(orgId);
   const remove = useDeleteVaultItem(orgId);
   const move = useMoveVaultItem(orgId);
-  const movable = canMoveVaultItem(item, useVault(orgId).data?.canManageTeam ?? false);
+  const vault = useVault(orgId).data;
+  const movable = canMoveVaultItem(item, vault?.canManageTeam ?? false);
   const moveTo: VaultScope = item.scope === "team" ? "personal" : "team";
   const moveLabel = t(moveTo === "team" ? "vault.move.toTeam" : "vault.move.toPersonal");
   const [form, setForm] = useState<VaultForm>(() => formOf(item));
@@ -90,6 +102,8 @@ function ItemPage({ item }: { item: VaultItemDetail }) {
   const ownFields = editable && !external;
   const patch = itemPatch(item, form);
   const dirty = !patchEmpty(patch);
+  // Back with changes not saved asks first (a new password typed here exists nowhere else yet).
+  const leave = useUnsavedGuard(dirty);
   // Someone else saved it meanwhile (the page refetched): untouched fields follow.
   // biome-ignore lint/correctness/useExhaustiveDependencies: only a newer save resets the form
   useEffect(() => {
@@ -124,7 +138,6 @@ function ItemPage({ item }: { item: VaultItemDetail }) {
       title: t("vault.move.title", { title: item.title }),
       text: t(moveTo === "team" ? "vault.move.toTeamText" : "vault.move.toPersonalText"),
       action: moveLabel,
-      cancel: t("mobile.common.cancel"),
       destructive: false,
       onConfirm: () =>
         move.mutate(
@@ -143,21 +156,21 @@ function ItemPage({ item }: { item: VaultItemDetail }) {
       title: t("mobile.vault.item.deleteTitle", { title: item.title }),
       text: external
         ? t("mobile.vault.item.deleteExternal", { name: item.sourceName ?? "" })
-        : t("mobile.vault.item.deleteText"),
+        : deleteWords(t, t("mobile.vault.item.deleteText"), [item]),
       action: t("mobile.vault.item.delete"),
-      cancel: t("mobile.common.cancel"),
       onConfirm: () =>
         remove.mutate(item.id, {
           onSuccess: () => {
             successHaptic();
             toast({ title: t("mobile.vault.item.deleted"), icon: "trash" });
+            leave();
             goBack();
           },
           onError: failed,
         }),
     });
 
-  const kindName = t(`mobile.vault.kind.${item.kind}`);
+  const kindName = t(`vault.kind.${item.kind}`);
   const scopeName = item.scope === "personal" ? t("mobile.vault.tab.personal") : t("mobile.vault.tab.team");
   const valueLabel = item.kind === "key" ? t("mobile.vault.field.value") : t("mobile.vault.field.password");
   const hasValue = item.kind === "login" || item.kind === "key";
@@ -168,10 +181,16 @@ function ItemPage({ item }: { item: VaultItemDetail }) {
       subtitle={`${kindName} · ${scopeName}`}
       {...(editable && dirty ? { action: { label: t("common.save"), onPress: save, disabled: update.isPending } } : {})}
       locked={update.isPending}
+      toolbar={editable}
     >
       {item.missing ? (
         <View style={styles.note}>
           <Note icon="wait">{t("mobile.vault.item.missingText", { name: item.sourceName ?? "" })}</Note>
+        </View>
+      ) : null}
+      {ownKeyFirst(item, vault?.items ?? []) ? (
+        <View style={styles.note}>
+          <Note icon="key">{t("vault.item.ownFirst", { name: item.keyName })}</Note>
         </View>
       ) : null}
       {/* A contact whose saved fields don't open on the server (ADR 0144): who manages it types them again. */}
@@ -180,8 +199,10 @@ function ItemPage({ item }: { item: VaultItemDetail }) {
           <Note icon="x">{t("mobile.vault.item.unreadable")}</Note>
         </View>
       ) : null}
+      {item.serverLine ? <ServerLine item={item} paste={item.serverLine.paste} /> : null}
       <Gap />
       <GroupedList>
+        {/* Return walks the group's fields (an item's title always has one after it); its last one closes the keyboard. */}
         <InputField
           label={t("mobile.vault.field.title")}
           value={form.title}
@@ -189,6 +210,7 @@ function ItemPage({ item }: { item: VaultItemDetail }) {
           editable={ownFields}
           maxLength={LIMITS.title}
           autoCapitalize="sentences"
+          {...NEXT_FIELD}
         />
         {item.kind === "login" ? (
           <InputField
@@ -200,6 +222,7 @@ function ItemPage({ item }: { item: VaultItemDetail }) {
             keyboardType="url"
             autoCapitalize="none"
             placeholder={t("mobile.vault.field.websitePlaceholder")}
+            {...NEXT_FIELD}
           />
         ) : null}
         {item.kind === "login" ? (
@@ -211,22 +234,24 @@ function ItemPage({ item }: { item: VaultItemDetail }) {
             maxLength={LIMITS.username}
             autoCapitalize="none"
             textContentType="username"
+            returnKeyType="done"
           />
         ) : null}
-        {item.kind === "key" ? (
+        {item.kind === "key" || item.kind === "certificate" || item.kind === "server_key" ? (
           <InputField
             label={t("mobile.vault.field.keyName")}
             value={form.keyName}
             onChange={(keyName) => set({ keyName: keyNameFrom(keyName) })}
             editable={editable}
             mono
-            maxLength={LIMITS.keyName}
+            maxLength={item.kind === "certificate" ? CERTIFICATE_NAME_MAX : LIMITS.keyName}
             autoCapitalize="characters"
+            returnKeyType="done"
           />
         ) : null}
         {hasValue && item.hasSecret ? <SavedValue label={valueLabel} /> : null}
         {item.kind === "contact"
-          ? CONTACT_FIELDS.map((field) => (
+          ? CONTACT_FIELDS.map((field, i) => (
               <InputField
                 key={field}
                 label={t(`mobile.vault.contact.${field}`)}
@@ -235,6 +260,7 @@ function ItemPage({ item }: { item: VaultItemDetail }) {
                 editable={ownFields}
                 maxLength={LIMITS.contact}
                 {...contactKeyboard(field)}
+                {...(i < CONTACT_FIELDS.length - 1 ? NEXT_FIELD : { returnKeyType: "done" as const })}
               />
             ))
           : null}
@@ -243,8 +269,18 @@ function ItemPage({ item }: { item: VaultItemDetail }) {
         <GroupedFooter>{t("mobile.vault.item.externalText", { name: item.sourceName ?? "" })}</GroupedFooter>
       ) : hasValue && !item.hasSecret ? (
         <GroupedFooter>{t("mobile.vault.item.noValue")}</GroupedFooter>
-      ) : hasValue && ownFields ? (
-        <GroupedFooter>{t("mobile.vault.item.sealedHelp")}</GroupedFooter>
+      ) : null}
+
+      {item.kind === "certificate" ? (
+        <>
+          <Gap />
+          <CertificateFields
+            value={form.certificate}
+            saved={item.keyHint}
+            editable={ownFields}
+            onChange={(certificate) => set({ certificate })}
+          />
+        </>
       ) : null}
 
       {hasValue && ownFields ? (
@@ -257,6 +293,7 @@ function ItemPage({ item }: { item: VaultItemDetail }) {
                 value={form.secret}
                 onChange={(secret) => set({ secret })}
                 secureTextEntry
+                lines={item.kind === "key"}
                 textContentType="none"
                 autoComplete="off"
                 autoCapitalize="none"
@@ -270,7 +307,6 @@ function ItemPage({ item }: { item: VaultItemDetail }) {
               />
             )}
           </GroupedList>
-          {changing ? <GroupedFooter>{t("mobile.vault.item.changeHelp")}</GroupedFooter> : null}
         </>
       ) : null}
 
@@ -283,51 +319,24 @@ function ItemPage({ item }: { item: VaultItemDetail }) {
         />
       ) : null}
 
-      {item.kind !== "contact" ? (
+      {item.kind !== "contact" && (editable || form.description) ? (
         <>
           <Gap />
           <GroupedList>
-            <InputField
-              label={t("mobile.vault.field.description")}
-              hint={{
-                name: t("common.about", { label: t("mobile.vault.field.description") }),
-                text: t("mobile.vault.field.descriptionHelp"),
-              }}
+            <DescriptionField
               value={form.description}
               onChange={(description) => set({ description })}
               editable={editable}
-              maxLength={LIMITS.description}
-              autoCapitalize="sentences"
-              placeholder={t("mobile.vault.field.descriptionPlaceholder")}
             />
           </GroupedList>
         </>
       ) : null}
 
-      <GroupedHeader>{t("mobile.vault.access.title")}</GroupedHeader>
-      <GroupedList>
-        <GroupedRow
-          icon={item.scope === "personal" ? "lock" : "members"}
-          label={scopeName}
-          sub={item.scope === "personal" ? t("mobile.vault.scope.personalText") : t("mobile.vault.scope.teamText")}
-          subLines={3}
-        />
-        {item.scope === "team" ? (
-          <GroupedRow
-            icon="person"
-            label={t("mobile.vault.access.people")}
-            value={peopleSummary(t, item.scope, item.access, names)}
-            chevron={editable}
-            {...(editable ? { onPress: () => router.push(vaultHref.itemAccess(item.id) as never) } : {})}
-          />
-        ) : null}
-        <GroupedRow
-          icon="agent"
-          label={t("mobile.vault.access.agents")}
-          value={agentsSummary(t, item.access, names)}
-          chevron={editable}
-          {...(editable ? { onPress: () => router.push(vaultHref.itemAccess(item.id) as never) } : {})}
-        />
+      <AccessRows
+        scope={item.scope}
+        access={item.access}
+        onPress={editable ? () => router.push(vaultHref.itemAccess(item.id) as never) : undefined}
+      >
         {movable ? <GroupedRow icon="swap" label={moveLabel} disabled={move.isPending} onPress={askMove} /> : null}
         {external && editable && !item.accessFromConnection ? (
           <GroupedRow
@@ -337,47 +346,41 @@ function ItemPage({ item }: { item: VaultItemDetail }) {
             onPress={followConnection}
           />
         ) : null}
-      </GroupedList>
-      <GroupedFooter>
-        {[
-          accessSentence(t, item.scope, item.access, names),
-          external && item.accessFromConnection ? t("mobile.vault.access.followsConnection") : null,
-        ]
-          .filter(Boolean)
-          .join(" ")}
-      </GroupedFooter>
+      </AccessRows>
+      {external && item.accessFromConnection ? (
+        <GroupedFooter>{t("mobile.vault.access.followsConnection")}</GroupedFooter>
+      ) : null}
 
-      <GroupedHeader>{t("mobile.vault.uses.title")}</GroupedHeader>
-      {item.uses.length === 0 ? (
-        <GroupedFooter>{t("mobile.vault.uses.none")}</GroupedFooter>
-      ) : (
-        <GroupedList>
-          {item.uses.map((use) => (
-            <GroupedRow
-              key={use.id}
-              leading={
-                <Face
-                  who={use.agentId ? { type: "agent", id: use.agentId } : { type: "person", id: use.userId }}
-                  size={32}
-                  live={false}
-                />
-              }
-              label={usageWords(t, use, names)}
-              labelLines={2}
-              sub={usageFacts(t, i18n.language, use, names, new Date(now))}
-            />
-          ))}
-        </GroupedList>
-      )}
+      {item.uses.length > 0 ? (
+        <>
+          <GroupedHeader>{t("mobile.vault.uses.title")}</GroupedHeader>
+          <GroupedList>
+            {item.uses.map((use) => (
+              <GroupedRow
+                key={use.id}
+                leading={
+                  <Face
+                    who={use.agentId ? { type: "agent", id: use.agentId } : { type: "person", id: use.userId }}
+                    size={GROUPED_ROW.lead}
+                    live={false}
+                  />
+                }
+                label={usageWords(t, use, names)}
+                sub={usageFacts(t, i18n.language, use, names, new Date(now))}
+              />
+            ))}
+          </GroupedList>
+        </>
+      ) : null}
 
       {item.can.delete ? (
         <>
           <Gap />
           <GroupedList>
             <GroupedRow
-              icon="trash"
               label={t("mobile.vault.item.delete")}
               danger
+              centered
               disabled={remove.isPending}
               onPress={askDelete}
             />
@@ -385,6 +388,32 @@ function ItemPage({ item }: { item: VaultItemDetail }) {
         </>
       ) : null}
     </SettingsPage>
+  );
+}
+
+/** A server key's line to paste, whole, with Copy under it: public, so it shows (ADR 0144). */
+function ServerLine({ item, paste }: { item: VaultItemDetail; paste: string }) {
+  const { t } = useTranslation();
+  const toast = useToast();
+  const names = useVaultNames();
+  const agent = item.createdByAgentId ? names.agent(item.createdByAgentId) : "";
+  return (
+    <>
+      <Gap />
+      <GroupedList>
+        <GroupedField label={t("vault.serverKey.line")} stacked>
+          <Text variant="footnote" selectable style={styles.line}>
+            {paste}
+          </Text>
+        </GroupedField>
+        <GroupedRow
+          icon="copy"
+          label={t("common.copy")}
+          onPress={() => void copyText(paste, { confirm: () => toast({ title: t("common.copied"), icon: "copy" }) })}
+        />
+      </GroupedList>
+      <GroupedFooter>{t("vault.serverKey.text", agentGrammar(agent))}</GroupedFooter>
+    </>
   );
 }
 
@@ -442,5 +471,5 @@ export function contactKeyboard(field: (typeof CONTACT_FIELDS)[number]) {
 
 const styles = StyleSheet.create({
   note: { paddingHorizontal: 4, paddingTop: 10 },
-  loading: { marginVertical: 16 },
+  line: { fontFamily: MONO },
 });

@@ -9,7 +9,7 @@ import { useState } from "react";
 
 afterEach(() => cleanup());
 
-const labels = { search: "Buscar modelos", searchPlaceholder: "Nome", noResults: "Nada", list: "Modelos" };
+const labels = { search: "Buscar modelos", searchPlaceholder: "Nome", list: "Modelos" };
 const OPTIONS: SelectOption[] = [
   { value: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", group: "Claude" },
   { value: "~z-ai/glm-latest", label: "Z.ai: GLM Latest", group: "OpenRouter · Boas escolhas" },
@@ -38,8 +38,8 @@ describe("SearchSelect", () => {
       .getAllByRole("option")
       .find((o) => o.getAttribute("aria-selected") === "true");
     expect(chosen?.hasAttribute("data-active")).toBe(true);
-    // The check closes the row, so every name starts at one edge.
-    expect(chosen?.lastElementChild?.className).toBe("ac-tz__check");
+    // No check column: the chosen one is its state (its plate and heavier name).
+    expect(chosen?.querySelector(".ac-tz__check")).toBeNull();
     expect(chosen?.firstElementChild?.className).toBe("ac-menu__label");
     const search = within(document.body).getByRole("combobox", { name: "Buscar modelos" });
     const shown = () =>
@@ -57,7 +57,7 @@ describe("SearchSelect", () => {
     expect(shown()).toEqual(["Tencent: Hy3 preview"]);
     await act(async () => fireEvent.change(search, { target: { value: "gpt" } }));
     expect(shown()).toEqual([]);
-    expect(list.textContent).toBe("Nada");
+    expect(list.textContent).toBe("Nothing found for “gpt”.");
     await act(async () => fireEvent.change(search, { target: { value: "glm latest" } }));
     await act(async () => fireEvent.keyDown(search, { key: "Enter" }));
     expect(box.textContent).toBe("Z.ai: GLM Latest");

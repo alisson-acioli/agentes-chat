@@ -1,9 +1,19 @@
 import { isIP } from "node:net";
-import { CLI_INSTALL_CAUSES, CLI_INSTALL_STATES, INSTALLABLE_CLIS, limitIp } from "@agenteschat/adapters";
+import {
+  CLI_FETCH_FAILURES,
+  CLI_INSTALL_CAUSES,
+  CLI_INSTALL_STATES,
+  createMemoryRateLimiter,
+  FETCH_NAMES,
+  INSTALLABLE_CLIS,
+  limitIp,
+} from "@agenteschat/adapters";
+import { schema } from "@agenteschat/db";
 import {
   ARTIFACT_LIMITS,
   allowMachineTool,
   askMachineCliInstall,
+  askMachineFolder,
   askMachineTool,
   authenticateMachine,
   checkMachineClis,
@@ -14,12 +24,16 @@ import {
   DeviceCodeLimitError,
   deleteMachine,
   denyDeviceCode,
+  finishMachineParts,
+  fleetPins,
   getDeviceCode,
   hostComputerState,
   hostKey,
   listMachineOutages,
   listMachines,
+  MACHINE_TOOLS,
   machineCliInstall,
+  machinePartAddress,
   moveAgentsFromMachine,
   NotFoundError,
   openFilePull,
@@ -27,23 +41,32 @@ import {
   PROVISIONING_STATES,
   PROVISIONING_STEPS,
   pollDeviceToken,
+  putMachinePart,
   receiveMachineUpload,
   reduceMachineAccess,
+  refuseFolderRequest,
   renameMachine,
   restoreHostComputer,
+  retryCliFetch,
+  rightHandPlaceView,
   safeEqual,
   setAgentComputerTarget,
   setMachinePause,
+  setRightHandPlace,
   startDeviceCode,
   startLinkedDeviceCode,
+  startMachineParts,
   syncHostComputer,
   UUID,
   ValidationError,
 } from "@agenteschat/engine";
 import { createRoute, type OpenAPIHono, z } from "@hono/zod-openapi";
-import { installScript } from "../../runner/install-script";
+import type { Context } from "hono";
+import { installScript, withoutTrailingSlashes } from "../../runner/install-script";
+import { cliReleaseSettingsOf } from "../engine";
 import { requestIp, requestLimitIp } from "../http/client-ip";
 import { apiError, domainErrorResponse, errorResponse } from "../http/errors";
+import { readBytes } from "../http/read-bytes";
 import {
   type AppDeps,
   body,
@@ -55,6 +78,7 @@ import {
   requireSession,
   security,
 } from "./app/context";
+import { MaintenanceView } from "./app/schemas";
 
 const tags = ["Connected computers"];
 
@@ -72,18 +96,7 @@ const MachinePause = z
   .openapi("MachinePause");
 
 /** A tool a computer turns on or off (`RunnerTools`' keys). */
-const MachineTool = z.enum([
-  "claude",
-  "codex",
-  "cursor",
-  "opencode",
-  "grok",
-  "antigravity",
-  "commands",
-  "browser",
-  "desktop",
-  "terminal",
-]);
+const MachineTool = z.enum(MACHINE_TOOLS);
 
 export const MachineAccess = z
   .object({
@@ -112,6 +125,10 @@ export const MachineAccess = z
         .boolean()
         .optional()
         .openapi({ description: "Google's Antigravity CLI (protocol 44, ADR 0143); absent = follows `codex`." }),
+      devin: z
+        .boolean()
+        .optional()
+        .openapi({ description: "Cognition's Devin CLI (protocol 89, ADR 0253); absent = follows `codex`." }),
       commands: z.boolean(),
       browser: z
         .boolean()
@@ -137,21 +154,48 @@ export const Machine = z
       description:
         "`connected`: a person paired it; `host`: this server's own computer (`HOST_COMPUTER_TOKEN`); `managed`: the workspace's own computer (ADR 0056 §10), which people can't remove and whose hostname, OS and arch aren't shown.",
     }),
-    online: z.boolean().openapi({ description: "Runner connected now. Changes come as `machine.status` events." }),
+    online: z.boolean().openapi({
+      description:
+        "Runner connected now, or asleep in standby and waking as it should (`standby`). Changes come as `machine.status` events.",
+    }),
     standby: z.boolean().openapi({
       description:
-        "The workspace's own computer is asleep in standby (ADR 0161): offline by design, it wakes when something wants it. A change comes as `machine.updated`.",
+        "The workspace's own computer is asleep in standby (ADR 0161): it wakes when something wants it, and reads online meanwhile. False again once a wake failed to bring it back in time. A change comes as `machine.updated`.",
+    }),
+    offlineCause: z.enum(["unresponsive", "stopped", "dropped"]).nullable().openapi({
+      description:
+        "Why it is offline, from its runner's last close: `unresponsive` (stopped answering: no network, or too busy), `stopped` (its runner stopped), `dropped` (the link dropped). Null: online, the workspace's own computer, or unknown.",
+    }),
+    movedAway: z.boolean().openapi({
+      description:
+        "Offline because the computer was connected to another workspace (one runner home holds one connection, ADR 0025). That workspace is never named.",
     }),
     lastSeenAt: z.string().nullable(),
     hostname: z.string(),
     os: z.string().openapi({ description: "`linux`, `darwin`, `windows` or `other`." }),
     arch: z.string(),
+    model: z.string().nullable().openapi({
+      description:
+        "Its maker's model (`Mac mini`), from its runner or a Mac's host name; null: unknown, or the workspace's own computer.",
+    }),
+    formFactor: z
+      .enum(["laptop", "desktop", "server"])
+      .nullable()
+      .openapi({ description: "What kind of box it is, as its runner read it; null: unknown." }),
     mode: z.enum(["system", "single"]).openapi({
       description:
         "`system`: each agent works as its own OS user, in its own folder (ADR 0057); `single`: every agent as the runner's user.",
     }),
     runnerVersion: z.string(),
     protocol: z.number().int().openapi({ description: "The runner's machine protocol (9+: pause; 10+: access)." }),
+    update: z.enum(["command", "installer"]).nullable().openapi({
+      description:
+        "Its runner is behind this server: `command`, its owner runs `agentes-runner update` there; `installer`, the install command again, as root (system mode). Null: nothing to update from here (current, the workspace's or this server's own computer, or run by the agentes.chat app, which updates itself).",
+    }),
+    app: z.boolean().openapi({
+      description:
+        "The agentes.chat app runs it; `false`: installed from the Terminal (or the server's own, or the workspace's own computer). A runner too old to say counts as the app off Linux.",
+    }),
     browserProfiles: z.boolean().openapi({
       description:
         "Its runner can hold browser profiles (protocol 34, ADR 0110); `false`: update the computer. A system-mode computer has none at all (`mode`): the apps hide them there.",
@@ -164,14 +208,53 @@ export const Machine = z
       description:
         "The person who paired it can turn its tools on from here (`POST …/access/allow`); `false`: its app is too old, or it is the workspace's own computer.",
     }),
+    folderPick: z.boolean().openapi({
+      description:
+        "A folder can be asked for from here (`…/access/pick`): the agentes.chat app runs it and the person there picks it.",
+    }),
     cliInstall: z.boolean().openapi({
       description:
         "Its coding CLIs can be looked for again from here (`POST …/clis/check`) and installed by the person who paired it (`…/cli-install`); `false`: its app is too old, or it is the workspace's own computer.",
     }),
+    cliFetchable: z.array(z.enum(FETCH_NAMES)).openapi({
+      description:
+        "ADR 0228 §6: the coding CLIs its runner fetches by itself there (a pinned build, hash checked) when a turn or a sign-in needs one, and `git` on Windows (Git for Windows' portable build, Claude Code's shell there). In system mode (protocol 88 on) only for agents' users who reach no copy of it, where `cli-install` installs it for all of them. None on the workspace's own computer, in system mode before protocol 88 or from an older runner.",
+    }),
+    cliFetch: z
+      .record(
+        z.string(),
+        z.object({
+          state: z.enum(["fetching", "ready", "failed"]),
+          version: z.string(),
+          done: z.number().optional(),
+          total: z.number().nullable().optional(),
+          reason: z.enum(CLI_FETCH_FAILURES).optional(),
+        }),
+      )
+      .nullable()
+      .openapi({
+        description:
+          "Where each fetch of a coding CLI stands there, by CLI: `fetching` (bytes `done` of `total`, null while unknown), `ready`, or `failed` with `reason` (`offline`, `hash_mismatch`, `no_build`, `disk_full`, `failed`). Live as `machine.updated` with `cliFetch`.",
+      }),
     cliErrors: z.record(z.string(), z.string()).nullable().openapi({
       description:
         "The coding CLIs there that can't start (`claude`, `codex`…), each with its own last error line; `git_missing`: Claude Code on Windows without Git for Windows. Null unless admin or the person who paired it.",
     }),
+    codexSandbox: z.enum(["mxc", "unelevated", "none"]).nullable().openapi({
+      description:
+        "Windows: what holds Codex's commands there (`mxc`; `unelevated`, Codex's own sandbox where MXC is missing; `none`, nothing could). Null elsewhere, or until its runner knows.",
+    }),
+    geminiHeld: z
+      .object({
+        program: z.string().nullable().openapi({
+          description: "The program an AppArmor profile has to let through, where AppArmor is what holds it.",
+        }),
+      })
+      .nullable()
+      .openapi({
+        description:
+          "Linux: the Antigravity CLI's terminal sandbox doesn't start there, so Gemini's own commands never run. Null where it does, or until its runner knows.",
+      }),
     remotePause: z.boolean().openapi({
       description:
         "Its app takes a pause from here (`POST …/pause`); `false`: update the app on it. Never the workspace's own computer.",
@@ -199,11 +282,32 @@ export const Machine = z
         code: z.string().nullable().openapi({
           description: "That reason as a code the apps word (`browser_download`…); null from older runners.",
         }),
+        chromeMissing: z.boolean().openapi({
+          description:
+            "No Google Chrome there, nor the runner's own Chrome for Testing: its agents' browsers fail until one is installed (ADR 0133).",
+        }),
+        chromeForTesting: z.boolean().openapi({
+          description:
+            "`chrome` is the runner's own Chrome for Testing, fetched since the computer has no browser of its own (protocol 101).",
+        }),
       })
       .nullable()
       .openapi({
         description:
           "Whether the agent browser can run there (protocol 12, ADR 0040); null when its runner doesn't report it. Turned on by the person at the computer (`access.tools.browser`).",
+      }),
+    desktop: z
+      .object({
+        available: z.boolean(),
+        reason: z.string().nullable().openapi({ description: "Why it can't, from the runner (what to install)." }),
+        code: z.string().nullable().openapi({
+          description: "That reason as a code the apps word (`desktop_install`…); null from older runners.",
+        }),
+      })
+      .nullable()
+      .openapi({
+        description:
+          "Whether the agents' desktops can run there (protocol 18, ADR 0058). Null when its runner doesn't report it.",
       }),
     desktopUse: z
       .object({
@@ -223,9 +327,48 @@ export const Machine = z
       .nullable()
       .optional(),
     egress: z.object({ ip: z.string(), country: z.string().optional(), at: z.string() }).nullable().optional(),
+    egressVia: z
+      .object({ machineId: z.string(), name: z.string(), userName: z.string().nullable() })
+      .nullable()
+      .optional()
+      .openapi({
+        description:
+          "A computer that borrows (the workspace's own, or on a self-hosted server this server's own or one marked the workspace's that doesn't lend): the person's computer whose internet its agents' web traffic uses now (ADR 0237), and who connected it. Null: its usual way out.",
+      }),
+    egressOffline: z
+      .object({
+        machineId: z.string(),
+        name: z.string(),
+        userName: z.string().nullable(),
+        stalled: z.boolean().optional().openapi({
+          description: "Online, but its lent connections fail: it passes nothing on. Absent from an older server.",
+        }),
+        userId: z.string().nullable().optional().openapi({
+          description: 'Who connected it: they and who configures the workspace may turn "use only" off.',
+        }),
+      })
+      .nullable()
+      .optional()
+      .openapi({
+        description:
+          "The workspace's own computer: its agents use only this person's computer's internet (ADR 0237, \"Use only this computer's internet\"), and it is offline, paused or passing nothing on (`stalled`), so they have none now. Null: they have internet.",
+      }),
+    egressOnlyEnded: z.object({ name: z.string(), at: z.string() }).nullable().optional().openapi({
+      description:
+        "A computer that borrows: the person's computer its agents used only the internet of was removed in the last 7 days, which ended that (ADR 0237). Null: nothing to say.",
+    }),
+    moving: z.boolean().optional().openapi({
+      description:
+        "The workspace's own computer is away for what we do to it (`maintenance` says what; a move for apps from before it): it comes back by itself. A change comes as `machine.updated`.",
+    }),
+    maintenance: MaintenanceView.nullable().optional(),
     egressWaiting: z.boolean().optional().openapi({
       description:
         "The workspace's own computer, online, has its agents waiting for their way out: its network sends them only through a proxy and none works now, so their connections are refused for a while. A change comes as `machine.updated`.",
+    }),
+    noInternet: z.enum(["own", "ours"]).nullable().optional().openapi({
+      description:
+        "Its agents wait for its internet now: `own` its own connection is down (a person's computer or a server), `ours` our side reconnects the workspace's computer. Null: nothing waits on it. Absent from an older server.",
     }),
 
     disk: z
@@ -233,6 +376,24 @@ export const Machine = z
         freeGb: z.number().openapi({ description: "Free GB on the workspace's disk." }),
         use: z.number().nullable().openapi({ description: "Share of that disk in use, 0 to 1." }),
         sharedGb: z.number().nullable().openapi({ description: "The shared folder's size in GB (measured hourly)." }),
+        sizeGb: z.number().nullable().openapi({ description: "The disk's size in GB; null from an older runner." }),
+        parts: z
+          .object({
+            projects: z.number(),
+            apps: z.number(),
+            agents: z.number(),
+            caches: z.number(),
+            system: z.number(),
+          })
+          .nullable()
+          .openapi({
+            description:
+              "What takes the disk by kind, in GB (projects and code, apps and tools, the agents' files, caches and temporary files, the system), measured every few hours on the workspace's own computer; the rest in use is everything else. Null elsewhere, or before the first measure.",
+          }),
+        agents: z.record(z.string(), z.number()).nullable().optional().openapi({
+          description:
+            "What each agent's home holds, all kinds together, in GB by agent id (the largest 200), measured with `parts`. Null or absent elsewhere, or before the first measure.",
+        }),
       })
       .nullable()
       .openapi({
@@ -244,12 +405,49 @@ export const Machine = z
   })
   .openapi("Machine");
 
+const PlanDropped = z.object({ kind: z.string(), provider: z.string().nullable() });
+
 export const ComputerTarget = z
   .union([
     z.object({ kind: z.literal("none") }),
-    z.object({ kind: z.literal("machine"), machineId: z.uuid(), name: z.string(), online: z.boolean() }),
+    z.object({
+      kind: z.literal("machine"),
+      machineId: z.uuid(),
+      name: z.string(),
+      online: z.boolean(),
+      planDropped: PlanDropped.optional().openapi({
+        description: "Set when the agent's plan is signed in only on the computer it left: sign in on this one too.",
+      }),
+    }),
   ])
   .openapi("ComputerTarget");
+
+const RightHandPlace = z
+  .object({
+    current: z.object({ machineId: z.uuid(), own: z.boolean() }).nullable().openapi({
+      description:
+        "Where your own right hand works now: a computer you connected (`own`), or the workspace's. Null: none.",
+    }),
+    fallback: z
+      .object({ reason: z.enum(["gone", "role"]), name: z.string().nullable() })
+      .nullable()
+      .openapi({
+        description:
+          "Back on the workspace's computer: the one you picked is gone (`gone`), or your role no longer lets you use your own agents' computers (`role`). `name`: that computer.",
+      }),
+    workspace: z.object({ machineId: z.uuid(), name: z.string(), online: z.boolean() }).nullable(),
+    canPick: z.boolean(),
+    computers: z.array(
+      z.object({
+        machineId: z.uuid(),
+        name: z.string(),
+        os: z.string(),
+        online: z.boolean(),
+        audience: z.enum(["owner", "people", "everyone"]).openapi({ description: "Who besides you may use it." }),
+      }),
+    ),
+  })
+  .openapi("RightHandPlace");
 
 const HostComputer = z
   .object({ machineId: z.uuid(), on: z.boolean().openapi({ description: "false: an admin stopped it here." }) })
@@ -312,6 +510,7 @@ const DeviceCode = z
     os: z.string(),
     arch: z.string(),
     hostname: z.string(),
+    model: z.string().nullable().openapi({ description: "Its maker's model (`Mac mini`), when known." }),
     version: z.string(),
     approxLocation: z.string().nullable().openapi({ description: "Roughly where the request came from, when known." }),
     createdAt: z.string(),
@@ -323,12 +522,16 @@ const DeviceCode = z
         description:
           "The code brings back this machine (same name, permissions and agents); only for people who may manage it.",
       }),
+    connected: z.object({ orgId: z.uuid().nullable() }).optional().openapi({
+      description:
+        "The computer is connected to a workspace now: confirming it in another takes it from there. `orgId` only when the person is a member of it.",
+    }),
   })
   .openapi("MachineDeviceCode");
 
 const AgentParams = OrgParams.extend({ agentId: z.uuid() });
 
-const ComputerBrain = z.enum(["claude_code", "codex", "cursor", "opencode", "grok", "antigravity"]);
+const ComputerBrain = z.enum(["claude_code", "codex", "cursor", "opencode", "grok", "antigravity", "devin"]);
 const Platform = z.string().openapi({
   description: "`mac`, `windows`, `linux`, `other` (the workspace's own computer), or the runner's `os` as reported.",
 });
@@ -342,6 +545,11 @@ const MachineOutage = z
       .boolean()
       .openapi({ description: "The workspace's own computer (ADR 0056 §10): its platform is `other`." }),
     offlineSince: z.string().openapi({ description: "ISO time of its last sign of life." }),
+    moving: z.boolean().openapi({
+      description:
+        "The workspace's own computer is away for what we do to it (`maintenance`): it comes back by itself.",
+    }),
+    maintenance: MaintenanceView.nullable().optional(),
     agents: z.array(
       z.object({
         agentId: z.uuid(),
@@ -401,6 +609,10 @@ const ComputerQueue = z
   .object({
     machineId: z.uuid(),
     name: z.string(),
+    moving: z.boolean().optional().openapi({
+      description: "It is away for what we do to it (`maintenance`): the line waits for it, back by itself.",
+    }),
+    maintenance: MaintenanceView.nullable().optional(),
     working: z.array(
       z.object({
         runId: z.uuid(),
@@ -429,9 +641,14 @@ const ComputerQueue = z
           description:
             "Who it waits for: for the head, the running turn expected to end first; behind it, the agents ahead in line.",
         }),
+        since: z.string().nullable().openapi({ description: "When it started waiting for room; null: not known." }),
         ...QueueAccess,
       }),
     ),
+    full: z.boolean().openapi({
+      description:
+        "A provider's computer, not away, where a run waits because its memory is short: a bigger computer would shorten the wait. Never for a sign-in's limit, the spacing between agents' asks, or a line held by either.",
+    }),
   })
   .openapi("ComputerQueue");
 
@@ -446,6 +663,10 @@ const MoveAgentsResult = z
     resumed: z.number().int().openapi({ description: "Waiting runs queued again on the new computer." }),
     stillWaiting: z.number().int().openapi({
       description: "Waiting runs that stay with the old computer (their cut-off turn already ran tools there).",
+    }),
+    planDropped: z.array(PlanDropped.extend({ agentId: z.uuid() })).openapi({
+      description:
+        "Moved agents whose plan is signed in only on the old computer (`kind`, a coding plan's `provider`): sign in on the new one too.",
     }),
   })
   .openapi("MoveAgentsResult");
@@ -501,6 +722,8 @@ export function machineAppRoutes(deps: AppDeps) {
       tags,
       security,
       summary: "Connected computers of the organization (every member)",
+      description:
+        "A connected computer's `hostname`, `arch`, `model`, `runnerVersion`, `lastSeenAt`, `codexSandbox`, `geminiHeld` and browser versions come empty or null unless you paired it or may configure the workspace (`canManage`).",
       request: { params: OrgParams },
       responses: { 200: json(z.object({ machines: z.array(Machine) })), ...errors },
     }),
@@ -662,6 +885,54 @@ export function machineAppRoutes(deps: AppDeps) {
     },
   );
 
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/organizations/{orgId}/machines/{machineId}/access/requests/{requestId}/refuse",
+      tags,
+      security,
+      summary:
+        "Say no to a folder an agent waits for on the computer (admins or the person who paired it), even while it is offline",
+      description:
+        "Never allows: a folder is allowed on the computer itself. The agent hears the no in its thread. An answer given first stands: `status` is the request's outcome either way.",
+      request: { params: MachineParams.extend({ requestId: z.uuid() }) },
+      responses: { 200: json(z.object({ status: z.string() })), ...errors },
+    }),
+    async (c) => {
+      const { orgId, machineId, requestId } = c.req.valid("param");
+      return c.json(await refuseFolderRequest({ db, pubsub }, c.get("user").id, orgId, machineId, requestId), 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/organizations/{orgId}/machines/{machineId}/access/pick",
+      tags,
+      security,
+      summary:
+        "Ask the agentes.chat app on the computer for a folder (admins or the person who paired it): the person there picks it",
+      description:
+        "For one agent there (`agentId`) or all of them; with `requestId`, an agent's pending folder request is shown there again. Never allows by itself. 400 `machine.no_app` where no agentes.chat app runs the computer (or it is too old): allow it there with the terminal command; 403 `machine.managed_access` on the workspace's own computer; 409 `machine.offline`.",
+      request: {
+        params: MachineParams,
+        body: body(z.object({ agentId: z.uuid().optional(), requestId: z.uuid().optional() }).strict()),
+      },
+      responses: {
+        200: json(z.object({ asked: z.literal(true) })),
+        ...errors,
+        409: errorResponse("The computer is offline (`machine.offline`)"),
+      },
+    }),
+    async (c) => {
+      const { orgId, machineId } = c.req.valid("param");
+      return c.json(
+        await askMachineFolder({ db, pubsub, hub: hub() }, c.get("user").id, orgId, machineId, c.req.valid("json")),
+        200,
+      );
+    },
+  );
+
   const CliTool = z.enum(INSTALLABLE_CLIS).openapi({ description: "`claude` (Claude Code) or `codex` (Codex)." });
   const CliInstallView = z
     .object({
@@ -708,6 +979,44 @@ export function machineAppRoutes(deps: AppDeps) {
       const limited = await cliLimited(c, userId, "check");
       if (limited) return limited;
       return c.json(await checkMachineClis({ db, pubsub, hub: hub() }, userId, orgId, machineId), 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "post",
+      path: "/organizations/{orgId}/machines/{machineId}/clis/{cli}/fetch",
+      tags,
+      security,
+      summary: "Fetch a coding CLI's pinned build on the computer again now (the apps' Try again)",
+      description:
+        "Any member: it brings the version agentes.chat already chose, nothing else (ADR 0228 §6). Where it stands comes back at once and then as `machine.updated` with `cliFetch`. 400 `machine.cli_not_fetched` when that computer doesn't fetch it by itself.",
+      request: { params: MachineParams.extend({ cli: z.enum(FETCH_NAMES) }) },
+      responses: {
+        200: json(
+          z.object({
+            fetch: z
+              .object({
+                state: z.enum(["fetching", "ready", "failed"]),
+                version: z.string(),
+                done: z.number().optional(),
+                total: z.number().nullable().optional(),
+                reason: z.enum(CLI_FETCH_FAILURES).optional(),
+              })
+              .nullable(),
+          }),
+        ),
+        429: errorResponse("Too many tries"),
+        ...errors,
+        ...cliOffline,
+      },
+    }),
+    async (c) => {
+      const { orgId, machineId, cli } = c.req.valid("param");
+      const userId = c.get("user").id;
+      const limited = await cliLimited(c, userId, "fetch");
+      if (limited) return limited;
+      return c.json(await retryCliFetch({ db, pubsub, hub: hub() }, userId, orgId, machineId, cli), 200);
     },
   );
 
@@ -940,7 +1249,24 @@ export function machineAppRoutes(deps: AppDeps) {
         "Changes come as `machine.status` and `machine.agents_moved` org events; clients also poll while an outage is shown.",
       request: { params: OrgParams },
       responses: {
-        200: json(z.object({ outages: z.array(MachineOutage), targets: z.array(OutageTarget) })),
+        200: json(
+          z.object({
+            outages: z.array(MachineOutage),
+            targets: z.array(OutageTarget),
+            noInternet: z
+              .array(
+                z.object({
+                  machineId: z.string(),
+                  cause: z.enum(["lent_offline", "lent_stalled", "ours", "own"]),
+                  agentIds: z.array(z.string()),
+                }),
+              )
+              .openapi({
+                description:
+                  'Computers online whose agents wait for the internet (the one lent "only", or their own), with those agents: never outages, so the apps show no banner for them, only the agents\' presence.',
+              }),
+          }),
+        ),
         ...errors,
       },
     }),
@@ -986,6 +1312,41 @@ export function machineAppRoutes(deps: AppDeps) {
       const { orgId, machineId } = c.req.valid("param");
       const result = await moveAgentsFromMachine(outageDeps(), c.get("user").id, orgId, machineId, c.req.valid("json"));
       return c.json(result, 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/organizations/{orgId}/me/right-hand-place",
+      tags,
+      security,
+      summary: "Where your own right hand works: the workspace's computer or one you connected (ADR 0175)",
+      request: { params: OrgParams },
+      responses: { 200: json(RightHandPlace), ...errors },
+    }),
+    async (c) => {
+      const { orgId } = c.req.valid("param");
+      return c.json(await rightHandPlaceView(db, c.get("user").id, orgId), 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
+      method: "put",
+      path: "/organizations/{orgId}/me/right-hand-place",
+      tags,
+      security,
+      summary: "Put your own right hand on a computer you connected, or with null back on the workspace's",
+      description:
+        "Only what you ask it in your own conversation with it works there; channels, routines and everything else stay on the workspace's computer. Needs your role's `own_computers` (403). A computer you didn't connect, one marked the workspace's or set up for many users: 404. Moving copies no files or sign-ins.",
+      request: { params: OrgParams, body: body(z.object({ machineId: z.uuid().nullable() })) },
+      responses: { 200: json(RightHandPlace), ...errors },
+    }),
+    async (c) => {
+      const { orgId } = c.req.valid("param");
+      const view = await setRightHandPlace({ db, pubsub }, c.get("user").id, orgId, c.req.valid("json").machineId);
+      return c.json(view, 200);
     },
   );
 
@@ -1041,11 +1402,24 @@ async function readCapped(req: Request, max: number): Promise<Uint8Array | null>
   return out;
 }
 
+const UploadPartsStart = z.object({
+  name: z.string().min(1).max(255),
+  size: z.number().int().min(1),
+  contentType: z.string().max(200).nullable(),
+});
+/** The hash of one part, or of the whole file at the finish. */
+const UploadHash = z.object({ sha256: z.string().regex(/^[0-9a-f]{64}$/) });
+
 const DeviceBody = z.object({
   name: z.string().max(80).default(""),
   os: z.string().max(20).default("other"),
   arch: z.string().max(40).default(""),
   hostname: z.string().max(200).default(""),
+  model: z
+    .string()
+    .max(100)
+    .optional()
+    .openapi({ description: 'Its maker\'s model ("MacBook Pro"): it names the computer.' }),
   version: z.string().max(40).default(""),
   protocol: z.number().int().optional(),
   workspace: z.string().max(500).optional(),
@@ -1072,7 +1446,7 @@ const HostSyncBody = z.object({
     .openapi({ description: "Organizations whose token the server refused: they get new ones." }),
 });
 
-/** The server's computer syncs every minute; this leaves room for restarts. */
+/** The server's computer syncs every minute, every 3 seconds before its first workspace; this leaves room for restarts. */
 const HOST_SYNC_LIMIT = { limit: 30, windowMs: 60_000 };
 /** Looks for a computer's programs, and installs of them, per person. */
 const CLI_LIMIT = { limit: 20, windowMs: 10 * 60_000 };
@@ -1094,7 +1468,8 @@ const DEVICE_POLL_LIMIT = { limit: 60, windowMs: 60_000 };
  * What the runner calls, with no session (ADR 0025, ADR 0036): the
  * device-code connection (`POST /api/machines/device`, `…/device/token`;
  * rate limited per address), the server's own computer's sync
- * (`POST /api/machines/host/sync`, its `HOST_COMPUTER_TOKEN`), `PUT /api/machines/uploads/{uploadId}` and
+ * (`POST /api/machines/host/sync`, its `HOST_COMPUTER_TOKEN`), `PUT /api/machines/uploads/{uploadId}` with a large
+ * file's `POST …/parts`, `PUT …/parts/{number}` and `POST …/finish` (ADR 0328), and
  * `GET /api/machines/org-logo` (its machine token) and
  * `GET /api/machines/install.sh`. No CSRF: no cookie is
  * read here. The WebSocket `/api/machines/connect` lives in `Bun.serve`
@@ -1102,6 +1477,9 @@ const DEVICE_POLL_LIMIT = { limit: 60, windowMs: 60_000 };
  */
 export function registerMachinePublicRoutes(api: OpenAPIHono, deps: AppDeps) {
   const { db, config, adapters } = deps;
+  // Counted in this process: computers ask this all day, and a row written for each call would be the server's most
+  // frequent write. Computers behind one address share its count.
+  const addressAsks = createMemoryRateLimiter();
   api.openapi(
     createRoute({
       method: "get",
@@ -1116,7 +1494,7 @@ export function registerMachinePublicRoutes(api: OpenAPIHono, deps: AppDeps) {
     async (c) => {
       c.header("Cache-Control", "no-store");
       const ip = requestIp(c.req.raw.headers, config.TRUSTED_PROXIES);
-      const limit = await adapters.rateLimiter.consume(`machine-ip:${limitIp(ip)}`, { limit: 120, windowMs: 60_000 });
+      const limit = await addressAsks.consume(limitIp(ip), { limit: 1_200, windowMs: 60_000 });
       if (!limit.allowed) return apiError(c, 429, "rate_limited", "Try again in a minute.");
       const country = c.req.header("cf-ipcountry") ?? "";
       return c.json(
@@ -1218,7 +1596,7 @@ export function registerMachinePublicRoutes(api: OpenAPIHono, deps: AppDeps) {
       const result = await pollDeviceToken({ db, pubsub: adapters.pubsub }, c.req.valid("json").deviceCode);
       if (!result.ok) return c.json({ error: result.error }, 400);
       const { ok: _ok, ...token } = result;
-      const url = `${config.PUBLIC_URL.replace(/\/+$/, "")}/org/${token.org.id}/settings/devices/${token.machineId}`;
+      const url = `${withoutTrailingSlashes(config.PUBLIC_URL)}/org/${token.org.id}/settings/devices/${token.machineId}`;
       return c.json({ ...token, url }, 200);
     },
   );
@@ -1320,6 +1698,67 @@ export function registerMachinePublicRoutes(api: OpenAPIHono, deps: AppDeps) {
     }
   });
 
+  // The same upload in parts, for a file too large for one request (ADR 0328): start, each part, finish.
+  const uploadDeps = () => ({ db, artifacts: deps.extras?.artifacts ?? missingArtifacts(), pubsub: adapters.pubsub });
+  /** Checks the machine's token and the upload's id, and answers a refusal as every route does. */
+  const uploadStep = async (c: Context, run: (id: { uploadId: string; machineId: string }) => Promise<Response>) => {
+    const auth = c.req.header("authorization") ?? "";
+    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    const machine = token ? await authenticateMachine(db, token) : null;
+    if (!machine) return apiError(c, 401, "machine.unauthorized", "This computer's token is not valid");
+    const uploadId = c.req.param("uploadId") ?? "";
+    if (!UUID.test(uploadId)) return apiError(c, 404, "upload.not_found", "Upload not found");
+    try {
+      return await run({ uploadId, machineId: machine.id });
+    } catch (error) {
+      const mapped = domainErrorResponse(error, c);
+      if (mapped) return mapped;
+      throw error;
+    }
+  };
+  /** A step's small JSON body, checked; null when it isn't one. */
+  const stepBody = async <T>(c: Context, schema: z.ZodType<T>): Promise<T | null> => {
+    const bytes = await readCapped(c.req.raw, 4096);
+    try {
+      return bytes ? (schema.safeParse(JSON.parse(new TextDecoder().decode(bytes))).data ?? null) : null;
+    } catch {
+      return null;
+    }
+  };
+  const badStep = (c: Context) => apiError(c, 400, "invalid_request", "The body isn't this step's");
+
+  api.post("/machines/uploads/:uploadId/parts", (c) =>
+    uploadStep(c, async (id) => {
+      const body = await stepBody(c, UploadPartsStart);
+      if (!body) return badStep(c);
+      const { partSize, parts, direct } = await startMachineParts(uploadDeps(), { ...id, ...body });
+      return c.json({ partSize, parts, direct }, 201);
+    }),
+  );
+  api.put("/machines/uploads/:uploadId/parts/:number", (c) =>
+    uploadStep(c, async (id) => {
+      const part = { ...id, number: Number(c.req.param("number")), sha256: c.req.header("x-agentes-sha256") ?? null };
+      await putMachinePart(uploadDeps(), part, (bytes) => readBytes(c.req.raw, bytes));
+      return c.body(null, 204);
+    }),
+  );
+  // The part straight to the bucket instead, from a runner that asks for it (`direct` in the start's answer).
+  api.post("/machines/uploads/:uploadId/parts/:number/address", (c) =>
+    uploadStep(c, async (id) => {
+      const body = await stepBody(c, UploadHash);
+      if (!body) return badStep(c);
+      const part = { ...id, ...body, number: Number(c.req.param("number")) };
+      return c.json({ address: await machinePartAddress(uploadDeps(), part) }, 200);
+    }),
+  );
+  api.post("/machines/uploads/:uploadId/finish", (c) =>
+    uploadStep(c, async (id) => {
+      const body = await stepBody(c, UploadHash);
+      if (!body) return badStep(c);
+      return c.json({ ok: true, ...(await finishMachineParts(uploadDeps(), { ...id, ...body })) }, 200);
+    }),
+  );
+
   // The bytes of a file this machine was told to fetch (`pull`), straight from storage.
   api.get("/machines/pulls/:pullId", async (c) => {
     const auth = c.req.header("authorization") ?? "";
@@ -1354,7 +1793,8 @@ export function registerMachinePublicRoutes(api: OpenAPIHono, deps: AppDeps) {
     if (!machine) return apiError(c, 401, "machine.unauthorized", "This computer's token is not valid");
     const logo = await currentOrgLogo({ db, blobs: adapters.platformBlobs }, machine.orgId);
     if (!logo) return apiError(c, 404, "org.logo_not_found", "The organization has no logo");
-    const etag = `"${logo.file}"`;
+    // The light-ink mark rides in the ETag (the runner passes it on to the app's tile), so a mark that changes is news.
+    const etag = `"${logo.file}${logo.ink}"`;
     const headers = { etag, "cache-control": "private, max-age=300", "x-content-type-options": "nosniff" };
     const match = c.req.header("if-none-match") ?? "";
     if (match.split(",").some((tag) => tag.trim().replace(/^W\//, "") === etag)) {
@@ -1365,6 +1805,48 @@ export function registerMachinePublicRoutes(api: OpenAPIHono, deps: AppDeps) {
       headers: { ...headers, "content-type": logo.contentType, "content-security-policy": "sandbox" },
     });
   });
+
+  const CliBuild = z.object({
+    url: z.string(),
+    hash: z.object({ algorithm: z.enum(["sha256", "sha512"]), value: z.string() }),
+    archive: z.enum(["file", "tar.gz", "zip"]),
+    strip: z.number().int().optional(),
+    executable: z.string(),
+    launch: z.array(z.string()).optional(),
+  });
+  api.openapi(
+    createRoute({
+      method: "get",
+      path: "/machines/cli-pins",
+      tags,
+      summary: "The coding CLIs every computer of this server is sent",
+      description:
+        "Each coding CLI's version and builds, each at its vendor's address with its hash: this server's own pins, or a newer release that went to every computer (ADR 0327). A canary's isn't here. What a machine image installs before its runner connects.",
+      responses: {
+        200: json(
+          z.object({
+            pins: z.record(z.string(), z.object({ version: z.string(), builds: z.record(z.string(), CliBuild) })),
+          }),
+        ),
+        429: errorResponse("Too many requests"),
+      },
+    }),
+    async (c) => {
+      c.header("Cache-Control", "no-store");
+      const ip = requestIp(c.req.raw.headers, config.TRUSTED_PROXIES);
+      const limit = await adapters.rateLimiter.consume(`machine-cli-pins:${limitIp(ip)}`, {
+        limit: 30,
+        windowMs: 60_000,
+      });
+      if (!limit.allowed) return apiError(c, 429, "rate_limited", "Try again in a minute.");
+      const hub = deps.extras?.sandbox?.machines?.hub;
+      const settings = cliReleaseSettingsOf(config);
+      const pins = hub?.fleetPins
+        ? await hub.fleetPins()
+        : fleetPins(settings.on ? await db.select().from(schema.cliReleases) : [], settings);
+      return c.json({ pins }, 200);
+    },
+  );
 
   api.get("/machines/install.sh", (c) =>
     c.body(installScript(config.PUBLIC_URL), 200, {

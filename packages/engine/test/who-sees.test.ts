@@ -572,8 +572,9 @@ describe("a task's audience", () => {
         end,
         timezone: "UTC",
       });
-    expect((await week(ana.id))?.worked.filter((h) => h.kind === "tasks")).toHaveLength(1);
-    expect((await week(bia.id))?.worked.filter((h) => h.kind === "tasks") ?? []).toEqual([]);
+    // The weekly card counts no closed tasks for anyone: a count of work done asks nothing of the reader.
+    expect((await week(ana.id))?.worked ?? []).toEqual([]);
+    expect((await week(bia.id))?.worked ?? []).toEqual([]);
   });
 
   test("a person removed from the workspace and an administrator demoted lose it at once", async () => {
@@ -597,7 +598,7 @@ describe("what an agent picks and reaches", () => {
     const { ana } = await team();
     const dm = await openPersonAgentDm(f.db, f.org.id, f.owner.id, f.agent.id);
     const made = async (channelId: string, more: Record<string, unknown> = {}) => {
-      const answer = await (await toolsIn(channelId))("create_issue", { title: "Tarefa", ...more });
+      const answer = await (await toolsIn(channelId))("create_issue", { title: "Tarefa", duplicate: true, ...more });
       if (answer?.type !== "result") throw new Error("no result");
       const id = (answer.output.data as { issue: { id: string } }).issue.id;
       return { said: answer.output.content, task: await getIssue(f.db, person(f.owner.id), f.org.id, { id }) };

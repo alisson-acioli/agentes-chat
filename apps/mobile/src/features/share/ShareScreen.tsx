@@ -1,11 +1,12 @@
-import { keys, useApi } from "@agenteschat/client";
+import { keys, useAllAgents, useApi } from "@agenteschat/client";
+import { writesDm } from "@agenteschat/client/lib/audience";
 import { makesAgents } from "@agenteschat/client/lib/permissions";
+import { useTrueSheetNavigation } from "@lodev09/react-native-true-sheet/navigation/expo-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { Image } from "expo-image";
-import { type NativeStackNavigationOptions, useNavigation } from "expo-router";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Keyboard, Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
+import { Keyboard, StyleSheet, View } from "react-native";
 import Animated, {
   Easing,
   useAnimatedStyle,
@@ -14,19 +15,20 @@ import Animated, {
   withSpring,
   withTiming,
 } from "react-native-reanimated";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useOrg } from "@/providers/org";
 import {
   Button,
   EmptyState,
-  fieldText,
+  GROUPED_ROW,
   GroupedHeader,
   GroupedList,
   GroupedRow,
   haptics,
   Icon,
   PixelOrbit,
-  SheetSurface,
+  SheetFoot,
+  SheetScreen,
+  SheetTitle,
   Text,
   useReducedMotion,
   useTheme,
@@ -35,16 +37,17 @@ import { router } from "@/ui/navigation";
 import { chatHref } from "../links/logic";
 import { askTargets } from "../new/logic";
 import { AgentFace } from "../shared/Face";
+import { LoadFailed } from "../shared/FirstUse";
 import { useDirectory, useErrorToast, useOrgId } from "../shared/hooks";
 import { goBack } from "../shared/parts";
 import { useConversations } from "../shared/queries";
+import { TextArea } from "../shared/TextArea";
 import { handShare } from "./handoff";
 import { clearShare, SHARE_MAX_FILES, type Shared, type SharedFile, shareMessage, useShared } from "./inbox";
 
 /** The sheet at rest shows what came and the first agents; typing the line takes the whole screen. */
 const DETENTS_REST = [0.72, 1];
 const DETENTS_TYPING = [1];
-const FACE = 36;
 const THUMB = 64;
 /** Thumbnails shown; past them, "+N" on the last one. */
 const THUMBS = 4;
@@ -60,22 +63,32 @@ const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
  * own, then the agents, the one you talk to most recently first, faces at 36; one tap picks, "Enviar para Dora" sends.
  * Sending, the agent's face catches it (a short pop, its "thinking" look, one light tap) and its conversation opens,
  * where the photos and the words go out through the conversation's own sending, so the agent starts reading at once.
+ * The send button is the sheet's foot (`SheetFoot`): it rises over the keyboard while the line is typed, so sending
+ * never waits for the keyboard to go.
  */
 export function ShareScreen() {
   const { t } = useTranslation();
-  const insets = useSafeAreaInsets();
-  const navigation = useNavigation();
+  const navigation = useTrueSheetNavigation();
   const reduced = useReducedMotion();
-  const { colors } = useTheme();
   const api = useApi();
   const orgId = useOrgId();
-  const creates = makesAgents(useOrg().org);
+  const { org } = useOrg();
+  const creates = makesAgents(org);
   const qc = useQueryClient();
   const failed = useErrorToast();
   const dir = useDirectory();
+  const everyone = useAllAgents(orgId);
   const list = useConversations();
   const shared = useShared();
-  const agents = useMemo(() => askTargets(dir.agents, list.rows), [dir.agents, list.rows]);
+  // Only the agents my roles write to in DMs (ADR 0085 addendum of 2026-12-02).
+  const agents = useMemo(
+    () =>
+      askTargets(
+        dir.agents.filter((a) => writesDm(org, a)),
+        list.rows,
+      ),
+    [dir.agents, list.rows, org],
+  );
   const [to, setTo] = useState<string | null>(null);
   const [line, setLine] = useState("");
   const [typing, setTyping] = useState(false);
@@ -88,9 +101,10 @@ export function ShareScreen() {
     return () => clearTimeout(timer);
   }, [shared]);
 
+  // Typing the line, the sheet takes the whole screen; done, it may rest lower again. The route is a TrueSheet screen
+  // (`app/(app)/_layout.tsx`): its heights are its `detents`.
   useEffect(() => {
-    const options: NativeStackNavigationOptions = { sheetAllowedDetents: typing ? DETENTS_TYPING : DETENTS_REST };
-    navigation.setOptions(options);
+    navigation.setOptions({ detents: typing ? DETENTS_TYPING : DETENTS_REST });
   }, [navigation, typing]);
 
   // What came moves toward the agent as the face catches it: one gesture, the preview leading into the face.
@@ -101,6 +115,11 @@ export function ShareScreen() {
   }));
 
   const picked = agents.find((a) => a.id === to) ?? null;
+  // Picked among the share sheet's suggestions (ADR 0213): that agent, chosen already, unless the person chose another.
+  const suggested = shared?.to?.orgId === orgId ? shared.to.agentId : null;
+  useEffect(() => {
+    if (suggested && agents.some((a) => a.id === suggested)) setTo((now) => now ?? suggested);
+  }, [suggested, agents]);
   // Cancelled or swiped away while the conversation opened: nothing is handed over, nothing replaces the screen.
   const left = useRef(false);
   useEffect(() => {
@@ -139,140 +158,101 @@ export function ShareScreen() {
   };
 
   return (
-    <SheetSurface>
-      <View style={styles.fill}>
-        <ScrollView
-          style={styles.fill}
-          // The bar rides pinned at the top of this scroll view: a form sheet tracks its first scroll view, so nothing
-          // may stand before it (a bar above it is drawn under the list).
-          stickyHeaderIndices={[0]}
-          keyboardShouldPersistTaps="handled"
-          keyboardDismissMode="on-drag"
-          showsVerticalScrollIndicator={false}
-          automaticallyAdjustKeyboardInsets
-          contentContainerStyle={styles.scroll}
-        >
-          <SheetBar>
-            <Pressable
-              onPress={cancel}
-              accessibilityRole="button"
-              hitSlop={10}
-              style={({ pressed }) => [styles.cancel, pressed && styles.pressed]}
-            >
-              <Text variant="body" tone="ink2">
-                {t("mobile.common.cancel")}
-              </Text>
-            </Pressable>
-            <Text variant="title" style={styles.title} accessibilityRole="header" numberOfLines={1}>
-              {t("mobile.share.title")}
+    <SheetScreen>
+      <SheetTitle title={t("mobile.share.title")} onClose={cancel} />
+      {!shared ? (
+        gaveUp ? (
+          // The sheet's whole content, not a line of a list: its mark over the words, with room around them.
+          <EmptyState
+            size="panel"
+            icon="share"
+            title={t("mobile.share.nothing")}
+            subtitle={t("mobile.share.nothingHint")}
+          />
+        ) : (
+          <View style={styles.waiting}>
+            <PixelOrbit color="sky" size={16} />
+            <Text variant="subhead" tone="muted">
+              {t("mobile.share.waiting")}
             </Text>
-            <View style={styles.side} />
-          </SheetBar>
-          <View style={styles.content}>
-            {!shared ? (
-              gaveUp ? (
-                // The sheet's whole content, not a line of a list: its mark over the words, with room around them.
-                <EmptyState
-                  size="panel"
-                  icon="share"
-                  title={t("mobile.share.nothing")}
-                  subtitle={t("mobile.share.nothingHint")}
-                />
-              ) : (
-                <View style={styles.waiting}>
-                  <PixelOrbit color="sky" size={16} />
-                  <Text variant="subhead" tone="muted">
-                    {t("mobile.share.waiting")}
-                  </Text>
-                </View>
-              )
-            ) : (
-              <>
-                <Animated.View style={previewStyle}>
-                  <Preview shared={shared} />
-                </Animated.View>
-                <View
-                  style={[
-                    styles.field,
-                    { backgroundColor: colors.raised, boxShadow: `0px 0px 0px 0.5px ${colors.line2}` },
-                  ]}
-                >
-                  <TextInput
-                    value={line}
-                    onChangeText={setLine}
-                    placeholder={t("mobile.share.line")}
-                    placeholderTextColor={colors.faint}
-                    onFocus={() => setTyping(true)}
-                    onBlur={() => setTyping(false)}
-                    returnKeyType="done"
-                    submitBehavior="blurAndSubmit"
-                    multiline={false}
-                    editable={!sending}
-                    style={[styles.input, fieldText("body"), { color: colors.ink }]}
-                  />
-                </View>
-                {agents.length > 0 ? (
-                  <>
-                    <GroupedHeader>{t("mobile.share.to")}</GroupedHeader>
-                    <GroupedList>
-                      {agents.map((a) => (
-                        <GroupedRow
-                          key={a.id}
-                          leading={<CatchingFace agentId={a.id} catching={sending && a.id === to} />}
-                          label={a.name}
-                          {...(a.role?.trim() ? { sub: a.role.trim() } : {})}
-                          checked={a.id === to}
-                          disabled={sending}
-                          onPress={() => {
-                            haptics.selection();
-                            setTo(a.id);
-                          }}
-                        />
-                      ))}
-                    </GroupedList>
-                  </>
-                ) : !dir.loading ? (
-                  <EmptyState
-                    size="inline"
-                    title={t("mobile.share.noAgents")}
-                    subtitle={t("mobile.share.noAgentsHint")}
-                    action={
-                      creates ? (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          label={t("mobile.share.createAgent")}
-                          onPress={() => router.replace("/new-agent")}
-                        />
-                      ) : undefined
-                    }
-                  />
-                ) : null}
-              </>
-            )}
           </View>
-        </ScrollView>
-        {shared ? (
-          <View style={[styles.bar, { paddingBottom: 12 + insets.bottom, backgroundColor: colors.grouped }]}>
-            <Button
-              variant="primary"
-              wide
-              label={picked ? t("mobile.share.send", { name: picked.name }) : t("mobile.share.pick")}
-              disabled={!picked || sending}
-              loading={sending}
-              onPress={() => void send()}
+        )
+      ) : (
+        <>
+          <Animated.View style={previewStyle}>
+            <Preview shared={shared} />
+          </Animated.View>
+          {/* The app's text field, one line here: a word to go with what came. */}
+          <TextArea
+            value={line}
+            onChangeText={setLine}
+            placeholder={t("mobile.share.line")}
+            accessibilityLabel={t("mobile.share.line")}
+            onFocus={() => setTyping(true)}
+            onBlur={() => setTyping(false)}
+            returnKeyType="done"
+            submitBehavior="blurAndSubmit"
+            multiline={false}
+            minHeight={44}
+            editable={!sending}
+          />
+          {agents.length > 0 ? (
+            <>
+              <GroupedHeader>{t("mobile.share.to")}</GroupedHeader>
+              <GroupedList>
+                {agents.map((a) => (
+                  <GroupedRow
+                    key={a.id}
+                    leading={<CatchingFace agentId={a.id} catching={sending && a.id === to} />}
+                    label={a.name}
+                    {...(a.role?.trim() ? { sub: a.role.trim() } : {})}
+                    checked={a.id === to}
+                    disabled={sending}
+                    onPress={() => {
+                      haptics.selection();
+                      setTo(a.id);
+                    }}
+                  />
+                ))}
+              </GroupedList>
+            </>
+          ) : everyone.isError && !everyone.data ? (
+            <LoadFailed error={everyone.error} onRetry={() => void everyone.refetch()} />
+          ) : dir.agents.length > 0 ? (
+            <EmptyState size="inline" title={t("mobile.share.noneTakes")} />
+          ) : !dir.loading ? (
+            <EmptyState
+              size="inline"
+              title={t("mobile.share.noAgents")}
+              subtitle={t("mobile.share.noAgentsHint")}
+              action={
+                creates ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    label={t("mobile.share.createAgent")}
+                    onPress={() => router.replace("/new-agent")}
+                  />
+                ) : undefined
+              }
             />
-          </View>
-        ) : null}
-      </View>
-    </SheetSurface>
+          ) : null}
+        </>
+      )}
+      {shared ? (
+        <SheetFoot>
+          <Button
+            variant="primary"
+            wide
+            label={picked ? t("mobile.share.send", { name: picked.name }) : t("mobile.share.pick")}
+            disabled={picked === null || sending}
+            loading={sending}
+            onPress={() => void send()}
+          />
+        </SheetFoot>
+      ) : null}
+    </SheetScreen>
   );
-}
-
-/** The sheet's bar, on the sheet's own color so the list passes under it when pinned. */
-function SheetBar({ children }: { children: ReactNode }) {
-  const { colors } = useTheme();
-  return <View style={[styles.head, { backgroundColor: colors.grouped }]}>{children}</View>;
 }
 
 /**
@@ -294,7 +274,7 @@ function CatchingFace({ agentId, catching }: { agentId: string; catching: boolea
   const style = useAnimatedStyle(() => ({ transform: [{ scale: scale.get() }] }));
   return (
     <Animated.View style={style}>
-      <AgentFace agentId={agentId} size={FACE} mode={catching ? "think" : "idle"} live={catching} />
+      <AgentFace agentId={agentId} size={GROUPED_ROW.lead} mode={catching ? "think" : "idle"} live={catching} />
     </Animated.View>
   );
 }
@@ -362,20 +342,10 @@ function Thumb({ file, more }: { file: SharedFile; more: number }) {
 }
 
 const styles = StyleSheet.create({
-  fill: { flex: 1 },
   grow: { flex: 1, minWidth: 0 },
-  // The sheet's bar as "Novo"'s: Cancelar at the left, the title centered, clear of the grabber.
-  head: { flexDirection: "row", alignItems: "center", gap: 10, minHeight: 50, marginTop: 14, paddingHorizontal: 16 },
-  cancel: { minWidth: 72, minHeight: 44, justifyContent: "center" },
-  title: { flex: 1, textAlign: "center" },
-  side: { minWidth: 72 },
-  pressed: { opacity: 0.6 },
   waiting: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, paddingVertical: 32 },
-  // 16 from the edges; the preview and the line 12 apart, the list's own header bringing its room above it.
-  scroll: { paddingBottom: 24 },
-  content: { paddingHorizontal: 16, paddingTop: 8 },
-  // What came, on a white card on the sheet's gray: thumbnails, names and text 8 apart.
-  preview: { borderRadius: 20, borderBottomLeftRadius: 6, padding: 12, gap: 8, marginBottom: 12 },
+  // What came, on the sheet's one soft card: thumbnails, names and text 8 apart.
+  preview: { borderRadius: 20, borderBottomLeftRadius: 6, padding: 12, gap: 8 },
   thumbs: { flexDirection: "row", gap: 8 },
   // Concentric with the card: its 20 corner less the 12 inside.
   thumb: { width: THUMB, height: THUMB, borderRadius: 8, overflow: "hidden" },
@@ -398,7 +368,4 @@ const styles = StyleSheet.create({
   },
   moreText: { color: "#fff", fontVariant: ["tabular-nums"] },
   fileLine: { flexDirection: "row", alignItems: "center", gap: 8, minHeight: 24 },
-  field: { flexDirection: "row", alignItems: "center", minHeight: 44, paddingHorizontal: 14, borderRadius: 14 },
-  input: { flex: 1, minWidth: 0, paddingVertical: 0 },
-  bar: { paddingHorizontal: 16, paddingTop: 12 },
 });

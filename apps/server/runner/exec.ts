@@ -1,9 +1,11 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import type { EventEmitter } from "node:events";
-import { constants } from "node:os";
+import { constants, getPriority, setPriority } from "node:os";
 import path from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import type { MachineReplies } from "@agenteschat/adapters/machine-protocol";
+import { ConsoleDecoder, consoleText } from "./console-text";
+import { windowsPython } from "./executors";
+import type { Spawn } from "./scope-gate";
 
 /** Kept per stream (head and tail when larger). */
 export const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
@@ -67,13 +69,15 @@ export class OutputBuffer {
   text(): string {
     const head = Buffer.concat(this.head);
     const tail = Buffer.concat(this.tail);
-    if (this.total <= this.limit) return Buffer.concat([head, tail]).toString("utf8");
-    return head.toString("utf8") + CUT_MARKER + tail.toString("utf8");
+    if (this.total <= this.limit) return consoleText(Buffer.concat([head, tail]));
+    return consoleText(head, { cut: true }) + CUT_MARKER + consoleText(tail, { cut: true });
   }
 }
 
 export interface ExecOptions {
   command: string;
+  /** A validated message for the child process. Closed by default. */
+  stdin?: string;
   /** Absolute, already checked against the workspace. */
   cwd: string;
   timeoutSeconds: number;
@@ -89,11 +93,28 @@ export interface ExecOptions {
   redact?: (text: string) => string;
   /** Live output holds back this many characters (the longest secret − 1), so a value split between chunks never leaves in pieces. */
   redactHold?: number;
+  /** Kept per stream in the result, in place of `MAX_OUTPUT_BYTES`. */
+  maxOutputBytes?: number;
+  /**
+   * Ends whatever the command left running in its process group once it exits: Vault keys live in its environment
+   * for this one command only (ADR 0144). Out of reach: a process that made a session of its own (`setsid`), and on
+   * Windows anything at all once the command ended (`taskkill /T` follows a tree only while its root lives).
+   */
+  endGroup?: boolean;
 }
 
-/** The platform shell, the way Node's own `shell: true` does it. */
-export function shellCommand(command: string): { file: string; args: string[]; verbatim: boolean } {
-  if (process.platform === "win32") {
+/** Use the Python detected at setup for run_code's own script. Leave user shell commands as written. */
+export function shellCommand(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+  python: () => string | null = windowsPython,
+): { file: string; args: string[]; verbatim: boolean } {
+  if (platform === "win32") {
+    const script = /^python3 ((?:\.\.\/)*\.agentes\/run-\d+\.py)$/.exec(command)?.[1];
+    if (script) {
+      const file = python();
+      if (file) return { file, args: [script], verbatim: false };
+    }
     return { file: process.env.ComSpec || "cmd.exe", args: ["/d", "/s", "/c", `"${command}"`], verbatim: true };
   }
   return { file: "/bin/sh", args: ["-c", command], verbatim: false };
@@ -102,6 +123,39 @@ export function shellCommand(command: string): { file: string; args: string[]; v
 /** `taskkill` by its full path: a bare name is looked for in the current folder first. */
 export const windowsTaskkill = () =>
   path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
+
+/** How long a command that left a background process holding its output is waited for after it exits. */
+export const BACKGROUND_WAIT_MS = 200;
+
+let lastHere = false;
+
+/**
+ * Whether agents' work goes behind everything else on this computer (`behindPerson`): it does where agents work as the
+ * person who brought it. Not in system mode, a server's, whose agents already share the processor by slice.
+ */
+export const agentsGoLast = (on: boolean) => {
+  lastHere = on;
+};
+
+/**
+ * An agent's process, just started: on a person's own computer it goes below normal, so their programs come first when
+ * the processor is short. What it starts from then on is as low (on Windows a below-normal class is handed down). Only
+ * ever lowered, and a priority that can't be set changes nothing else.
+ *
+ * What a person waits on live stays out: a call's voice, the agents' screens and phones, sign-ins and installs.
+ */
+export function behindPerson<P extends { pid?: number }>(child: P): P {
+  const low = constants.priority.PRIORITY_BELOW_NORMAL;
+  try {
+    if (lastHere && child.pid && getPriority(child.pid) < low) setPriority(child.pid, low);
+  } catch {
+    // gone already, or not allowed
+  }
+  return child;
+}
+
+/** `spawn`, for an agent's process (`behindPerson`). */
+export const spawnBehind: Spawn = (file, args, options) => behindPerson(spawn(file, args, options));
 
 /** Kills the command and everything it started. */
 export function killTree(
@@ -138,6 +192,36 @@ export function killTree(
       // already gone
     }
   }
+}
+
+/** How long `endTree` waits after SIGTERM before it kills what is left. */
+export const END_GRACE_MS = 10_000;
+
+/**
+ * Asks the command and everything it started to end, and kills what is left after `graceMs`. Claude Code saves a
+ * refreshed sign-in before it exits on SIGTERM; killed outright mid-refresh, the provider has already rotated the
+ * refresh token the folder still holds, and that sign-in is lost.
+ */
+export function endTree(child: Parameters<typeof killTree>[0], graceMs = END_GRACE_MS) {
+  killTree(child, "SIGTERM");
+  setTimeout(() => killTree(child, "SIGKILL"), graceMs).unref?.();
+}
+
+/**
+ * Every process under `pid` on macOS and Linux, from `ps`, even those in a process group of their own (Claude Code
+ * starts each shell command detached); empty when `ps` can't say.
+ */
+export function descendantPids(pid: number): number[] {
+  const ps = spawnSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8", timeout: 5000 });
+  const children = new Map<number, number[]>();
+  for (const row of (ps.stdout ?? "").split("\n")) {
+    const [child, parent] = row.trim().split(/\s+/).map(Number);
+    if (!child || !parent) continue;
+    children.set(parent, [...(children.get(parent) ?? []), child]);
+  }
+  const found: number[] = [];
+  for (let i = -1; i < found.length; i++) found.push(...(children.get(i < 0 ? pid : (found[i] as number)) ?? []));
+  return found;
 }
 
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
@@ -192,14 +276,14 @@ export function runCommand(opts: ExecOptions): Promise<ExecReply> {
   return new Promise<ExecReply>((resolve) => {
     const shell = shellCommand(opts.command);
     const clean = opts.redact ?? ((text: string) => text);
-    const stdout = new OutputBuffer();
-    const stderr = new OutputBuffer();
+    const stdout = new OutputBuffer(opts.maxOutputBytes);
+    const stderr = new OutputBuffer(opts.maxOutputBytes);
     let timedOut = false;
     let canceled = false;
     let done = false;
     let streamed = 0;
     const pending = { stdout: "", stderr: "" };
-    const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
+    const decoders = { stdout: new ConsoleDecoder(), stderr: new ConsoleDecoder() };
     const timers: ReturnType<typeof setTimeout>[] = [];
 
     const held = { stdout: "", stderr: "" };
@@ -232,10 +316,10 @@ export function runCommand(opts: ExecOptions): Promise<ExecReply> {
 
     let child: ChildProcess;
     try {
-      child = spawn(shell.file, shell.args, {
+      child = spawnBehind(shell.file, shell.args, {
         cwd: opts.cwd,
         env: opts.env ? { ...process.env, ...opts.env } : process.env,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [opts.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
         detached: process.platform !== "win32",
         windowsHide: true,
         windowsVerbatimArguments: shell.verbatim,
@@ -246,10 +330,15 @@ export function runCommand(opts: ExecOptions): Promise<ExecReply> {
       return;
     }
 
+    if (opts.stdin !== undefined) {
+      child.stdin?.on("error", () => {}); // The CLI may exit before reading its input.
+      child.stdin?.end(opts.stdin);
+    }
+
     // Redacted before it is kept (ADR 0144): the cut of a long output (its head and tail) can't split a value in
     // two and leave each half readable. The last `hold` characters wait for the next chunk, as live output does.
     const keptHeld = { stdout: "", stderr: "" };
-    const keepDecoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
+    const keepDecoders = { stdout: new ConsoleDecoder(), stderr: new ConsoleDecoder() };
     const keep = (stream: "stdout" | "stderr", text: string, final = false) => {
       const out = clean(keptHeld[stream] + text);
       const cut = final ? out.length : Math.max(0, out.length - hold);
@@ -266,7 +355,8 @@ export function runCommand(opts: ExecOptions): Promise<ExecReply> {
 
     const stop = () => {
       killTree(child, "SIGTERM");
-      timers.push(setTimeout(() => killTree(child, "SIGKILL"), KILL_GRACE_MS));
+      // Not in `timers`: the shell may exit before a child that ignores SIGTERM, and finish() must not spare it.
+      setTimeout(() => killTree(child, "SIGKILL"), KILL_GRACE_MS).unref?.();
     };
 
     const finish = (code: number | null, signal: NodeJS.Signals | null, spawnError?: Error) => {
@@ -282,9 +372,14 @@ export function runCommand(opts: ExecOptions): Promise<ExecReply> {
       if (opts.redact) {
         for (const stream of ["stdout", "stderr"] as const) keep(stream, keepDecoders[stream].end(), true);
       }
-      // A background process may hold the pipes open; don't wait for it.
-      child.stdout?.destroy();
-      child.stderr?.destroy();
+      // A background process may hold the pipes open; don't wait for it. Closing them would kill it (SIGPIPE at its
+      // next write, `nohup` or not), so they are drained instead. A command given Vault keys gets its group ended.
+      for (const pipe of [child.stdout, child.stderr]) {
+        pipe?.removeAllListeners("data");
+        pipe?.resume();
+        (pipe as { unref?: () => void } | null)?.unref?.();
+      }
+      if (opts.endGroup) endTree(child, KILL_GRACE_MS);
       if (spawnError) {
         resolve({ exitCode: 127, stdout: clean(stdout.text()), stderr: spawnError.message, timedOut: false });
         return;
@@ -330,7 +425,7 @@ export function runCommand(opts: ExecOptions): Promise<ExecReply> {
     events.on("close", (code: number | null, signal: NodeJS.Signals | null) => finish(code, signal));
     events.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
       // `close` waits for the pipes; give them a moment, then answer anyway.
-      timers.push(setTimeout(() => finish(code, signal), 1000));
+      timers.push(setTimeout(() => finish(code, signal), BACKGROUND_WAIT_MS));
     });
   });
 }

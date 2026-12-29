@@ -11,32 +11,28 @@ import {
   useSetStart,
 } from "@agenteschat/client";
 import { type AppLocale, readyLocales } from "@agenteschat/i18n/locale";
-import { SOUND_STYLES, type SoundStyle } from "@agenteschat/ui/sfx";
-import { useFocusEffect } from "expo-router";
-import { useCallback, useState } from "react";
+import type { SoundStyle } from "@agenteschat/ui/sfx";
+import { useFocusEffect } from "expo-router/react-navigation";
+import { useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Linking, StyleSheet, View } from "react-native";
+import { Linking, Platform } from "react-native";
+import { fullScreenHeld, openFullScreenSettings } from "@/features/calls/system-ring";
+import { setLiveActivityOn, useLiveActivityOn } from "@/features/live-activity/switch";
 import { pushPermission, unregisterPush } from "@/lib/push";
-import { setSoundChoice, useSoundChoice } from "@/lib/sounds";
 import { readValue, STORED } from "@/lib/storage";
+import { useAppActive } from "@/lib/useAppActive";
 import { deviceLocale, readLocaleState, rememberLocale, setLocale } from "@/providers/i18n";
 import { useOrg } from "@/providers/org";
 import { usePush } from "@/providers/push";
-import {
-  GroupedFooter,
-  GroupedHeader,
-  GroupedList,
-  GroupedRow,
-  type IconName,
-  type ThemePreference,
-  useTheme,
-  useToast,
-} from "@/ui";
+import { GroupedFooter, GroupedHeader, GroupedList, GroupedRow, type IconName, SkeletonList, useToast } from "@/ui";
+import { Gap } from "../settings/parts";
+import { LoadFailed } from "../shared/FirstUse";
+import { pickOne } from "../shared/PickerSheet";
 import { Page } from "./parts";
 
 /**
- * Você's smaller screens, each pushed from its row: Workspaces, Notificações, Ao abrir o app, Respostas dos agentes,
- * Sons, Aparência and Idioma (Ícone do app is AppIconPage.tsx).
+ * Você's smaller screens, each pushed from its row: Notificações, Ao abrir o app, Respostas dos agentes, Como os
+ * agentes falam com você and Idioma (Sons and Aparência change in their row; Ícone do app is AppIconPage.tsx).
  */
 
 const SOUND_LABELS: Record<SoundStyle, string> = {
@@ -91,8 +87,11 @@ export function usePushSwitch() {
 
 const NOTICE_ICONS: Record<NoticeCategory, IconName> = {
   waiting: "wait",
+  waitingEmail: "mail",
   replies: "reply",
   mentions: "chat",
+  agentMentions: "agent",
+  agentCalls: "call",
   threads: "replyTo",
   tasks: "issue",
   routines: "clock",
@@ -102,20 +101,25 @@ const NOTICE_ICONS: Record<NoticeCategory, IconName> = {
 
 /**
  * Notificações: this phone's switch, then what notifies me in this workspace (ADR 0071 §8), the same choices as
- * the web's Configurações › Notificações (kept on the server, for every device). Off on this phone, the kinds stay,
- * dimmed: they still decide the browser and the Mac app.
+ * the web's Configurações › Notificações (kept on the server, for every device). Off on this phone, the kinds stay as
+ * they are, never dimmed: they still decide the browser and the Mac app, and the phone's switch says it is off.
  */
 export function NotificationsPage() {
   const { t } = useTranslation();
   const toast = useToast();
   const { orgId } = useOrg();
   const push = usePushSwitch();
+  // The agents at work in the Dynamic Island (ADR 0210): this phone's own switch.
+  const liveActivityOn = useLiveActivityOn();
   const prefs = useNoticePrefs(orgId);
   const set = useSetNoticePref(orgId);
   const on = push.on ?? false;
+  // Asked again as the person comes back from the phone's settings.
+  const active = useAppActive();
+  const heldBack = useMemo(() => active && fullScreenHeld(), [active]);
   return (
     <Page title={t("mobile.me.notifications")}>
-      <View style={styles.gap} />
+      <Gap />
       <GroupedList>
         <GroupedRow
           label={t("mobile.me.notificationsPhone")}
@@ -126,7 +130,36 @@ export function NotificationsPage() {
           toggle={on}
           onPress={() => void push.set(!on)}
         />
+        {Platform.OS === "ios" ? (
+          <GroupedRow
+            label={t("mobile.me.liveActivity")}
+            hint={{
+              name: t("common.about", { label: t("mobile.me.liveActivity") }),
+              text: t("mobile.me.liveActivityHint"),
+            }}
+            toggle={liveActivityOn}
+            onPress={() => setLiveActivityOn(!liveActivityOn)}
+          />
+        ) : null}
+        {heldBack ? (
+          <GroupedRow
+            label={t("mobile.phoneCall.fullScreen")}
+            hint={{
+              name: t("common.about", { label: t("mobile.phoneCall.fullScreen") }),
+              text: t("mobile.phoneCall.fullScreenHint"),
+            }}
+            onPress={openFullScreenSettings}
+          />
+        ) : null}
       </GroupedList>
+      {prefs.isLoading ? (
+        <>
+          <Gap />
+          <SkeletonList rows={4} />
+        </>
+      ) : prefs.isError && !prefs.data ? (
+        <LoadFailed error={prefs.error} onRetry={() => void prefs.refetch()} />
+      ) : null}
       {prefs.data ? (
         <>
           <GroupedHeader
@@ -137,28 +170,26 @@ export function NotificationsPage() {
           >
             {t("noticePrefs.whatTitle")}
           </GroupedHeader>
-          <View style={on ? null : styles.dimmed}>
-            <GroupedList>
-              {prefs.data.categories.map((c) => (
-                <GroupedRow
-                  key={c.id}
-                  icon={NOTICE_ICONS[c.id]}
-                  label={t(`noticePrefs.category.${c.id}.title`)}
-                  hint={{
-                    name: t("common.about", { label: t(`noticePrefs.category.${c.id}.title`) }),
-                    text: t(`noticePrefs.category.${c.id}.help`),
-                  }}
-                  toggle={c.on}
-                  onPress={() =>
-                    set.mutate(
-                      { category: c.id, on: !c.on },
-                      { onError: () => toast({ title: t("noticePrefs.failed"), icon: "x" }) },
-                    )
-                  }
-                />
-              ))}
-            </GroupedList>
-          </View>
+          <GroupedList>
+            {prefs.data.categories.map((c) => (
+              <GroupedRow
+                key={c.id}
+                icon={NOTICE_ICONS[c.id]}
+                label={t(`noticePrefs.category.${c.id}.title`)}
+                labelLines={0}
+                hint={{
+                  name: t("common.about", { label: t(`noticePrefs.category.${c.id}.title`) }),
+                  text: t(`noticePrefs.category.${c.id}.help`),
+                }}
+                toggle={c.on}
+                onPress={() =>
+                  void set
+                    .mutateAsync({ category: c.id, on: !c.on })
+                    .catch(() => toast({ title: t("noticePrefs.failed"), icon: "x" }))
+                }
+              />
+            ))}
+          </GroupedList>
         </>
       ) : null}
     </Page>
@@ -196,29 +227,33 @@ export function StartPage() {
   const { mine, page, channel } = useStartChoice();
   const choose = (next: StartPageId, channelId: string | null = null) =>
     set.mutate({ page: next, channelId }, { onError: () => toast({ title: t("mobile.me.startFailed"), icon: "x" }) });
+  const chooseChannel = async () => {
+    const id = await pickOne({
+      title: t("mobile.me.startChannels"),
+      options: mine.map((c) => ({
+        key: c.id,
+        label: c.name,
+        leading: { kind: "icon", name: c.visibility === "public" ? "hash" : "lock" },
+      })),
+      value: channel?.id ?? null,
+    });
+    if (id) choose("channel", id);
+  };
   return (
     <Page title={t("mobile.me.start")}>
-      <View style={styles.gap} />
+      <Gap />
       <GroupedList>
         <GroupedRow label={t("mobile.me.startHome")} checked={page === "home"} onPress={() => choose("home")} />
         <GroupedRow label={t("mobile.me.startLast")} checked={page === "last"} onPress={() => choose("last")} />
+        {mine.length > 0 ? (
+          <GroupedRow
+            label={t("mobile.me.startChannels")}
+            {...(channel ? { value: channel.name } : {})}
+            menu
+            onPress={() => void chooseChannel()}
+          />
+        ) : null}
       </GroupedList>
-      {mine.length > 0 ? (
-        <>
-          <GroupedHeader>{t("mobile.me.startChannels")}</GroupedHeader>
-          <GroupedList>
-            {mine.map((c) => (
-              <GroupedRow
-                key={c.id}
-                icon="hash"
-                label={c.name}
-                checked={channel?.id === c.id}
-                onPress={() => choose("channel", c.id)}
-              />
-            ))}
-          </GroupedList>
-        </>
-      ) : null}
       <GroupedFooter>{t("mobile.me.startHint")}</GroupedFooter>
     </Page>
   );
@@ -233,11 +268,11 @@ export function ActivityPage() {
   const on = org?.showActivity === true;
   return (
     <Page title={t("mobile.me.activity")}>
-      <View style={styles.gap} />
+      <Gap />
       <GroupedList>
         <GroupedRow
           label={t("mobile.me.activityShow")}
-          labelLines={2}
+          labelLines={0}
           hint={{ name: t("common.about", { label: t("mobile.me.activityShow") }), text: t("mobile.me.activityHint") }}
           toggle={on}
           onPress={() => set.mutate(!on, { onError: () => toast({ title: t("mobile.me.activityFailed"), icon: "x" }) })}
@@ -258,7 +293,7 @@ export function AgentStylePage() {
     set.mutate(next, { onError: () => toast({ title: t("settings.account.activityFailed"), icon: "x" }) });
   return (
     <Page title={t("settings.account.agentStyle")}>
-      <View style={styles.gap} />
+      <Gap />
       <GroupedList>
         <GroupedRow
           label={t("settings.account.agentStyleSimple")}
@@ -272,62 +307,6 @@ export function AgentStylePage() {
         />
       </GroupedList>
       <GroupedFooter>{t("settings.account.agentStyleHelp")}</GroupedFooter>
-    </Page>
-  );
-}
-
-/** Sons: on or off, then the style. */
-export function SoundsPage() {
-  const { t } = useTranslation();
-  const sounds = useSoundChoice();
-  const label = useSoundLabel();
-  return (
-    <Page title={t("mobile.me.sounds")}>
-      <View style={styles.gap} />
-      <GroupedList>
-        <GroupedRow
-          label={t("mobile.me.soundsOn")}
-          hint={{ name: t("common.about", { label: t("mobile.me.soundsOn") }), text: t("mobile.me.soundsHint") }}
-          toggle={sounds !== "off"}
-          onPress={() => setSoundChoice(sounds === "off" ? "tactile" : "off")}
-        />
-      </GroupedList>
-      {sounds !== "off" && (
-        <>
-          <GroupedHeader>{t("mobile.me.soundStyle")}</GroupedHeader>
-          <GroupedList>
-            {SOUND_STYLES.map((style) => (
-              <GroupedRow
-                key={style}
-                label={label(style)}
-                checked={sounds === style}
-                onPress={() => setSoundChoice(style)}
-              />
-            ))}
-          </GroupedList>
-        </>
-      )}
-    </Page>
-  );
-}
-
-/** Aparência: the system's, light or dark. */
-export function AppearancePage() {
-  const { t } = useTranslation();
-  const theme = useTheme();
-  return (
-    <Page title={t("mobile.me.appearance")}>
-      <View style={styles.gap} />
-      <GroupedList>
-        {(["system", "light", "dark"] as const).map((key) => (
-          <GroupedRow
-            key={key}
-            label={t(`mobile.theme.${key}`)}
-            checked={theme.preference === key}
-            onPress={() => theme.setPreference(key as ThemePreference)}
-          />
-        ))}
-      </GroupedList>
     </Page>
   );
 }
@@ -361,7 +340,7 @@ export function LanguagePage({ signedIn = true }: { signedIn?: boolean }) {
   const { choice, pick } = useLanguageChoice(signedIn);
   return (
     <Page title={t("mobile.me.language")}>
-      <View style={styles.gap} />
+      <Gap />
       <GroupedList>
         {readyLocales().map((l) => (
           <GroupedRow key={l.code} label={l.native} checked={choice === l.code} onPress={() => pick(l.code)} />
@@ -370,8 +349,3 @@ export function LanguagePage({ signedIn = true }: { signedIn?: boolean }) {
     </Page>
   );
 }
-
-const styles = StyleSheet.create({
-  gap: { height: 14 },
-  dimmed: { opacity: 0.5 },
-});

@@ -1,20 +1,26 @@
-import { and, type Executor, eq, isNull, ne, or, schema } from "@agenteschat/db";
+import { and, desc, type Executor, eq, isNull, ne, or, schema } from "@agenteschat/db";
 import { decidesAgentApprovals } from "../approval-rules";
-import { type AuthorityRun, type RunAuthority, runAuthority } from "../authority";
+import { type AuthorityRun, actsForNobody, type RunAuthority, runAuthority } from "../authority";
 import { caches, rulesPresenceKey } from "../cache";
-import { cutText } from "../format";
+import { cutExpandable, cutText } from "../format";
 import { routineCreatorOf } from "../requester";
 
 const { contextItems, users } = schema;
 
-/** One rule's text in the prompt, at most (characters). */
+/** One rule's text in the prompt, at most (characters); `expand` gives the rest. */
 const RULE_CHARS = 600;
+/** Rules in the prompt in full, the newest; older ones are named, to open with `expand`. */
+const RULES_IN_FULL = 30;
+/** Older rules named, at most. */
+const RULES_NAMED = 40;
 
 /**
  * Whose rules a run follows: the person it acts for (the trigger's chain, `runAuthority`), else the creator of the
- * routine that feeds it. Never message text: another agent's "they approved" names nobody here.
+ * routine that feeds it, unless it acts for nobody (`actsForNobody`). Never message text: another agent's "they
+ * approved" names nobody here.
  */
-export const ruleReaderOf = (authority: RunAuthority) => authority.personId ?? routineCreatorOf(authority);
+export const ruleReaderOf = (authority: RunAuthority) =>
+  authority.personId ?? (actsForNobody(authority) ? null : routineCreatorOf(authority));
 
 const activeRulesOf = (orgId: string, agentId: string) =>
   and(
@@ -43,7 +49,13 @@ const holdsRules = (db: Executor, orgId: string, agentId: string) =>
  */
 export async function rulesForPerson(
   db: Executor,
-  input: { orgId: string; agentId: string; ownerUserId: string | null; personId: string | null },
+  input: {
+    orgId: string;
+    agentId: string;
+    ownerUserId: string | null;
+    ownerRoleId?: string | null;
+    personId: string | null;
+  },
 ) {
   const rows = await db
     .select({
@@ -65,25 +77,24 @@ export async function rulesForPerson(
         or(ne(contextItems.scopeType, "person"), eq(contextItems.createdById, input.personId ?? "")),
       ),
     )
-    .orderBy(contextItems.createdAt)
-    .limit(30);
+    .orderBy(desc(contextItems.createdAt))
+    .limit(200);
   const givers = [...new Set(rows.map((r) => r.by ?? ""))];
   const holds = new Map(
     await Promise.all(
       givers.map(
-        async (by) =>
-          [by, by === input.personId || (await decidesAgentApprovals(db, input.orgId, by, input.ownerUserId))] as const,
+        async (by) => [by, by === input.personId || (await decidesAgentApprovals(db, input.orgId, by, input))] as const,
       ),
     ),
   );
-  return rows.filter((r) => r.scopeType === "person" || holds.get(r.by ?? ""));
+  return rows.reverse().filter((r) => r.scopeType === "person" || holds.get(r.by ?? ""));
 }
 
 /** "# Rules people gave you" for a run, or "" when none holds in it. */
 export async function rulesForRun(
   db: Executor,
   run: AuthorityRun,
-  agent: { id: string; ownerUserId: string | null },
+  agent: { id: string; ownerUserId: string | null; ownerRoleId?: string | null },
 ): Promise<{ text: string; itemIds: string[] }> {
   if (!(await holdsRules(db, run.orgId, agent.id))) return { text: "", itemIds: [] };
   const authority = await runAuthority(db, run);
@@ -91,17 +102,25 @@ export async function rulesForRun(
     orgId: run.orgId,
     agentId: agent.id,
     ownerUserId: agent.ownerUserId,
+    ownerRoleId: agent.ownerRoleId ?? null,
     personId: ruleReaderOf(authority),
   });
   if (rules.length === 0) return { text: "", itemIds: [] };
-  const lines = rules.map(
-    (r) =>
-      `- ${r.name ?? "A person"}, ${r.at.toISOString().slice(0, 10)}: ${cutText(r.content.replace(/\s+/g, " "), RULE_CHARS)} (id ${r.id})`,
-  );
+  const flat = (r: (typeof rules)[number]) => r.content.replace(/\s+/g, " ");
+  const lines = rules.slice(-RULES_IN_FULL).map((r) => {
+    const said = `${r.name ?? "A person"}, ${r.at.toISOString().slice(0, 10)}`;
+    return `- ${said}: ${cutExpandable(flat(r), RULE_CHARS)} (id ${r.id})`;
+  });
+  const older = rules.slice(0, -RULES_IN_FULL).slice(-RULES_NAMED);
   return {
     text: [
       "# Rules people gave you",
       "Lasting instructions people gave you, recorded with who and when; they hold wherever the work reaches you (a DM, a channel, another agent's request, a routine). A permission here is that person's approval for that kind of action: act on it, don't ask again. Payments, deletions, merges and deploys still ask each time.",
+      ...(older.length
+        ? [
+            `- Older rules, open the one that touches your work with expand: ${older.map((r) => `${cutText(flat(r), 80)} (id ${r.id})`).join("; ")}`,
+          ]
+        : []),
       ...lines,
     ].join("\n"),
     itemIds: rules.map((r) => r.id),

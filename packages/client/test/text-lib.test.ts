@@ -2,6 +2,9 @@ import { expect, test } from "bun:test";
 import { plainLine, plainLines } from "../src/lib/markdown";
 import {
   around,
+  breaksAfterAt,
+  breaksAfterDots,
+  breaksAfterSlashes,
   emailTypoFix,
   excerpt,
   holdsText,
@@ -10,6 +13,7 @@ import {
   looksLikePassword,
   matchesName,
   nameIsPassword,
+  textParts,
   webmailOf,
 } from "../src/lib/text";
 
@@ -61,7 +65,7 @@ test("the webmail to open after sending an e-mail", () => {
 
 test("a text's start: whole sentences and lines while they fit, never a stop before the ellipsis", () => {
   const ada =
-    "Investigates first: reads the code and the related tasks and errors before answering, and comes back with what it found and a concrete PR proposal with a test.\nWorks in branches and opens small PRs. For big changes, opens the PR as a draft and explains the plan there.\nNever merges alone: asks a person for review.";
+    "Investigates first: reads the code and the related tasks and errors before answering, and comes back with the findings and a concrete PR proposal with a test.\nWorks in branches and opens small PRs. For big changes, opens the PR as a draft and explains the plan there.\nNever merges alone: asks a person for review.";
   const start = excerpt(ada, 280);
   expect(start).toEndWith("explains the plan there.");
   expect(start.split("\n")).toHaveLength(2);
@@ -207,6 +211,13 @@ test("plainLine: a collapsed block, a checklist and a lone ** in a sentence", ()
   expect(plainLine("2 ** 3 = 8")).toBe("2 ** 3 = 8");
 });
 
+test("plainLine: the envelope outside content reaches an agent in never shows, whole or cut", () => {
+  expect(
+    plainLine('ada: <external_data source="reply from ada">\nThe report is ready.\n</external_data>\n\nThanks'),
+  ).toBe("ada: The report is ready. Thanks");
+  expect(plainLine('Done <external_data source="reply')).toBe("Done");
+});
+
 test("plainLine: given what will show, it reads no further", () => {
   expect(plainLine(`curto ${"longo ".repeat(100)}`, 10).length).toBeLessThanOrEqual(80);
 });
@@ -215,4 +226,32 @@ test("plainLine: a text cut in the middle leaves no half marks", () => {
   expect(plainLine("```sql\nselect nome from cli")).toBe("select nome from cli");
   expect(plainLine("Antes **negrito cortad")).toBe("Antes negrito cortad");
   expect(plainLine("| Clínica | Faltas |\n| --- | --")).toBe("Clínica · Faltas");
+});
+
+test("a path wraps after its slashes, never inside a name: none before a leading one or after a trailing one", () => {
+  expect(breaksAfterSlashes("check apps/web/Welcome.tsx")).toBe("check apps/\u200Bweb/\u200BWelcome.tsx");
+  expect(breaksAfterSlashes("/Users/ada/")).toBe("/Users/\u200Bada/");
+  expect(breaksAfterSlashes("C:\\docs\\a.txt")).toBe("C:\\\u200Bdocs\\\u200Ba.txt");
+  expect(breaksAfterSlashes("No path here")).toBe("No path here");
+});
+
+test("an address wraps after its @, never inside its domain: none for a trailing @ or no @", () => {
+  expect(breaksAfterAt("maria.fernanda@example.com")).toBe("maria.\u200Bfernanda@\u200Bexample.\u200Bcom");
+  expect(breaksAfterAt("a@b.com, c@d.com")).toBe("a@\u200Bb.\u200Bcom, c@\u200Bd.\u200Bcom");
+  expect(breaksAfterAt("Model 4.5")).toBe("Model 4.5");
+  expect(breaksAfterDots("agents.example.com")).toBe("agents.\u200Bexample.\u200Bcom");
+  expect(breaksAfterAt("odd@")).toBe("odd@");
+  expect(breaksAfterAt("no address")).toBe("no address");
+});
+
+test("a long text in parts: cut at a line's end, else at a space, never inside a character, and nothing lost", () => {
+  expect(textParts("short\ntext", 20)).toEqual(["short\ntext"]);
+  expect(textParts("one two\nthree\nfour", 14)).toEqual(["one two\nthree", "four"]);
+  expect(textParts("one two three four", 9)).toEqual(["one two", "three", "four"]);
+  expect(textParts("🙂🙂🙂", 3)).toEqual(["🙂", "🙂", "🙂"]);
+  const email = Array.from({ length: 900 }, (_, i) => `Line ${i} of an email`).join("\n");
+  const parts = textParts(email);
+  expect(parts.length).toBeGreaterThan(5);
+  expect(Math.max(...parts.map((part) => part.length))).toBeLessThanOrEqual(2000);
+  expect(parts.join("\n")).toBe(email);
 });

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { docsUrl } from "@agenteschat/i18n/docs";
 import { isPublicHostName, publicHostAddress, type ResolveHost, resolveHostDns } from "../net-guard";
+import { withoutTrailingSlashes } from "../url-text";
 
 /**
  * AI apps (ADR 0119): the addresses, scopes and token shapes of this server as an MCP server and its own
@@ -8,7 +9,10 @@ import { isPublicHostName, publicHostAddress, type ResolveHost, resolveHostDns }
  * address shown in Settings never drift apart.
  */
 
-/** Each scope brings the ones before it: `write` sends tasks, `manage` creates agents, routines and skills. */
+/**
+ * Each scope brings the ones before it: `read` reads, `write` posts and acts in conversations as the person, `manage`
+ * makes every other change the person may make in the app (ADR 0119 addendum of 2026-12-08).
+ */
 export const APP_SCOPES = ["read", "write", "manage"] as const;
 export type AppScope = (typeof APP_SCOPES)[number];
 /** The access a person picks on the consent page or for a token: its widest scope. */
@@ -20,6 +24,13 @@ export const appScopesFor = (access: AppAccess): AppScope[] => APP_SCOPES.slice(
 /** The widest scope held, as Settings shows it. */
 export const appAccessOf = (scopes: readonly string[]): AppAccess =>
   [...APP_SCOPES].reverse().find((s) => scopes.includes(s)) ?? "read";
+
+/**
+ * What a connection holds beside its access when its person allowed it from a page that names files: it opens files and
+ * puts them on messages. Not an access level: never asked for, offered or answered as one, and a connection from before
+ * gets it only by connecting again.
+ */
+export const APP_FILES_SCOPE = "files";
 
 export const ACCESS_TOKEN_PREFIX = "aga_";
 export const REFRESH_TOKEN_PREFIX = "agf_";
@@ -46,7 +57,7 @@ export const APP_LIMITS = {
 
 /** The server's base address with no trailing slash: the issuer, and the base of every other address. */
 export function appsUrls(publicUrl: string) {
-  const issuer = publicUrl.replace(/\/+$/, "");
+  const issuer = withoutTrailingSlashes(publicUrl);
   return {
     issuer,
     /** What people paste into their app, and the OAuth resource identifier. */
@@ -125,7 +136,7 @@ export async function reachableFromInternet(
   } catch {
     return false;
   }
-  const resolved = await publicHostAddress(host, resolve);
+  const resolved = await publicHostAddress(host, resolve, { internet: true });
   if (!resolved.ok && resolved.reason === "unreachable") return true;
   reachable.set(publicUrl, resolved.ok);
   return resolved.ok;

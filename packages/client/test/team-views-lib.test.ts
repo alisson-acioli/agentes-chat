@@ -10,7 +10,6 @@ import {
   noSectorsCopy,
   reportsOf,
   reportsTo,
-  sectorGap,
   sectorLineChanges,
   sectorReach,
   sectorSupervisor,
@@ -46,7 +45,7 @@ describe("Equipe's views (ADR 0148)", () => {
     expect(noSectorsCopy(false).text).toBe("team.sectors.emptyViewer");
   });
 
-  test("the list: a filter, then a search by name, role or a channel's name", () => {
+  test("the list: a filter, then a search by name, role, department or a channel's name", () => {
     const names = (list: TeamAgent[]) => list.map((a) => a.name);
     const all = [ada, kai, milo];
     const base = { q: "", meId: "u-amara", channelName: (id: string) => ({ "c-eng": "engenharia" })[id] };
@@ -56,6 +55,8 @@ describe("Equipe's views (ADR 0148)", () => {
     expect(names(filterTeam(all, { ...base, filter: "waiting", waitingIds: new Set(["Kai"]) }))).toEqual(["Kai"]);
     expect(names(filterTeam(all, { ...base, filter: "all", q: "ENGEN" }))).toEqual(["Ada", "Kai"]);
     expect(names(filterTeam(all, { ...base, filter: "all", q: "finan" }))).toEqual(["Milo"]);
+    const sectorName = (id: string) => (id === "Milo" ? "Diretoria" : undefined);
+    expect(names(filterTeam(all, { ...base, filter: "all", q: "diret", sectorName }))).toEqual(["Milo"]);
   });
 
   test("sorting by a column puts the empty ones last either way", () => {
@@ -80,6 +81,25 @@ describe("Equipe's views (ADR 0148)", () => {
     expect(chartByPerson([kai], [], members).map((c) => c.personId)).toEqual([null]);
   });
 
+  test("a role that answers for agents (ADR 0085, addendum of 2026-11-21): its own column, mine when I hold it", () => {
+    const ops = agent("Ops", { ownerRoleId: "r-tech" });
+    expect(reportsTo(ops, [eng], members)).toBe("role:r-tech");
+    const cols = chartByPerson([ada, ops, milo], [eng], members);
+    expect(cols.map((c) => [c.personId, c.roleId, c.agents.map((a) => a.name)])).toEqual([
+      ["u-lukas", null, ["Ada"]],
+      [null, "r-tech", ["Ops"]],
+      ["u-amara", null, ["Milo"]],
+    ]);
+    const names = (list: TeamAgent[]) => list.map((a) => a.name);
+    const base = { q: "", meId: "u-amara" };
+    expect(names(filterTeam([ops, milo, kai], { ...base, filter: "mine", myRoleIds: ["r-tech"] }))).toEqual([
+      "Ops",
+      "Milo",
+    ]);
+    expect(names(filterTeam([ops, milo, kai], { ...base, filter: "mine" }))).toEqual(["Milo"]);
+    expect(names(filterTeam([ops, milo, kai], { ...base, filter: "noOwner" }))).toEqual(["Kai"]);
+  });
+
   test("the map: a column per channel in the sidebar's order, an agent in each of its channels, none last", () => {
     const cols = mapColumns([ada, kai, milo, lodi], ["c-ops", "c-eng", "c-empty"], (a) => a.id === "Lodi");
     expect(cols.map((c) => [c.channelId, c.agents.map((a) => a.name)])).toEqual([
@@ -92,15 +112,12 @@ describe("Equipe's views (ADR 0148)", () => {
     expect(mapColumns([agent("X", { channelIds: ["c-secret"] })], ["c-eng"]).map((c) => c.channelId)).toEqual([null]);
   });
 
-  test("a setor's people, channels and what it is missing", () => {
+  test("a setor's agents, people and channels", () => {
     expect(sectorReach({ ...eng, backupUserId: "u-amara" }, [ada, kai, milo])).toEqual({
       agents: [kai, ada],
       people: ["u-lukas", "u-amara"],
       channelIds: ["c-eng", "c-ops"],
     });
-    expect(sectorGap({ ...eng, leadUserId: null })).toBe("noLead");
-    expect(sectorGap(eng)).toBe("noBackup");
-    expect(sectorGap({ ...eng, backupUserId: "u-amara" })).toBeNull();
   });
 });
 

@@ -4,7 +4,7 @@ import { fileIcon } from "@agenteschat/client/lib/files";
 import { type FileLink, filePath } from "@agenteschat/client/lib/message-links";
 import { Icon } from "@agenteschat/ui";
 import { useTranslation } from "react-i18next";
-import { useMaybeArtifactViewer } from "@/components/artifacts/ArtifactViewer";
+import { useMaybeArtifactViewer } from "@/components/artifacts/viewer-context";
 import { useOrg } from "@/components/org-context";
 import { inPlaceClick } from "@/lib/navigate";
 
@@ -39,7 +39,7 @@ export function FilePill({ orgId, file, version }: { orgId: string; file: PillFi
       title={label}
       onClick={orgId === org.id && viewer ? (e) => inPlaceClick(e, () => viewer.open(file.id, version)) : undefined}
     >
-      <Icon name={icon} />
+      <Icon name={icon} className="ac-pillmark" />
       {file.title}
     </a>
   );
@@ -58,7 +58,7 @@ export function FileRef({ link }: { link: FileLink }) {
   if (query.isPending) {
     return (
       <span className="channel-ref file-ref" aria-busy="true">
-        <Icon name="file" label={t("share.fileRefNone")} />
+        <Icon name="file" label={t("share.fileRefNone")} className="ac-pillmark" />
       </span>
     );
   }

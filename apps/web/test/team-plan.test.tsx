@@ -3,7 +3,7 @@ import { setupDom } from "@agenteschat/ui/testing/dom";
 
 setupDom();
 
-import type { TeamProposalCard } from "@agenteschat/client";
+import type { FormerAgent, TeamProposalCard } from "@agenteschat/client";
 import { act, cleanup, fireEvent, within } from "@testing-library/react";
 import {
   createFakeApi,
@@ -11,11 +11,13 @@ import {
   type FakeState,
   fakeMachinesOf,
   LODI_ID,
+  meWithRole,
   ORG_ID,
   seedDm,
   seedState,
   withRightHand,
 } from "./fake-api";
+import { pick } from "./new-agent-flow";
 import { renderApp, screen, settle } from "./render";
 
 /** The right hand's team setup on the web (ADR 0137 §10): answers to tap, the team card, the templates. */
@@ -78,6 +80,7 @@ const CARD: TeamProposalCard = {
     weekly: routine("A semana do time"),
     approvals: "As respostas da Iara esperam a sua aprovação.",
     invite: ["Bruno"],
+    apps: ["GitHub", "Linear"],
   },
   state: "pending",
   decidedByUserId: null,
@@ -147,18 +150,23 @@ describe("answers to tap", () => {
 });
 
 describe("the team card", () => {
-  test("each agent with its channel (new ones marked), the routines, the skills and what waits", async () => {
+  test("each agent with its channel (new ones marked); the routines, the skills and what waits under Ver detalhes", async () => {
     await openDm(lodiDm());
     const card = teamCard();
     expect(card.hasAttribute("data-ask-mine")).toBe(true);
     expect(card.textContent).toContain("3 agentes para a Acme, cada um no seu canal.");
     expect(card.textContent).toContain("Responde os clientes no WhatsApp e no e-mail.");
     expect(card.textContent).toContain("atendimentonovo");
+    // The agents at a glance; no count repeating them.
+    expect(card.textContent).not.toContain("Tom de voz");
+    expect(card.textContent).not.toContain("2 agentes · 1 canal novo · 2 rotinas");
+    await click(within(card).getByRole("button", { name: "Ver detalhes" }), 2);
     expect(card.textContent).toContain("Tom de voz · como a Acme fala");
     expect(card.textContent).toContain("As respostas da Iara esperam a sua aprovação.");
+    // The connected apps each agent gets as it is made.
+    expect(card.textContent).toContain("GitHub, Linear · consulta e muda");
     expect(card.textContent).toContain("eu conto aqui como foi a semana do time");
-    expect(card.textContent).toContain("2 agentes · 1 canal novo · 2 rotinas");
-    for (const name of ["Criar o time", "Ver como mapa", "Descartar", "Ajustar Iara", "Ajustar Ada"])
+    for (const name of ["Criar o time", "Ver como mapa", "Mais opções", "Ajustar Iara", "Ajustar Ada"])
       expect(within(card).getByRole("button", { name })).toBeTruthy();
     // Each agent a MediaRow: the face, the name and the role on one line, its channel and Ajustar at that line's end
     // (under the words in a narrow card), what it does under them at the row's width.
@@ -169,6 +177,20 @@ describe("the team card", () => {
     expect(iara.querySelector(":scope > .ac-mediarow__body > .tp-agent__line")?.textContent).toBe(
       "Responde os clientes no WhatsApp e no e-mail.",
     );
+  });
+
+  test("the team's agents answer only whoever creates it, until they pick everyone on the card", async () => {
+    const state = lodiDm();
+    await openDm(state);
+    const who = screen().getByRole("combobox", { name: "Quem pode falar" });
+    expect(who.textContent).toBe("Só você, por enquanto");
+    await pick(who, "Todos do workspace");
+    await click(button("Criar o time"), 12);
+    expect(calls(state, "agents.createTeam")[0]?.args.slice(1)).toEqual([
+      "m-team",
+      { mode: "everyone", userIds: [], roleIds: [], consultable: false },
+    ]);
+    expect(screen().queryByRole("combobox", { name: "Quem pode falar" })).toBeNull();
   });
 
   test("Criar o time makes it in one click; the receipt has Desfazer and a first task per agent", async () => {
@@ -202,13 +224,14 @@ describe("the team card", () => {
     expect(calls(state, "chat.post")).toEqual([]);
   });
 
-  test("while the team is being made, Ajustar and Descartar are off and Ver como mapa stays to read", async () => {
+  test("while the team is being made, Ajustar and ⋯ are off and Ver como mapa stays to read", async () => {
     const state = lodiDm();
     const message = state.messages.find((m) => m.id === "m-team");
     (message?.meta?.actionCard as TeamProposalCard).state = "creating";
     await openDm(state);
     expect((button("Ajustar Iara") as HTMLButtonElement).disabled).toBe(true);
-    expect((button("Descartar") as HTMLButtonElement).disabled).toBe(true);
+    const card = screen().getByRole("group", { name: /time/i });
+    expect((within(card).getByRole("button", { name: "Mais opções" }) as HTMLButtonElement).disabled).toBe(true);
     const map = button("Ver como mapa") as HTMLButtonElement;
     expect(map.disabled || map.closest("fieldset[disabled]") !== null).toBe(false);
   });
@@ -235,6 +258,53 @@ describe("the team card", () => {
     expect(within(dialog).getByRole("region", { name: "#eng" }).textContent).toContain("Ada");
     expect(dialog.textContent).toContain("Bruno");
     expect(dialog.textContent).toContain("Lodi revisa a semana do time");
+  });
+});
+
+describe("Undo on a team someone else made", () => {
+  const IARA_ID = "00000000-0000-4000-8000-0000000000c1";
+  const BIA_ID = "00000000-0000-4000-8000-0000000000c2";
+  /**
+   * João made the team an hour ago: Iara is still here and answers everyone, Bia was archived since. I hold "Edit
+   * agents": undoing archives them all, so I need to manage each, the archived one too (ADR 0085 addendum of
+   * 2026-11-17).
+   */
+  const madeByJoao = (bia: Partial<FormerAgent>) => {
+    const state = lodiDm();
+    meWithRole(state, ["manage_agents"]);
+    state.agents.push({
+      id: IARA_ID,
+      name: "Iara",
+      handle: "iara",
+      role: "Atendimento",
+      instructions: "",
+      model: "auto",
+      ownerUserId: "u-joao",
+      hasCredential: false,
+      monthlyBudgetUsd: null,
+      createdAt: new Date().toISOString(),
+    });
+    state.former = [{ id: BIA_ID, name: "Bia", role: "Dev", appearance: null, deleted: false, ...bia }];
+    const card = state.messages.find((m) => m.id === "m-team")?.meta?.actionCard as TeamProposalCard;
+    Object.assign(card, {
+      state: "created",
+      decidedByUserId: "u-joao",
+      decidedAt: new Date(Date.now() - 3_600_000).toISOString(),
+      created: { agentIds: [IARA_ID, BIA_ID], channelIds: [], routineIds: [], skillIds: [], skipped: [], noAi: [] },
+    });
+    return state;
+  };
+
+  test("only for who manages every agent it made: an archived one by its own, a deleted one reached by the key", async () => {
+    await openDm(madeByJoao({ canManage: false }));
+    expect(screen().queryByRole("button", { name: "Desfazer" })).toBeNull();
+    cleanup();
+    await openDm(madeByJoao({ canManage: true }));
+    expect(button("Desfazer")).toBeTruthy();
+    cleanup();
+    // Deleted since: what's left of it belongs to nobody, which "Edit agents" reaches (ADR 0082).
+    await openDm(madeByJoao({ deleted: true }));
+    expect(button("Desfazer")).toBeTruthy();
   });
 });
 
@@ -292,8 +362,22 @@ describe("team templates", () => {
     // The other ways in, under the list.
     for (const name of ["Trazer agentes de outro app", "Criar um agente do zero"])
       expect(within(dialog).getByRole("button", { name }).className).toBe("ac-link");
-    await click(within(dialog).getByRole("button", { name: "Criar o time" }), 12);
-    expect(calls(state, "agents.applyTeamTemplate").map((c) => c.args[1])).toEqual(["clinic"]);
+    // Importing opens over the conversation, which stays.
+    await click(within(dialog).getByRole("button", { name: "Trazer agentes de outro app" }), 10);
+    const importing = screen().getByRole("dialog", { name: "Trazer agentes de outro app" });
+    expect(screen().queryByRole("dialog", { name: "Modelos de time" })).toBeNull();
+    await click(within(importing).getAllByRole("button", { name: "Fechar" })[0] as HTMLElement, 6);
+    await click(button("Ver modelos de time"), 10);
+    const again = screen().getByRole("dialog", { name: "Modelos de time" });
+    await click(within(again).getByRole("button", { name: /Clínica ou consultório/ }), 4);
+    await click(within(again).getByRole("button", { name: "Criar o time" }), 12);
+    expect(calls(state, "agents.applyTeamTemplate")[0]?.args[1]).toBe("clinic");
+    expect(calls(state, "agents.applyTeamTemplate")[0]?.args[3]).toEqual({
+      mode: "owner",
+      userIds: [],
+      roleIds: [],
+      consultable: false,
+    });
     expect(screen().queryByRole("dialog", { name: "Modelos de time" })).toBeNull();
   });
 });

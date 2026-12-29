@@ -30,15 +30,31 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
+import Animated from "react-native-reanimated";
 import { StickerCanvas, StickerStageContext, useStickerLive } from "@/agent/StickerCanvas";
 import { createStickerStage } from "@/agent/sticker-stage";
-import { Button, Filters, PressScale, SearchField, Segmented, Text } from "@/ui";
+import { lastCookie } from "@/lib/auth";
+import {
+  Button,
+  EmptyState,
+  Filters,
+  PressScale,
+  SearchField,
+  Segmented,
+  SHEET_X,
+  SkeletonList,
+  Text,
+  usePulse,
+} from "@/ui";
+import { os } from "@/ui/Text";
 import { useReducedMotion } from "@/ui/theme";
 import { AgentFace } from "../shared/Face";
+import { LoadFailed } from "../shared/FirstUse";
 import { useColors, useDirectory, useOrgId } from "../shared/hooks";
 import { agentLook } from "../shared/logic";
 import { gifImageSource } from "./ChatMedia";
 import {
+  GIF_GAP,
   type GifPlace,
   masonryPlaces,
   nearEnd,
@@ -96,7 +112,7 @@ export function MediaPickerSheet({
   const { height: windowHeight } = useWindowDimensions();
   const keyboard = useKeyboardRoom();
   return (
-    <View style={[styles.picker, { height: pickerHeight(windowHeight, keyboard) }]}>
+    <View style={[styles.picker, { height: pickerHeight(windowHeight, keyboard, os) }]}>
       {tabs.length > 1 ? (
         <View style={styles.tabs} accessibilityLabel={t("media.picker.tabs")}>
           <Segmented
@@ -194,22 +210,38 @@ function GifTab({ onSend }: { onSend: (media: MessageMedia) => void }) {
         showsVerticalScrollIndicator={false}
       >
         {search.isPending ? (
-          <View style={styles.state}>
-            <ActivityIndicator color={c.muted} accessibilityLabel={t("media.gifs.loading")} />
-          </View>
+          <GifBones />
         ) : failed ? (
-          <View style={styles.state}>
-            <Text variant="small" tone="muted" style={styles.centered} accessibilityLiveRegion="polite">
-              {why ?? t("media.gifs.error")}
-            </Text>
-            <Button size="sm" variant="secondary" label={t("media.gifs.retry")} onPress={() => void search.refetch()} />
-          </View>
+          // Why it failed, in words, and the way to ask again.
+          <EmptyState
+            size="inline"
+            title={why ?? t("media.gifs.error")}
+            action={
+              <Button
+                size="sm"
+                variant="secondary"
+                label={t("media.gifs.retry")}
+                onPress={() => void search.refetch()}
+              />
+            }
+          />
         ) : gifs.length === 0 ? (
-          <View style={styles.state}>
-            <Text variant="small" tone="muted" style={styles.centered} accessibilityLiveRegion="polite">
-              {t("media.gifs.empty")}
-            </Text>
-          </View>
+          <EmptyState
+            size="inline"
+            title={t("media.gifs.empty")}
+            {...(query.trim()
+              ? {
+                  action: (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      label={t("filters.clearSearch")}
+                      onPress={() => setQuery("")}
+                    />
+                  ),
+                }
+              : {})}
+          />
         ) : (
           <View
             style={[{ height }, search.isPlaceholderData && styles.stale]}
@@ -222,7 +254,11 @@ function GifTab({ onSend }: { onSend: (media: MessageMedia) => void }) {
               ))}
           </View>
         )}
-        {search.isFetchingNextPage ? <ActivityIndicator color={c.muted} style={styles.more} /> : null}
+        {search.isFetchingNextPage ? (
+          <ActivityIndicator color={c.muted} style={styles.more} />
+        ) : search.isFetchNextPageError ? (
+          <LoadFailed error={search.error} onRetry={() => void search.fetchNextPage()} />
+        ) : null}
       </ScrollView>
       <Text variant="caption" tone="faint" style={[styles.centered, styles.bold]}>
         {t("media.gifs.attribution")}
@@ -230,6 +266,37 @@ function GifTab({ onSend }: { onSend: (media: MessageMedia) => void }) {
     </>
   );
 }
+
+/** The GIFs' bones while the first page loads: two columns of the masonry's shapes, pulsing together. */
+function GifBones() {
+  const { t } = useTranslation();
+  const c = useColors();
+  const pulse = usePulse();
+  return (
+    <Animated.View
+      style={[styles.bones, pulse]}
+      accessible
+      accessibilityRole="progressbar"
+      accessibilityLabel={t("media.gifs.loading")}
+    >
+      {BONES.map((column, i) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: fixed shapes, never reordered
+        <View key={i} style={styles.boneColumn}>
+          {column.map((height, j) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: fixed shapes, never reordered
+            <View key={j} style={[styles.bone, { height, backgroundColor: c.sunken }]} />
+          ))}
+        </View>
+      ))}
+    </Animated.View>
+  );
+}
+
+/** The bones' heights per column: GIFs of a few proportions, as a first page lays them out. */
+const BONES = [
+  [120, 92, 140],
+  [92, 136, 110],
+] as const;
 
 /** One GIF at its place: the small file through our server; with reduced motion, its still frame. */
 const GifCell = memo(function GifCell({ place, onPick }: { place: GifPlace<Gif>; onPick: (gif: Gif) => void }) {
@@ -239,7 +306,8 @@ const GifCell = memo(function GifCell({ place, onPick }: { place: GifPlace<Gif>;
   const reduced = useReducedMotion();
   const { item: gif, x, y, width, height } = place;
   const size = reduced ? "still" : "preview";
-  const source = useMemo(() => gifImageSource(orgId, gif.id, size), [orgId, gif.id, size]);
+  const cookie = lastCookie();
+  const source = useMemo(() => gifImageSource(orgId, gif.id, size, cookie), [orgId, gif.id, size, cookie]);
   return (
     <PressScale
       to={0.96}
@@ -251,6 +319,7 @@ const GifCell = memo(function GifCell({ place, onPick }: { place: GifPlace<Gif>;
       <Image
         source={source}
         recyclingKey={source.cacheKey}
+        cachePolicy="memory-disk"
         contentFit="cover"
         autoplay={!reduced}
         transition={120}
@@ -332,12 +401,27 @@ function StickerTab({
           keyboardDismissMode="on-drag"
           showsVerticalScrollIndicator={false}
         >
-          {sections.length === 0 ? (
-            <View style={styles.state}>
-              <Text variant="small" tone="muted" style={styles.centered} accessibilityLiveRegion="polite">
-                {t("media.stickers.empty")}
-              </Text>
-            </View>
+          {roster.isError && !roster.data ? (
+            <LoadFailed error={roster.error} onRetry={() => void roster.refetch()} />
+          ) : roster.isLoading ? (
+            <SkeletonList rows={3} />
+          ) : sections.length === 0 ? (
+            <EmptyState
+              size="inline"
+              title={t(dir.agents.length === 0 ? "media.stickers.noAgents" : "media.stickers.empty")}
+              {...(query.trim()
+                ? {
+                    action: (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        label={t("filters.clearSearch")}
+                        onPress={() => setQuery("")}
+                      />
+                    ),
+                  }
+                : {})}
+            />
           ) : null}
           {sections.map(({ agent, moods }) => (
             <View
@@ -364,9 +448,6 @@ function StickerTab({
           ))}
         </ScrollView>
       </StickerStageContext.Provider>
-      <Text variant="caption" tone="faint" style={styles.centered}>
-        {t("media.stickers.foot")}
-      </Text>
     </>
   );
 }
@@ -403,9 +484,11 @@ const styles = StyleSheet.create({
   picker: { gap: 10 },
   tabs: { alignItems: "center" },
   // Runs past the sheet's padding, so a long last chip scrolls instead of being cut at it.
-  chips: { marginHorizontal: -16 },
+  chips: { marginHorizontal: -SHEET_X },
   grow: { flex: 1 },
-  state: { alignItems: "center", gap: 10, paddingVertical: 32, paddingHorizontal: 12 },
+  bones: { flexDirection: "row", gap: GIF_GAP },
+  boneColumn: { flex: 1, gap: GIF_GAP },
+  bone: { borderRadius: 10 },
   centered: { textAlign: "center" },
   bold: { fontWeight: "600" },
   stale: { opacity: 0.5 },

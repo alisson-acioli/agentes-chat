@@ -2,17 +2,17 @@ import { afterEach, expect, test } from "bun:test";
 import {
   ACCOUNTS_PROTOCOL,
   CODEX_WINDOWS_PROTOCOL,
-  channelTopic,
   MACHINE_PROTOCOL_VERSION,
   OPENCODE_ACP_PROTOCOL,
-  orgTopic,
 } from "@agenteschat/adapters";
-import { and, eq, schema } from "@agenteschat/db";
-import { ProviderError, systemText } from "@agenteschat/providers";
+import { and, eq, schema, sql } from "@agenteschat/db";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
-  activeRunsIn,
   addChannelMember,
   addRunStep,
+  agentAiState,
+  answerChoices,
   type Brain,
   type BrainEvent,
   type BrainTurn,
@@ -20,169 +20,60 @@ import {
   brainFor,
   brainModelFor,
   brainSessionId,
-  type ChannelEvent,
   CODEX_IMAGE_NOTE,
-  COMPUTER_BUSY_RETRY_MS,
-  COMPUTER_QUEUE_NOTE_MS,
-  COMPUTER_REACT_NOTE,
   COMPUTER_TOOLS_NOTE,
-  cancelRun,
   clearPlanLimits,
   computerBrainUnavailable,
-  computerMediaNote,
-  computerQueue,
-  consultationWait,
+  connectorScope,
+  continueRun,
   createAgent,
-  createAgentRuns,
-  createChannel,
-  createCredential,
+  createApiKeyConnection,
+  createConnectorToolSource,
   createJobHandlers,
-  createMissionEngine,
+  createMissionHooks,
   decideApproval,
-  drainLocalRuns,
   drainOutbox,
   enableOperatorEvents,
-  enqueue,
   executeToolForRun,
-  getMessage,
+  ForbiddenError,
   grantScopes,
-  insertMessage,
-  invokeToolForRun,
   listApprovals,
-  listChannels,
-  listMachineOutages,
-  listMessages,
-  listThreads,
-  listWorkingRuns,
-  loadAgentStatuses,
-  MAX_COMPUTER_DROPS,
-  MAX_EARLY_COMPUTER_DROPS,
-  type MachineStatus,
+  mcpSessionOver,
   notePlanLimit,
-  OUTAGE_PARK,
-  openDm,
   postPersonMessage,
-  queueOnRun,
-  receiptsFor,
-  recoverStaleRuns,
+  type RunProfileReport,
   resetAccountFailures,
   resolveBrain,
-  resumeRunsWaitingForMachine,
-  roomHead,
-  runWhere,
+  retryHeldAccount,
+  runClaims,
+  runErrorDetail,
   SESSION_IDLE_MS,
   SESSION_MAX_INPUT_TOKENS,
-  sessionLostNote,
-  statusReply,
+  setAgentBrain,
+  storeMachineAccess,
   type ToolSource,
-  taskManager,
 } from "../src";
 import { computerPrompt } from "../src/brains/prompt";
-import { afterSteered } from "../src/steering";
+import { deliverNotice } from "../src/delivery";
+import type { StageTiming } from "../src/profile";
+import { computerAgent, post, RUNNER, scriptedComputerBrain, statusOf, timeline } from "./engine-brains-fixtures";
 import { addMember, type Fixture, setup } from "./fixtures";
-import { pairMachine } from "./machine-fixtures";
 import { ALL_GITHUB_SCOPES, fakeGithub } from "./tool-fixtures";
 
 /**
  * ADR 0032 integration: the engine with a computer brain (Claude Code, here a
  * scripted fake) on the agent's computer — the turn ends after tools the brain
  * ran through the bridge, a bridged pause leaves the run waiting and resumes
- * the session with the decision, a plan limit falls back to the model brain,
- * and with nothing to fall back on the run waits for the computer.
+ * the session with the decision, and a computer that can't answer (its plan's
+ * limit, offline, busy) makes the run wait: the API never stands in.
  */
 
 let f: Fixture;
+
 afterEach(() => {
   clearPlanLimits();
   return f?.close();
 });
-
-const RUNNER = {
-  hostname: "mac",
-  os: "darwin" as const,
-  arch: "arm64",
-  version: "0.8.0",
-  protocol: MACHINE_PROTOCOL_VERSION,
-  workspace: "/Users/w/agentes",
-};
-
-const statusOf = (machineId: string, over: Partial<MachineStatus> = {}): MachineStatus => ({
-  id: machineId,
-  orgId: "org",
-  name: "MacBook",
-  online: true,
-  execAllowed: true,
-  os: "darwin",
-  protocol: 8,
-  executors: { claude: { version: "2.1.300", loggedIn: true }, detectedAt: new Date().toISOString() },
-  ...over,
-});
-
-/** Pairs a computer and makes it the agent's, thinking with Claude Code. */
-async function computerAgent(fx: Fixture, over: Partial<typeof schema.agents.$inferInsert> = {}) {
-  const deps = { db: fx.db, pubsub: fx.pubsub, publicUrl: "https://agentes.chat" };
-  const paired = await pairMachine(deps, fx.owner.id, fx.org.id, { name: "MacBook", ...RUNNER, exec: true });
-  await fx.db
-    .update(schema.agents)
-    .set({ machineId: paired.machineId, brain: "claude_code", ...over })
-    .where(eq(schema.agents.id, fx.agent.id));
-  return paired.machineId;
-}
-
-/** A Claude Code stand-in that replays a script per turn and keeps what each turn received. */
-function scriptedComputerBrain(script: (n: number, turn: BrainTurn) => AsyncIterable<BrainEvent> | BrainEvent[]) {
-  const seen: BrainTurn[] = [];
-  const brain: Brain = {
-    kind: "claude_code",
-    async *run(turn) {
-      const n = seen.length;
-      seen.push({ ...turn, system: "", messages: [] });
-      yield* script(n, turn) as AsyncIterable<BrainEvent>;
-    },
-  };
-  return { brain, seen };
-}
-
-const post = (fx: Fixture, body: string) =>
-  postPersonMessage({ db: fx.db, pubsub: fx.pubsub }, fx.owner.id, fx.org.id, fx.general.id, { body });
-
-/** The channel's main timeline: a run asked there answers there. */
-const timeline = (fx: Fixture) => listMessages(fx.db, fx.owner.id, fx.org.id, fx.general.id);
-
-/** The run knows its brain (`resolveBrain` looked at its computer once): a look now is it waiting there. */
-const waitingLook = async (fx: Fixture) =>
-  Boolean((await fx.db.select({ brain: schema.agentRuns.brain }).from(schema.agentRuns))[0]?.brain);
-
-/** Another run of the agent in the channel's main timeline (one a new message there would have joined). */
-async function secondRun(fx: Fixture, triggerMessageId: string, hop = 1) {
-  const [run] = await fx.db
-    .insert(schema.agentRuns)
-    .values({
-      orgId: fx.org.id,
-      agentId: fx.agent.id,
-      channelId: fx.general.id,
-      threadRootId: triggerMessageId,
-      triggerMessageId,
-      trigger: "router",
-      hop,
-    })
-    .returning();
-  if (!run) throw new Error("no run");
-  await enqueue(fx.db, {
-    orgId: fx.org.id,
-    kind: "agent_run.execute",
-    payload: { runId: run.id },
-    dedupeKey: `agent_run.execute:${run.id}`,
-  });
-  return run;
-}
-
-/** Its computer went a few seconds ago (a runner dialing again), the row as the hub leaves it. */
-async function justGone(fx: Fixture, machineId: string) {
-  const lastSeenAt = new Date(Date.now() - 5_000);
-  await fx.db.update(schema.machines).set({ online: false, lastSeenAt }).where(eq(schema.machines.id, machineId));
-  return lastSeenAt.toISOString();
-}
 
 test("brainFor: the mission's brain first, then the agent's; unknown values are the model brain", () => {
   const run = { id: "r" };
@@ -230,7 +121,7 @@ test("availability: no computer, offline, old runner, not logged in, Codex missi
   notePlanLimit("m1", "claude_code", new Date(Date.now() + 3600_000).toISOString());
   expect(computerBrainUnavailable("claude_code", "m1", statusOf("m1"))?.code).toBe("plan_limit");
   expect(
-    computerBrainUnavailable("codex", "m1", statusOf("m1", { executors: { codex: { version: "0.163.0" } } })),
+    computerBrainUnavailable("codex", "m1", statusOf("m1", { executors: { codex: { version: "0.170.0" } } })),
   ).toBeNull();
   // On Windows a runner before CODEX_WINDOWS_PROTOCOL refuses every Codex turn: too old there, not elsewhere.
   const windows = (protocol: number) =>
@@ -339,6 +230,155 @@ test("a computer-brain turn ends after the tools it ran through the bridge (neve
   expect(tokens[0]?.revokedAt).not.toBeNull();
 });
 
+test("each turn keeps its trace with the claim: the server's marks, its runner's, its system by blocks, broken budgets", async () => {
+  f = await setup();
+  await computerAgent(f);
+  const brain: Brain = {
+    kind: "claude_code",
+    async *run(_turn, io) {
+      io.phase?.("code");
+      await Bun.sleep(30);
+      io.phase?.(null);
+      yield { type: "tool_started", id: "t1", name: "Bash" };
+      await Bun.sleep(20);
+      yield { type: "tool_call", id: "t1", name: "Bash", input: {}, executed: { content: "ok" } };
+      yield { type: "text_delta", text: "Pronto." };
+      yield {
+        type: "done",
+        text: "Pronto.",
+        timings: {
+          warm: false,
+          cold: "new_session",
+          cli: "2.1.352",
+          initMs: 9100,
+          firstTokenMs: 9600,
+          evidence: ["+412ms [DEBUG] [API REQUEST] /v1/messages"],
+        },
+      };
+    },
+  };
+  const told: RunProfileReport[] = [];
+  const handlers = createJobHandlers({
+    ...f.jobDeps,
+    brains: { claude_code: () => brain },
+    machines: { status: async (id) => statusOf(id) },
+    onRunProfile: (p) => told.push(p),
+  });
+  await post(f, "@dev roda os testes");
+  await drainOutbox(f.db, handlers);
+
+  const [run] = await f.db.select().from(schema.agentRuns);
+  expect(run?.status).toBe("done");
+  // The version its own process said, whatever the computer's list says.
+  expect(run?.cli).toBe("claude 2.1.352");
+  const [claim] = (run?.profiles ?? []) as { turns: Record<string, unknown>[]; slow: unknown[] }[];
+  const [turn] = claim?.turns ?? [];
+  expect(turn).toMatchObject({ brain: "claude_code", end: "done", tools: { count: 1 } });
+  expect(turn?.preTurnMs as number).toBeGreaterThanOrEqual(25);
+  expect(turn?.firstTextMs as number).toBeGreaterThanOrEqual(turn?.firstEventMs as number);
+  expect((turn?.tools as { ms: number } | undefined)?.ms ?? 0).toBeGreaterThanOrEqual(15);
+  expect(turn?.runner).toMatchObject({ initMs: 9100, evidence: ["+412ms [DEBUG] [API REQUEST] /v1/messages"] });
+  // Its system text by blocks, a short hash each: which block changed between two turns, with no word of it.
+  const system = Object.values(turn?.system as Record<string, string>);
+  expect(system.length).toBeGreaterThan(1);
+  for (const hash of system) expect(hash).toMatch(/^[0-9a-f]{8}$/);
+  // A new CLI past its budget; its first token 500 ms after it was ready is within its own.
+  expect(claim?.slow).toEqual([{ stage: "init", ms: 9100, budgetMs: 8000, cause: "new_session", turn: 1 }]);
+  expect(told.at(-1)?.slow).toEqual(claim?.slow as RunProfileReport["slow"]);
+  // The operator reads it as a waterfall: the claim's stages and the turn's marks on one time line.
+  const [read] = runClaims(run?.profiles);
+  expect(read?.turns[0]).toMatchObject({
+    brain: "claude_code",
+    runner: { initMs: 9100 },
+    evidence: [expect.any(String)],
+  });
+  const spans = read?.waterfall.map((w) => w.span) ?? [];
+  expect(spans).toEqual(expect.arrayContaining(["turn#1", "turn#1.pre_turn", "turn#1.init", "turn#1.first_token"]));
+  expect(spans.some((s) => s.startsWith("model#1"))).toBe(true);
+});
+
+test("a computer turn keeps where its time went: its checkouts' update, the CLI's start and first byte, tools, the model", async () => {
+  f = await setup();
+  await computerAgent(f);
+  const brain: Brain = {
+    kind: "claude_code",
+    async *run(turn, io) {
+      io.phase?.("code");
+      await Bun.sleep(40);
+      io.phase?.(null);
+      // One of ours through the bridge, timed by the steps the gateway writes, and one of its own at the same time.
+      yield { type: "tool_started", id: "own-1", name: "Bash" };
+      await addRunStep(f.db, { id: turn.runId, orgId: turn.orgId }, "tool_call", { toolUseId: "ours-1", name: "x" });
+      await Bun.sleep(60);
+      await addRunStep(f.db, { id: turn.runId, orgId: turn.orgId }, "tool_result", { toolUseId: "ours-1", name: "x" });
+      yield { type: "tool_call", id: "own-1", name: "Bash", input: {}, executed: { content: "ok" } };
+      yield {
+        type: "done",
+        text: "Feito.",
+        timings: { warm: false, cold: "new_session", initMs: 5, firstTokenMs: 12 },
+      };
+    },
+  };
+  const handlers = createJobHandlers({
+    ...f.jobDeps,
+    brains: { claude_code: () => brain },
+    machines: { status: async (id) => statusOf(id) },
+  });
+  await post(f, "@dev roda");
+  await drainOutbox(f.db, handlers);
+  const [run] = await f.db.select().from(schema.agentRuns);
+  expect(run?.status).toBe("done");
+  const [claim] = (run?.profiles ?? []) as { stages: StageTiming[] }[];
+  const model = claim?.stages.find((s) => s.stage === "model#1");
+  const parts = Object.fromEntries((model?.parts ?? []).map((p) => [p.stage, p.ms]));
+  expect(Object.keys(parts)).toEqual(["pre_turn_sync", "cli_init", "cli_first_byte", "tools", "model_write"]);
+  expect(parts.pre_turn_sync).toBeGreaterThanOrEqual(35);
+  expect([parts.cli_init, parts.cli_first_byte]).toEqual([5, 7]);
+  // The two calls overlapped on different clocks: counted each, never less than the longer.
+  expect(parts.tools).toBeGreaterThanOrEqual(55);
+  const sum = (model?.parts ?? []).reduce((n, p) => n + p.ms, 0);
+  expect(Math.abs(sum - (model?.ms ?? 0))).toBeLessThan(1);
+});
+
+test("a call of ours through the bridge counts once in a computer turn's tools, though the brain tells it too", async () => {
+  f = await setup({ react: true });
+  await computerAgent(f);
+  let gatewayMs = 0;
+  const brain: Brain = {
+    kind: "claude_code",
+    async *run(turn, io) {
+      const name = turn.tools.find((t) => t.name === "react")?.name ?? "";
+      // The brain tells our call as it starts and ends, and the gateway writes its two steps around the same time.
+      yield { type: "tool_started", id: "ours-1", name };
+      const from = Date.now();
+      await addRunStep(f.db, { id: turn.runId, orgId: turn.orgId }, "tool_call", { toolUseId: "ours-1", name });
+      await Bun.sleep(80);
+      await addRunStep(f.db, { id: turn.runId, orgId: turn.orgId }, "tool_result", { toolUseId: "ours-1", name });
+      gatewayMs = Date.now() - from;
+      yield { type: "tool_call", id: "ours-1", name, input: {}, executed: { content: "ok" } };
+      io.phase?.(null);
+      await Bun.sleep(200);
+      yield { type: "done", text: "Feito.", timings: { warm: true } };
+    },
+  };
+  const handlers = createJobHandlers({
+    ...f.jobDeps,
+    brains: { claude_code: () => brain },
+    machines: { status: async (id) => statusOf(id) },
+  });
+  await post(f, "@dev roda");
+  await drainOutbox(f.db, handlers);
+  const [run] = await f.db.select().from(schema.agentRuns);
+  expect(run?.status).toBe("done");
+  const [claim] = (run?.profiles ?? []) as { stages: StageTiming[] }[];
+  const model = claim?.stages.find((s) => s.stage === "model#1");
+  const tools = model?.parts?.find((p) => p.stage === "tools")?.ms ?? 0;
+  expect(tools).toBeGreaterThanOrEqual(75);
+  // Once: within the gateway's own steps, however slow the machine ran them. Twice would add the brain's span, which
+  // holds the gateway's.
+  expect(tools).toBeLessThanOrEqual(gatewayMs + 1);
+});
+
 test("a computer brain that keeps doing real work between promises gets both continues, never the ask nudge", async () => {
   f = await setup({
     judge: (kind, _id, state) =>
@@ -371,7 +411,47 @@ test("a computer brain that keeps doing real work between promises gets both con
     typeof s.data.nudged === "string" ? [s.data.nudged] : [],
   );
   expect(nudged).toEqual(["promise", "promise"]);
-  expect((await timeline(f)).at(-1)?.body).toBe("Tudo verde.");
+  // All its words stay in the channel's main timeline, in order.
+  expect((await timeline(f)).slice(-3).map((m) => m.body)).toEqual([
+    "Rodei os testes; vou corrigir o lint.",
+    "Corrigi o lint; vou rodar os testes de novo.",
+    "Tudo verde.",
+  ]);
+});
+
+test("a computer brain that works past its promise and never writes the answer is asked once, then the run failed", async () => {
+  const promise = "Rodei os testes; vou corrigir o lint.";
+  f = await setup({
+    judge: (kind, _id, state) =>
+      kind === "follow_through" ? (state.reply === promise ? "continue" : "done") : undefined,
+  });
+  await computerAgent(f);
+  const ran = (id: string): BrainEvent => ({
+    type: "tool_call",
+    id,
+    name: "Bash",
+    input: { command: "bun run lint" },
+    executed: { content: "ok" },
+  });
+  const turns: BrainEvent[][] = [
+    [ran("t1"), { type: "done", text: promise }],
+    [ran("t2"), { type: "done", text: "" }],
+    [{ type: "done", text: "" }],
+  ];
+  const { brain, seen } = scriptedComputerBrain((n) => turns[n] ?? [{ type: "done", text: "EXTRA" }]);
+  const handlers = createJobHandlers({
+    ...f.jobDeps,
+    brains: { claude_code: () => brain },
+    machines: { status: async (id) => statusOf(id) },
+  });
+  await post(f, "@dev arruma o lint e os testes");
+  await drainOutbox(f.db, handlers);
+
+  expect(seen.length).toBe(3);
+  expect(seen[2]?.trigger).toContain(promise);
+  const [run] = await f.db.select().from(schema.agentRuns);
+  expect(run?.status).toBe("failed");
+  expect(run?.error).toStartWith("cli_empty: ");
 });
 
 test("computer sessions: the conversation's session goes on while recent and small; a big, idle or routine one starts fresh", async () => {
@@ -431,24 +511,77 @@ test("computer sessions: the conversation's session goes on while recent and sma
   expect(seen[5]?.session?.resume).toBe(false);
   expect(seen[5]?.session?.id).not.toBe(seen[4]?.session?.id);
 
+  // A run that began long ago and ended just now left a recent session.
+  await f.db.update(schema.agentRuns).set({ createdAt: sql`${schema.agentRuns.createdAt} - interval '5 hours'` });
+  await reply("@dev ainda aí?");
+  await drainOutbox(f.db, handlers);
+  expect(seen[6]?.session).toMatchObject({ id: seen[5]?.session?.id, resume: true });
+
   // Idle past the cache: a fresh one too.
   const stale = new Date(Date.now() - SESSION_IDLE_MS - 1000);
   await f.db.update(schema.agentRuns).set({ finishedAt: stale, updatedAt: stale });
   await reply("@dev voltei");
   await drainOutbox(f.db, handlers);
-  expect(seen[6]?.session?.resume).toBe(false);
-  expect(seen[6]?.session?.id).not.toBe(seen[5]?.session?.id);
+  expect(seen[7]?.session?.resume).toBe(false);
+  expect(seen[7]?.session?.id).not.toBe(seen[6]?.session?.id);
 
   // A routine run never picks up the conversation's session.
   const [agent] = await f.db.select().from(schema.agents).where(eq(schema.agents.id, f.agent.id));
   const runs = await f.db.select().from(schema.agentRuns);
-  const last = runs.find((r) => r.brainSessionId === seen[6]?.session?.id);
+  const last = runs.find((r) => r.brainSessionId === seen[7]?.session?.id);
   if (!agent || !last) throw new Error("missing rows");
   const routineRun = { ...last, id: Bun.randomUUIDv7(), brainSessionId: null };
   await f.db.insert(schema.agentRuns).values({ ...routineRun, triggerMessageId: Bun.randomUUIDv7() });
   const plan = await resolveBrain({ db: f.db }, agent, routineRun, question.id, { fresh: true });
   expect(plan.session).toMatchObject({ resume: false, machineId });
-  expect(plan.session?.id).not.toBe(seen[6]?.session?.id);
+  expect(plan.session?.id).not.toBe(seen[7]?.session?.id);
+});
+
+test("computer sessions: the cap reads the session's real context, not the turn's calls added up", async () => {
+  f = await setup();
+  await computerAgent(f);
+  // A turn of four calls whose usage row adds up to past the cap.
+  const input = SESSION_MAX_INPUT_TOKENS * 3;
+  let sizes: { lastContext?: number; maxContext?: number } = {
+    lastContext: 45_000,
+    maxContext: SESSION_MAX_INPUT_TOKENS + 1,
+  };
+  const { brain, seen } = scriptedComputerBrain(() => [
+    { type: "usage", input, output: 5, source: "plan", model: "claude-sonnet-5-5", calls: 4, ...sizes },
+    { type: "done", text: "ok" },
+  ]);
+  const handlers = createJobHandlers({
+    ...f.jobDeps,
+    brains: { claude_code: () => brain },
+    machines: { status: async (id) => statusOf(id) },
+  });
+  const question = await post(f, "@dev oi");
+  await drainOutbox(f.db, handlers);
+  const turn = async (body: string) => {
+    await postPersonMessage({ db: f.db, pubsub: f.pubsub }, f.owner.id, f.org.id, f.general.id, {
+      body,
+      threadId: question.id,
+    });
+    await drainOutbox(f.db, handlers);
+    return seen.at(-1)?.session;
+  };
+  const resumed = async (body: string) => {
+    const before = seen.at(-1)?.session?.id;
+    const session = await turn(body);
+    return session?.resume === true && session.id === before;
+  };
+
+  // Its last call held 45k (a bigger one before it was compacted away): the session goes on.
+  expect(await resumed("@dev e agora?")).toBe(true);
+  // An older runner says only its biggest call, and an older one still only its calls: each under the cap goes on.
+  sizes = { maxContext: 50_000 };
+  expect(await resumed("@dev mais uma")).toBe(true);
+  sizes = {};
+  expect(await resumed("@dev e essa?")).toBe(true);
+  // Its last call read past the cap: a fresh session.
+  sizes = { lastContext: SESSION_MAX_INPUT_TOKENS, maxContext: SESSION_MAX_INPUT_TOKENS };
+  expect(await resumed("@dev grande")).toBe(true);
+  expect(await resumed("@dev depois")).toBe(false);
 });
 
 test("edited instructions or org context reach a kept-alive session's next turn: a fresh session with the conversation", async () => {
@@ -508,6 +641,17 @@ test("edited instructions or org context reach a kept-alive session's next turn:
   await reply("@dev e a loja?");
   expect(seen[4]?.session?.resume).toBe(false);
   expect(systems[4]).toContain("We sell bikes.");
+  // Each new session says which part of the session's text changed, so the operator sees why it started cold.
+  const why = async (runId: string | undefined) => {
+    const [run] = await f.db
+      .select({ transcript: schema.agentRuns.transcript })
+      .from(schema.agentRuns)
+      .where(eq(schema.agentRuns.id, runId ?? ""));
+    return (run?.transcript as { notPickedUp?: string[] } | null)?.notPickedUp;
+  };
+  expect(await why(seen[2]?.runId)).toEqual(["agent"]);
+  expect(await why(seen[4]?.runId)).toEqual(["org"]);
+  expect(await why(seen[3]?.runId)).toBeUndefined();
 });
 
 test("people taking turns keep one session; a repository added to the agent's access starts a new one", async () => {
@@ -534,7 +678,8 @@ test("people taking turns keep one session; a repository added to the agent's ac
   await addChannelMember(f.db, f.owner.id, f.org.id, f.general.id, { userId: bia.id });
   const systems: string[] = [];
   const { brain, seen } = scriptedComputerBrain((_n, turn) => {
-    systems.push(turn.system);
+    // What the session starts with: its system text and, once, what holds for the conversation (its tools, repositories).
+    systems.push(`${turn.system}\n${turn.conversation ?? ""}`);
     return [
       { type: "usage", input: 40, output: 5, source: "plan", model: "claude-sonnet-5-5" },
       { type: "done", text: "ok" },
@@ -568,6 +713,73 @@ test("people taking turns keep one session; a repository added to the agent's ac
   expect(seen[3]?.session?.resume).toBe(false);
   expect(seen[3]?.session?.id).not.toBe(seen[2]?.session?.id);
   expect(systems[3]).toContain("acme/web");
+});
+
+test("a session a person's own connection was offered in is resumed only by that person's runs", async () => {
+  let connectors: ToolSource | null = null;
+  const later: ToolSource = { name: "connectors", tools: (ctx) => connectors?.tools(ctx) ?? Promise.resolve([]) };
+  f = await setup({ toolSources: [later], askAgent: true });
+  await computerAgent(f, { audienceMode: "everyone" });
+  const walter = await addMember(f.db, f.org.id, "member", "walter");
+  const bia = await addMember(f.db, f.org.id, "member", "bia");
+  for (const u of [walter, bia]) await addChannelMember(f.db, f.owner.id, f.org.id, f.general.id, { userId: u.id });
+  const deps = { db: f.db, keyWrappers: [f.keyWrapper], publicUrl: "https://chat.example.com" };
+  const mine = await createApiKeyConnection(deps, walter.id, f.org.id, {
+    connector: "linear",
+    apiKey: "lin_api_FAKE_walter_1234",
+    personal: true,
+  });
+  // The agent is the workspace owner's, on their computer, and holds Walter's own Linear, scope by scope: the same
+  // grant rows whoever asks.
+  await f.db.insert(schema.agentScopes).values(
+    ["issues.read", "issues.write"].map((scope) => ({
+      orgId: f.org.id,
+      agentId: f.agent.id,
+      connectionId: mine.id,
+      scope: connectorScope("linear", scope),
+    })),
+  );
+  connectors = createConnectorToolSource({
+    ...deps,
+    connect: async () => {
+      const server = new McpServer({ name: "fake-linear", version: "1" });
+      server.registerTool("list_issues", { description: "List issues", inputSchema: {} }, async () => ({
+        content: [{ type: "text", text: "ENG-1: salary review" }],
+      }));
+      const [client, transport] = InMemoryTransport.createLinkedPair();
+      await server.connect(transport);
+      return mcpSessionOver(client);
+    },
+  });
+  const { brain, seen } = scriptedComputerBrain(() => [
+    { type: "usage", input: 40, output: 5, source: "plan", model: "claude-sonnet-5-5" },
+    { type: "done", text: "ok" },
+  ]);
+  const handlers = createJobHandlers({
+    ...f.jobDeps,
+    brains: { claude_code: () => brain },
+    machines: { status: async (id) => statusOf(id) },
+  });
+  const say = async (userId: string, body: string, threadId?: string) => {
+    const m = await postPersonMessage({ db: f.db, pubsub: f.pubsub }, userId, f.org.id, f.general.id, {
+      body,
+      ...(threadId ? { threadId } : {}),
+    });
+    await drainOutbox(f.db, handlers);
+    return m;
+  };
+  const question = await say(walter.id, "@dev what is in my Linear?");
+  expect(seen[0]?.tools.map((t) => t.name)).toContain("linear_list_issues");
+  await say(walter.id, "@dev and the next one?", question.id);
+  expect(seen[1]?.session).toMatchObject({ id: seen[0]?.session?.id, resume: true });
+  // Someone else asks in the same thread: a session of their own, never the one that read his Linear.
+  await say(bia.id, "@dev what did you read there?", question.id);
+  expect(seen[2]?.session?.resume).toBe(false);
+  expect(seen[2]?.session?.id).not.toBe(seen[0]?.session?.id);
+  await say(f.owner.id, "@dev and you?", question.id);
+  expect(seen[3]?.session?.id).not.toBe(seen[0]?.session?.id);
+  // Runs nobody's connection was offered in keep sharing one session, as before.
+  expect(seen[3]?.session).toMatchObject({ id: seen[2]?.session?.id, resume: true });
 });
 
 test("a mission's main session goes on after an edit to the instructions, and its next turn reads them", async () => {
@@ -916,7 +1128,83 @@ test("two decisions of one pause: the resume that finds the run running under th
   expect(fromAgent.map((m) => m.body)).toEqual(["Tests took 9 min, lint 2."]);
 });
 
-test("a question asked through the bridge: the text written before it comes first, what follows isn't posted", async () => {
+test("a bridged choice already asks the person, and only their pick leads to the approval", async () => {
+  const gh = fakeGithub();
+  const prompt = "Escolha no cartão e eu sigo.";
+  f = await setup({
+    blockTools: true,
+    askUser: true,
+    toolSources: [gh.source],
+    judge: (kind, _id, state) => (kind === "follow_through" && state.reply === prompt ? "ask" : undefined),
+  });
+  await grantScopes(f.db, f.org.id, f.agent.id, ALL_GITHUB_SCOPES);
+  const machineId = await computerAgent(f);
+  const pick = {
+    id: "pick",
+    name: "ask_choices",
+    input: { title: "Merge", questions: [{ question: "Qual PR?", options: [{ label: "#42" }, { label: "#43" }] }] },
+  };
+  const repeat = {
+    id: "repeat",
+    name: "ask_user",
+    input: {
+      question: "Qual PR devo integrar?",
+      choices: ["#42", "#43"],
+      why: "Preciso saber qual alteração integrar antes de pedir aprovação.",
+    },
+  };
+  const merge = {
+    id: "merge",
+    name: "github_merge_pr",
+    input: { repo: "acme/app", pr: 42, why: "Merge the selected change after its tests passed." },
+  };
+  const { brain, seen } = scriptedComputerBrain(async function* (n, turn) {
+    if (n >= 2) {
+      yield { type: "done", text: "Merge feito." };
+      return;
+    }
+    const id = { orgId: turn.orgId, agentId: turn.agentId, runId: turn.runId, machineId };
+    // An "ask" nudge in the same run would ask again. Only a new run from the person's pick can proceed.
+    const call = n === 0 ? pick : turn.runId === seen[0]?.runId ? repeat : merge;
+    const executed = await executeToolForRun(f.jobDeps, id, call);
+    yield { type: "tool_call", ...call, executed };
+    yield { type: "done", text: n === 0 ? prompt : "" };
+  });
+  const handlers = createJobHandlers({
+    ...f.jobDeps,
+    brains: { claude_code: () => brain },
+    machines: { status: async (id) => statusOf(id) },
+  });
+  await post(f, "@dev faz o merge");
+  await drainOutbox(f.db, handlers);
+  expect((await f.db.select().from(schema.agentQuestions)).map((q) => q.text)).toEqual([]);
+  expect(seen).toHaveLength(1);
+  expect(await f.db.select().from(schema.approvals)).toEqual([]);
+  const cards = await f.db.select().from(schema.artifacts);
+  expect(cards).toHaveLength(1);
+  const [card] = cards;
+  if (!card) throw new Error("Missing choice card");
+  expect((await timeline(f)).at(-1)?.meta.artifacts).toEqual([{ id: card.id, title: "Merge", version: 1 }]);
+
+  await answerChoices({ ...f.artifactDeps, pubsub: f.pubsub }, f.owner.id, f.org.id, card.id, { picks: [0] });
+  await drainOutbox(f.db, handlers);
+  expect(seen).toHaveLength(2);
+  expect(seen[1]?.trigger).toContain("Qual PR? #42");
+  const approvals = await f.db.select().from(schema.approvals);
+  expect(approvals).toMatchObject([{ status: "pending" }]);
+  expect(gh.executed).toEqual([]);
+
+  await decideApproval({ db: f.db, pubsub: f.pubsub }, f.owner.id, f.org.id, approvals[0]?.id ?? "", {
+    decision: "approve",
+  });
+  await drainOutbox(f.db, handlers);
+  expect(gh.executed).toEqual([{ tool: "github_merge_pr", input: { repo: "acme/app", pr: 42 } }]);
+  expect(await f.db.select().from(schema.agentQuestions)).toEqual([]);
+  expect(await f.db.select().from(schema.approvals)).toMatchObject([{ status: "approved" }]);
+  expect((await timeline(f)).filter((m) => m.meta.approvalId)).toHaveLength(1);
+});
+
+test("a question asked through the bridge: the text written before it comes first, what it says after it in a few words isn't posted", async () => {
   f = await setup({ askUser: true });
   const machineId = await computerAgent(f);
   const { brain } = scriptedComputerBrain(async function* (n, turn) {
@@ -937,11 +1225,9 @@ test("a question asked through the bridge: the text written before it comes firs
     yield { type: "tool_call", id: "ask-1", name: "ask_user", input: {}, executed: result };
     // After the call the brain repeats itself (what the person saw in production).
     await Bun.sleep(400);
-    yield { type: "text_delta", text: "\n\nQuais datas eu coloco: você me passa a ida e a volta?" };
-    yield {
-      type: "done",
-      text: "Estou criando a viagem no meu navegador; o formulário pede as datas.\n\nQuais datas eu coloco: você me passa a ida e a volta?",
-    };
+    const after = "\n\nQuais datas eu coloco: você me passa a ida e a volta?\n\nMe manda as duas e eu sigo daqui.";
+    yield { type: "text_delta", text: after };
+    yield { type: "done", text: `Estou criando a viagem no meu navegador; o formulário pede as datas.${after}` };
   });
   const handlers = createJobHandlers({
     ...f.jobDeps,
@@ -961,6 +1247,104 @@ test("a question asked through the bridge: the text written before it comes firs
     "card",
   ]);
   expect(main.some((m) => m.body.includes("você me passa a ida e a volta"))).toBe(false);
+  expect(main.some((m) => m.body.includes("eu sigo daqui"))).toBe(false);
+});
+
+test("a question asked through the bridge before the draft it asks about: the draft is posted before the card", async () => {
+  f = await setup({ askUser: true });
+  const machineId = await computerAgent(f);
+  const draft =
+    "Bom dia, time! Hoje às 15h a gente revisa o roteiro da feira, na sala grande do segundo andar.\n\n" +
+    "Cada área traz a lista do que ainda falta para o estande, quem cuida de cada item e até quando fica pronto.\n\n" +
+    "Quem não puder ir, me avisa até o almoço que eu mando o resumo depois. Tragam as dúvidas de vocês.";
+  const { brain } = scriptedComputerBrain(async function* (n, turn) {
+    if (n > 0) return;
+    const result = await executeToolForRun(
+      f.jobDeps,
+      { orgId: turn.orgId, agentId: turn.agentId, runId: turn.runId, machineId },
+      {
+        id: "ask-1",
+        name: "ask_user",
+        input: {
+          why: "The notice goes to the whole channel, so a person approves its words first.",
+          question: "Posso mandar este aviso no canal?",
+          choices: ["Pode mandar", "Não mande"],
+        },
+      },
+    );
+    yield { type: "tool_call", id: "ask-1", name: "ask_user", input: {}, executed: result };
+    // The brain writes what it asks about after the call, then says the card again.
+    await Bun.sleep(400);
+    const after = `Este é o aviso:\n\n${draft}\n\nPosso mandar este aviso no canal?\n- Pode mandar\n- Não mande`;
+    yield { type: "text_delta", text: after };
+    yield { type: "done", text: after };
+  });
+  const handlers = createJobHandlers({
+    ...f.jobDeps,
+    brains: { claude_code: () => brain },
+    machines: { status: async (id) => statusOf(id) },
+  });
+  await post(f, "@dev escreve um aviso da revisão de hoje");
+  await drainOutbox(f.db, handlers);
+
+  expect((await f.db.select().from(schema.agentRuns))[0]?.status).toBe("waiting_input");
+  const fromAgent = (await timeline(f)).filter((m) => m.author.type === "agent");
+  // The draft first, then the card; the lines that only repeat the card are left out.
+  expect(fromAgent.map((m) => (m.meta.question ? "card" : m.body))).toEqual([`Este é o aviso:\n\n${draft}`, "card"]);
+});
+
+test("asked in a call for more while its first answer waits, an approval through the bridge: what it wrote before the call goes above the card", async () => {
+  f = await setup({ toolSources: [fakeGithub().source] });
+  await grantScopes(f.db, f.org.id, f.agent.id, ALL_GITHUB_SCOPES);
+  const machineId = await computerAgent(f);
+  const ask = (words: string) =>
+    f.db.transaction((tx) =>
+      deliverNotice(tx, {
+        orgId: f.org.id,
+        agentId: f.agent.id,
+        channelId: f.general.id,
+        threadId: null,
+        hop: 0,
+        stretchId: null,
+        notice: {
+          kind: "call_ask",
+          from: "Ana",
+          text: `Ana asked you this out loud just now: "${words}"`,
+          refs: { personId: f.owner.id, callId: crypto.randomUUID(), words },
+        },
+      }),
+    );
+  const march = "Março teve doze pedidos.";
+  const { brain } = scriptedComputerBrain(async function* (n, turn) {
+    if (n === 0) {
+      await ask("E faz o merge do 42.");
+      return yield { type: "done", text: march };
+    }
+    yield { type: "text_delta", text: march };
+    const merge = {
+      id: "merge",
+      name: "github_merge_pr",
+      input: { repo: "acme/app", pr: 42, why: "The tests passed and Ana asked for the merge in the call." },
+    };
+    const id = { orgId: turn.orgId, agentId: turn.agentId, runId: turn.runId, machineId };
+    yield { type: "tool_call", ...merge, executed: await executeToolForRun(f.jobDeps, id, merge) };
+    await Bun.sleep(400);
+    yield { type: "text_delta", text: "Pedi o ok para o merge." };
+    yield { type: "done", text: "Pedi o ok para o merge." };
+  });
+  const handlers = createJobHandlers({
+    ...f.jobDeps,
+    brains: { claude_code: () => brain },
+    machines: { status: async (id) => statusOf(id) },
+  });
+  await ask("Quantos pedidos teve março?");
+  await drainOutbox(f.db, handlers);
+  expect((await f.db.select().from(schema.agentRuns)).map((r) => r.status)).toEqual(["waiting_approval"]);
+  const own = (await timeline(f)).filter((m) => m.author.type === "agent" && !m.meta.notice);
+  expect(own.map((m) => (m.meta.approvalId ? "card" : m.body))).toEqual([
+    `${march}\n\nPedi o ok para o merge.`,
+    "card",
+  ]);
 });
 
 test("a question for one person, through the bridge: it is theirs alone", async () => {
@@ -1082,6 +1466,68 @@ test("a computer brain that fails after calls posts what it said after its last 
   expect(last?.body).not.toContain("Let me check whether Go is");
 });
 
+test("Continuar on an answer its computer cut off goes on from it, once, told what already ran", async () => {
+  f = await setup({ reply: () => ({ chunks: ["Respondi pela API."] }) });
+  await computerAgent(f);
+  const { brain, seen } = scriptedComputerBrain(async function* (n) {
+    if (n > 0) {
+      yield { type: "done", text: "Go is installed." };
+      return;
+    }
+    yield { type: "tool_call", id: "b-1", name: "Bash", input: { command: "brew" }, executed: { content: "ok" } };
+    yield { type: "text_delta", text: "I'm installing it now." };
+    yield { type: "error", code: "executor_crashed", message: "Claude Code exited", retryable: true };
+  });
+  const handlers = createJobHandlers({
+    ...f.jobDeps,
+    brains: { claude_code: () => brain },
+    machines: { status: async (id) => statusOf(id) },
+  });
+  await post(f, "@dev install Go there");
+  await drainOutbox(f.db, handlers);
+  const cut = (await timeline(f)).at(-1);
+  expect(cut?.meta.brainInterrupted).toMatchObject({ continuable: true });
+
+  const deps = { db: f.db, pubsub: f.pubsub };
+  const { runId } = await continueRun(deps, f.owner.id, f.org.id, String(cut?.agentRunId));
+  await expect(continueRun(deps, f.owner.id, f.org.id, String(cut?.agentRunId))).rejects.toMatchObject({
+    code: "run.not_continuable",
+  });
+  await drainOutbox(f.db, handlers);
+
+  const after = await timeline(f);
+  expect(after.find((m) => m.id === cut?.id)?.meta.brainInterrupted).toMatchObject({ continuedRunId: runId });
+  expect(after.at(-1)?.body).toContain("Go is installed.");
+  expect(seen).toHaveLength(2);
+  expect(seen[1]?.trigger).toContain("asked you to continue from where you stopped");
+  expect(seen[1]?.trigger).toContain("Already run, don't repeat what they did: Bash.");
+  expect(seen[1]?.trigger).toContain("I'm installing it now.");
+  // An answer that ended well has nothing to go on with.
+  await expect(continueRun(deps, f.owner.id, f.org.id, runId)).rejects.toMatchObject({ code: "run.not_continuable" });
+});
+
+test("a computer brain cut off calls after its last words posts none of them: later calls already did what they said", async () => {
+  f = await setup({ reply: () => ({ chunks: ["Respondi pela API."] }) });
+  await computerAgent(f);
+  const { brain } = scriptedComputerBrain(async function* () {
+    yield { type: "text_delta", text: "The clone never started, so I'll start it again." };
+    yield { type: "tool_call", id: "b-1", name: "Bash", input: { command: "git clone" }, executed: { content: "ok" } };
+    yield { type: "tool_call", id: "b-2", name: "Bash", input: { command: "sleep 600" }, executed: { content: "ok" } };
+    yield { type: "error", code: "executor_crashed", message: "Claude Code exited", retryable: true };
+  });
+  const handlers = createJobHandlers({
+    ...f.jobDeps,
+    brains: { claude_code: () => brain },
+    machines: { status: async (id) => statusOf(id) },
+  });
+  await post(f, "@dev clone the repo");
+  await drainOutbox(f.db, handlers);
+
+  const last = (await timeline(f)).at(-1);
+  expect(last?.meta.brainInterrupted).toMatchObject({ text: "" });
+  expect(last?.body).not.toContain("start it again");
+});
+
 test("sent on after its turn, a computer brain that opens again with the same line and asks posts that line once", async () => {
   const opening = 'Vou procurar a integração do serviço de cobrança e consultar os gastos de "acme".';
   f = await setup({ askUser: true, judge: (kind) => (kind === "follow_through" ? "continue" : undefined) });
@@ -1122,7 +1568,7 @@ test("sent on after its turn, a computer brain that opens again with the same li
   expect(fromAgent.map((m) => (m.meta.question ? "card" : m.body))).toEqual([opening, "card"]);
 });
 
-test("a plan limit falls back to the model brain; the reply carries a quiet note", async () => {
+test("a plan limit with a workspace key: the run waits for the plan's reset, the API never standing in", async () => {
   f = await setup({ reply: () => ({ chunks: ["Respondi pela API."] }) });
   const machineId = await computerAgent(f);
   const { brain, seen } = scriptedComputerBrain(() => [
@@ -1139,50 +1585,17 @@ test("a plan limit falls back to the model brain; the reply carries a quiet note
 
   expect(seen.length).toBe(1);
   const [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("done");
-  const main = await timeline(f);
-  const reply = main.at(-1);
-  expect(reply?.body).toBe("Respondi pela API.");
-  expect(reply?.meta.brainFallback).toMatchObject({ from: "claude_code", code: "plan_limit" });
-  // The model brain that stood in has no computer tools: no computer note in its prompt.
-  const fallbackPrompt = systemText(f.provider.calls.at(-1)?.request.system ?? "");
-  expect(fallbackPrompt).not.toContain(COMPUTER_TOOLS_NOTE);
-  expect(fallbackPrompt).toContain("Beyond this, you can't.");
-  // That turn ran on the API (the agent's budget) and the limit is remembered for the next turns.
-  const usage = await f.db
-    .select()
-    .from(schema.usageRecords)
-    .where(eq(schema.usageRecords.runId, run?.id ?? ""));
-  expect(usage.some((u) => u.provider === "anthropic")).toBe(true);
-  expect(computerBrainUnavailable("claude_code", machineId, statusOf(machineId))?.code).toBe("plan_limit");
-});
-
-test("the key standing in is refused for want of credit: the run waits for its own brain, never failed on that key", async () => {
-  f = await setup({ reply: () => new ProviderError("Insufficient Balance", false, 402) });
-  await computerAgent(f);
-  const { brain, seen } = scriptedComputerBrain(() => [
-    { type: "limit", resetsAt: new Date(Date.now() + 2 * 3600_000).toISOString() },
-    { type: "error", code: "plan_limit", message: "You've hit your limit.", worked: false },
-  ]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-
-  expect(seen.length).toBe(1);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  // Waiting for the plan, as a run with no key to stand in: the key's refusal is nobody's error to read.
   expect(run?.status).toBe("waiting_input");
   expect(run?.error).toBeNull();
   expect(run?.brain).toBe("claude_code");
-  const kept = run?.transcript as { fallback?: unknown; standInRefused?: boolean; usageWait?: unknown };
+  const kept = run?.transcript as { fallback?: unknown; usageWait?: unknown; waitingForBrain?: { code: string } };
   expect(kept.fallback).toBeUndefined();
-  expect(kept.standInRefused).toBe(true);
   expect(kept.usageWait).toBeDefined();
+  expect(kept.waitingForBrain?.code).toBe("plan_limit");
+  expect(f.provider.calls).toHaveLength(0);
   expect((await timeline(f)).some((m) => m.meta.brainFallback)).toBe(false);
+  // The limit is remembered for the next turns.
+  expect(computerBrainUnavailable("claude_code", machineId, statusOf(machineId))?.code).toBe("plan_limit");
 });
 
 test("Fast: the turn of a conversation asks for it; refused, the reply says it came at standard speed", async () => {
@@ -1223,8 +1636,92 @@ test("Fast: the turn of a conversation asks for it; refused, the reply says it c
   expect((await timeline(f)).at(-1)?.meta.speedFallback).toBeUndefined();
 });
 
-test("a file a computer brain's own tool made goes to the Drive and is a card on the reply", async () => {
+test("a runner that started a new session though resume was asked: the run records it as a context step", async () => {
   f = await setup({});
+  await computerAgent(f, { brain: "codex" });
+  const { brain } = scriptedComputerBrain(() => [{ type: "session_fresh" }, { type: "done", text: "Respondi." }]);
+  const handlers = createJobHandlers({
+    ...f.jobDeps,
+    brains: { codex: () => ({ ...brain, kind: "codex" }) },
+    machines: {
+      status: async (id) =>
+        statusOf(id, {
+          protocol: MACHINE_PROTOCOL_VERSION,
+          executors: { codex: { version: "codex-cli 0.166.0" }, detectedAt: new Date().toISOString() },
+        }),
+    },
+  });
+  await post(f, "@dev oi");
+  await drainOutbox(f.db, handlers);
+  expect((await timeline(f)).at(-1)?.body).toBe("Respondi.");
+  const steps = await f.db.select().from(schema.agentRunSteps);
+  expect(steps.some((s) => (s.data as { sessionFresh?: boolean }).sessionFresh === true)).toBe(true);
+});
+
+test("Codex keeps intermediate pictures private and gets a chance to deliver a missing final", async () => {
+  const files: ToolSource = {
+    name: "files",
+    tools: async () =>
+      ["read_file", "upload_file"].map((name) => ({
+        name,
+        description: name,
+        scope: "drive:write",
+        inputSchema: { type: "object", properties: {} },
+        execute: async () => ({ content: "" }),
+      })),
+  };
+  f = await setup({ toolSources: [files] });
+  await computerAgent(f, { brain: "codex" });
+  await grantScopes(f.db, f.org.id, f.agent.id, [{ connectionId: null, scope: "drive:write" }]);
+  const { brain, seen } = scriptedComputerBrain((n) =>
+    n === 0
+      ? [
+          { type: "file", path: "generated-images/first.png" },
+          { type: "file", path: "generated-images/second.png" },
+          { type: "file", path: "notes.pdf" },
+          { type: "tool_call", id: "inspect", name: "read_file", input: {} },
+          { type: "done", text: "" },
+        ]
+      : [{ type: "done", text: n === 1 ? "Aqui está." : "As duas ficaram desfocadas." }],
+  );
+  const shared: string[] = [];
+  const handlers = createJobHandlers({
+    ...f.jobDeps,
+    brains: { codex: () => ({ ...brain, kind: "codex" }) },
+    machines: {
+      status: async (id) =>
+        statusOf(id, {
+          protocol: MACHINE_PROTOCOL_VERSION,
+          executors: { codex: { version: "codex-cli 0.166.0" }, detectedAt: new Date().toISOString() },
+        }),
+    },
+    shareFile: async (_ctx, _machine, path) => {
+      shared.push(path);
+      return { content: "Shared.", data: { artifact: { id: crypto.randomUUID(), version: 1, title: "notes" } } };
+    },
+  });
+  await post(f, "@dev faça uma foto");
+  await drainOutbox(f.db, handlers);
+  expect(shared).toEqual(["notes.pdf"]);
+  expect(seen).toHaveLength(3);
+  expect((await timeline(f)).at(-1)?.body).toBe("As duas ficaram desfocadas.");
+});
+
+test("a file a computer brain's own tool made goes to the Drive and is a card on the reply", async () => {
+  // The workspace has an image AI of its own too.
+  const imageAi: ToolSource = {
+    name: "live-files",
+    tools: async () => [
+      {
+        name: "generate_image",
+        description: "Make images.",
+        scope: "drive:write",
+        inputSchema: { type: "object", properties: {} },
+        execute: async () => ({ content: "" }),
+      },
+    ],
+  };
+  f = await setup({ toolSources: [imageAi] });
   const machineId = await computerAgent(f, { brain: "codex" });
   const systems: string[] = [];
   const { brain } = scriptedComputerBrain((_n, turn) => {
@@ -1263,8 +1760,13 @@ test("a file a computer brain's own tool made goes to the Drive and is a card on
     { machineId, path: "generated-images/image-1.png", channelId: f.general.id },
     { machineId, path: "generated-images/image-2.png", channelId: f.general.id },
   ]);
-  // Codex is told its pictures go with its reply, under its words.
+  // Codex is told its pictures go with its reply, under its words, and that its own tool comes first.
   expect(systems[0]).toContain(CODEX_IMAGE_NOTE);
+  expect(systems[0]).toContain("A canvas of pictures from the conversation");
+  expect(systems[0]).not.toContain("prefer it to an image tool of your own");
+  expect(systems[0]).not.toContain("generate_image for new artwork");
+  // A routine's run has no reply to carry a picture: it is told how one goes with its message.
+  expect(systems[0]).toContain("upload_file its copy before hand_off");
   const reply = (await timeline(f)).at(-1);
   expect(reply).toMatchObject({ body: "Aqui está." });
   expect(reply?.meta.artifacts).toEqual([{ id: artifactId, version: 1, title: "image-1.png" }]);
@@ -1326,6 +1828,29 @@ test("a turn says a person waits on it only in the line's first rank: not for a 
       await fx.db.update(schema.agentRuns).set({ workId: work?.id }).where(eq(schema.agentRuns.id, run));
     }),
   ).toBeUndefined();
+});
+
+test("a computer brain's turn carries the zone of its Now: the person's, else the workspace's", async () => {
+  f = await setup({});
+  await computerAgent(f);
+  const { brain, seen } = scriptedComputerBrain(() => [{ type: "done", text: "Feito." }]);
+  const handlers = createJobHandlers({
+    ...f.jobDeps,
+    brains: { claude_code: () => brain },
+    machines: { status: async (id) => statusOf(id) },
+  });
+  const fx = f as Fixture;
+  const zoneOfTurn = async () => {
+    await post(fx, "@dev resuma as notas da semana");
+    await drainOutbox(fx.db, handlers);
+    return seen.at(-1)?.timeZone;
+  };
+  expect(await zoneOfTurn()).toBe("UTC");
+  await fx.db
+    .update(schema.organizationMembers)
+    .set({ timezone: "America/Sao_Paulo" })
+    .where(eq(schema.organizationMembers.userId, fx.owner.id));
+  expect(await zoneOfTurn()).toBe("America/Sao_Paulo");
 });
 
 test("Fast stays out of every run nobody waits for", async () => {
@@ -1397,7 +1922,7 @@ test("Fast stays out of every run nobody waits for", async () => {
   expect(await turnFor(fromAgent(true))).toBeUndefined();
 });
 
-test("Claude Code lists every tool; the model brain standing in lists the core ones and finds the rest", async () => {
+test("Claude Code lists every tool, tools on demand or not", async () => {
   f = await setup({ toolsOnDemand: true, issueTools: true, reply: () => ({ chunks: ["Respondi pela API."] }) });
   await computerAgent(f);
   await grantScopes(f.db, f.org.id, f.agent.id, [{ connectionId: null, scope: "issues:read" }]);
@@ -1413,14 +1938,11 @@ test("Claude Code lists every tool; the model brain standing in lists the core o
   await drainOutbox(f.db, handlers);
 
   expect(seen[0]?.tools.map((t) => t.name)).toContain("list_issues");
-  const names = f.provider.calls.at(-1)?.request.tools?.map((t) => t.name) ?? [];
-  expect(names).toContain("find_tools");
-  expect(names).not.toContain("list_issues");
-  const [run] = await f.db.select().from(schema.agentRuns);
-  expect((run?.transcript as { toolGroups?: string[] } | null)?.toolGroups).toEqual([]);
+  // Its plan's limit: the run waits for it, the API never standing in.
+  expect(f.provider.calls).toHaveLength(0);
 });
 
-test("the agent's account and effort reach its turn; a refused sign-in falls back and the computer decides the status", async () => {
+test("the agent's account and effort reach its turn; a refused sign-in ends it as no AI and the computer decides the status", async () => {
   f = await setup({ reply: () => ({ chunks: ["Respondi pela API."] }) });
   const ACCOUNT = "0193dddd-0000-4000-8000-000000000001";
   const machineId = await computerAgent(f, { brainEffort: "high" });
@@ -1450,14 +1972,15 @@ test("the agent's account and effort reach its turn; a refused sign-in falls bac
   const [account] = await f.db.select().from(schema.machineAccounts);
   expect(account?.status).toBe("active");
   const runs = await f.db.select().from(schema.agentRuns);
-  expect(runs.map((r) => r.status)).toEqual(["done"]);
+  expect(runs.map((r) => r.status)).toEqual(["failed"]);
+  expect(f.provider.calls).toHaveLength(0);
 
-  // Until the computer says otherwise, the next turn asks it again (and falls back again).
+  // Until the computer says otherwise, the next turn asks it again.
   await post(f, "@dev de novo");
   await drainOutbox(f.db, handlers);
   expect(seen.length).toBe(2);
   const after = await f.db.select().from(schema.agentRuns);
-  expect(after.map((r) => r.status)).toEqual(["done", "done"]);
+  expect(after.map((r) => r.status)).toEqual(["failed", "failed"]);
 });
 
 test("a Claude Code turn's provider failure is kept on its account and told the operator once per cause", async () => {
@@ -1489,18 +2012,9 @@ test("a Claude Code turn's provider failure is kept on its account and told the 
           httpStatus: 400,
         },
       ],
-      [
-        {
-          type: "error",
-          code: "not_logged_in",
-          message: "x",
-          retryable: true,
-          cause: "account_disabled",
-          httpStatus: 400,
-        },
-      ],
       [{ type: "done", text: "Feito." }],
-      // An older runner says no cause: its code says it.
+      // An older runner says no cause: its code says it. Its run tries once more, then fails.
+      [{ type: "error", code: "claude_failed", message: "boom", retryable: false }],
       [{ type: "error", code: "claude_failed", message: "boom", retryable: false }],
       [{ type: "error", code: "canceled", message: "The turn was canceled.", retryable: false }],
     ];
@@ -1532,10 +2046,13 @@ test("a Claude Code turn's provider failure is kept on its account and told the 
         protocol: RUNNER.protocol,
       },
     ]);
-    // The same cause again soon after: kept on the row, not told twice.
+    // Again soon after: the account is held, so no turn reaches it and nothing more is told.
     await post(f, "@dev de novo");
     await drainOutbox(f.db, handlers);
     expect(await events("account.failure")).toHaveLength(1);
+    // Claude shut it off: held, so no turn goes to it until its owner tries it again.
+    expect((await account())?.providerHold).not.toBeNull();
+    await retryHeldAccount({ db: f.db }, f.owner.id, f.org.id, machineId, ACCOUNT);
 
     await post(f, "@dev agora vai");
     await drainOutbox(f.db, handlers);
@@ -1543,16 +2060,21 @@ test("a Claude Code turn's provider failure is kept on its account and told the 
 
     await post(f, "@dev e agora?");
     await drainOutbox(f.db, handlers);
+    await drainOutbox(f.db, handlers, { now: new Date(Date.now() + 60_000) });
     expect(await account()).toMatchObject({ lastFailureCause: "unknown" });
     expect((await events("account.failure")).map((e) => (e as { cause: string }).cause)).toEqual([
       "account_disabled",
       "unknown",
     ]);
     const finished = (await events("run.finished")) as { status: string; failure?: unknown }[];
-    expect(finished.find((e) => e.status === "failed")?.failure).toEqual({ code: "claude_failed", cause: "unknown" });
+    // Signed out ends the run with no AI (the API never stands in); the older runner's failure says its own code.
+    expect(finished.filter((e) => e.status === "failed").map((e) => e.failure)).toContainEqual({
+      code: "claude_failed",
+      cause: "unknown",
+    });
     // The run keeps whose failure it was and what Claude Code said: never "the computer had a problem".
-    const [failed] = await f.db.select().from(schema.agentRuns).where(eq(schema.agentRuns.status, "failed"));
-    expect(failed?.error).toBe("cli_failed: Claude Code: boom");
+    const failed = await f.db.select().from(schema.agentRuns).where(eq(schema.agentRuns.status, "failed"));
+    expect(failed.map((r) => r.error)).toContain("cli_failed: Claude Code: boom");
     expect(finished.filter((e) => e.status === "done").every((e) => e.failure === undefined)).toBe(true);
 
     // Not the provider's: nothing kept nor told.
@@ -1563,6 +2085,171 @@ test("a Claude Code turn's provider failure is kept on its account and told the 
   } finally {
     enableOperatorEvents(false);
   }
+});
+
+test("an account Claude put on hold is held: its runs fail fast with that reason, its people are told, and it can be tried again", async () => {
+  f = await setup({ reply: () => ({ chunks: ["Respondi pela API."] }) });
+  const ACCOUNT = "0193dddd-0000-4000-8000-000000000003";
+  const machineId = await computerAgent(f);
+  await f.db.insert(schema.machineAccounts).values({
+    id: ACCOUNT,
+    orgId: f.org.id,
+    machineId,
+    kind: "claude_code",
+    label: "Trabalho",
+    status: "active",
+    authMethod: "cli_login",
+    createdBy: f.owner.id,
+  });
+  await f.db.update(schema.agents).set({ brainAccountId: ACCOUNT }).where(eq(schema.agents.id, f.agent.id));
+  const held =
+    "Your account is on hold and can't use Claude Code. View details or appeal: https://claude.ai/restricted?ref=TS-TEST";
+  const script: BrainEvent[][] = [
+    [{ type: "error", code: "claude_failed", message: held, retryable: false, cause: "account_disabled" }],
+    [{ type: "done", text: "Voltei." }],
+  ];
+  const { brain, seen } = scriptedComputerBrain((n) => script[n] ?? []);
+  const handlers = createJobHandlers({
+    ...f.jobDeps,
+    brains: { claude_code: () => brain },
+    machines: { status: async (id) => statusOf(id, { protocol: ACCOUNTS_PROTOCOL }) },
+  });
+  const account = async () =>
+    (await f.db.select().from(schema.machineAccounts).where(eq(schema.machineAccounts.id, ACCOUNT)))[0];
+
+  await post(f, "@dev oi");
+  await drainOutbox(f.db, handlers);
+  // Not retried: the provider said why, and its words hold the account with the appeal link.
+  expect(seen).toHaveLength(1);
+  expect((await account())?.providerHold).toMatchObject({ appealUrl: "https://claude.ai/restricted?ref=TS-TEST" });
+  // Its owner is told once, with the way out.
+  const told = await f.db.select().from(schema.notifications).where(eq(schema.notifications.kind, "team_watch"));
+  expect(told.map((n) => [n.userId, n.latest.reason])).toEqual([[f.owner.id, "sign_in_hold"]]);
+
+  // The next run never reaches the account: it fails at once, saying it is on hold.
+  await post(f, "@dev de novo");
+  await drainOutbox(f.db, handlers);
+  expect(seen).toHaveLength(1);
+  const runs = await f.db.select().from(schema.agentRuns).orderBy(schema.agentRuns.createdAt);
+  expect(runs.map((r) => r.status)).toEqual(["failed", "failed"]);
+  expect(runs[1]?.error).toBe("no_ai");
+  const cards = (await timeline(f)).filter((m) => (m.meta as { noAi?: unknown }).noAi);
+  expect(cards.map((m) => (m.meta as { noAi: { reason: string } }).noAi.reason)).toContain("account_on_hold");
+  // The agent's AI says so, with the appeal link.
+  const machines = { status: async (id: string) => statusOf(id, { protocol: ACCOUNTS_PROTOCOL }) };
+  const [agent] = await f.db.select().from(schema.agents).where(eq(schema.agents.id, f.agent.id));
+  const ai = agent && (await agentAiState({ db: f.db, gateway: f.gateway, machines }, agent));
+  expect(ai).toMatchObject({
+    state: "no_ai",
+    reason: "account_on_hold",
+    signedOut: { accountId: ACCOUNT, hold: { appealUrl: "https://claude.ai/restricted?ref=TS-TEST" } },
+  });
+  // Nobody but whoever manages it tries it again; then the next turn reaches it, and its answer clears the hold.
+  const other = await addMember(f.db, f.org.id, "member");
+  expect(await retryHeldAccount({ db: f.db }, other.id, f.org.id, machineId, ACCOUNT).catch((e) => e)).toBeInstanceOf(
+    ForbiddenError,
+  );
+  const view = await retryHeldAccount({ db: f.db }, f.owner.id, f.org.id, machineId, ACCOUNT);
+  expect(view.hold).toBeNull();
+  await post(f, "@dev e agora?");
+  await drainOutbox(f.db, handlers);
+  expect(seen).toHaveLength(2);
+  expect((await account())?.providerHold).toBeNull();
+});
+
+test("a Gemini plan Google refused is held like an account on hold, and its run offers Google's link", async () => {
+  f = await setup({ reply: () => ({ chunks: ["Respondi pela API."] }) });
+  const ACCOUNT = "0193dddd-0000-4000-8000-000000000004";
+  const machineId = await computerAgent(f, { brain: "antigravity" });
+  await f.db.insert(schema.machineAccounts).values({
+    id: ACCOUNT,
+    orgId: f.org.id,
+    machineId,
+    kind: "antigravity",
+    label: "Trabalho",
+    status: "active",
+    authMethod: "cli_login",
+    createdBy: f.owner.id,
+  });
+  await f.db.update(schema.agents).set({ brainAccountId: ACCOUNT }).where(eq(schema.agents.id, f.agent.id));
+  const link = "https://accounts.google.com/signin/continue?ref=TEST";
+  const refused = `This account is not eligible for Antigravity CLI yet. Confirm it at ${link}`;
+  let turns = 0;
+  let listening = 0;
+  const brain: Brain = {
+    kind: "antigravity",
+    async *run() {
+      turns++;
+      listening++;
+      try {
+        yield {
+          type: "error",
+          code: "antigravity_failed",
+          message: refused,
+          retryable: false,
+          cause: "account_disabled",
+          httpStatus: 403,
+        };
+      } finally {
+        listening--;
+      }
+    },
+  };
+  const handlers = createJobHandlers({
+    ...f.jobDeps,
+    brains: { antigravity: () => brain },
+    machines: {
+      status: async (id) => ({
+        ...statusOf(id),
+        protocol: MACHINE_PROTOCOL_VERSION,
+        executors: { antigravity: { version: "agy 1.4.12" }, detectedAt: new Date().toISOString() },
+      }),
+    },
+  });
+  await post(f, "@dev oi");
+  await drainOutbox(f.db, handlers);
+  expect(turns).toBe(1);
+  // A turn left on its error is closed: a brain still listening for the run keeps the whole run in memory.
+  expect(listening).toBe(0);
+  const [account] = await f.db.select().from(schema.machineAccounts).where(eq(schema.machineAccounts.id, ACCOUNT));
+  expect(account?.providerHold).toMatchObject({ appealUrl: link });
+  const [run] = await f.db.select().from(schema.agentRuns);
+  expect(runErrorDetail(run?.error)).toMatchObject({
+    errorCode: "run.provider_plan_no_access",
+    errorParams: { provider: "Gemini", link },
+  });
+});
+
+test("a CLI that fails a turn before anything ran tries once more, then the run fails on what it said", async () => {
+  f = await setup();
+  await computerAgent(f);
+  const boom: BrainEvent[] = [{ type: "error", code: "claude_failed", message: "boom", retryable: false }];
+  // A sign-in failing for a moment: the second try answers.
+  const script: BrainEvent[][] = [boom, [{ type: "done", text: "Feito." }], boom, boom];
+  const { brain } = scriptedComputerBrain((n) => script[n] ?? []);
+  const handlers = createJobHandlers({
+    ...f.jobDeps,
+    brains: { claude_code: () => brain },
+    machines: { status: async (id) => statusOf(id) },
+  });
+  const later = () => drainOutbox(f.db, handlers, { now: new Date(Date.now() + 60_000) });
+
+  await post(f, "@dev oi");
+  await drainOutbox(f.db, handlers);
+  expect((await f.db.select().from(schema.agentRuns)).map((r) => r.status)).toEqual(["running"]);
+  await later();
+  expect((await f.db.select().from(schema.agentRuns)).map((r) => r.status)).toEqual(["done"]);
+
+  // Failing again on its second try: once a run, then it says what the CLI said.
+  await post(f, "@dev de novo");
+  await drainOutbox(f.db, handlers);
+  await later();
+  await later();
+  const runs = await f.db.select().from(schema.agentRuns).orderBy(schema.agentRuns.createdAt);
+  expect(runs.map((r) => [r.status, r.error])).toEqual([
+    ["done", null],
+    ["failed", "cli_failed: Claude Code: boom"],
+  ]);
 });
 
 test("the agent's account and effort apply to its own brain; signed out or an older runner: unavailable", async () => {
@@ -1629,7 +2316,7 @@ test("the agent's account and effort apply to its own brain; signed out or an ol
   expect(old.unavailable).toMatchObject({ code: "runner_outdated" });
 });
 
-test("someone else's plan never thinks for the agent: plan_not_owner falls back to the API, or the run waits", async () => {
+test("someone else's plan never thinks for the agent: plan_not_owner makes the run wait", async () => {
   f = await setup({ reply: () => ({ chunks: ["Respondi pela API."] }) });
   const machineId = await computerAgent(f);
   const bia = await addMember(f.db, f.org.id, "member", "bia");
@@ -1641,7 +2328,11 @@ test("someone else's plan never thinks for the agent: plan_not_owner falls back 
   await post(f, "@dev oi");
   await drainOutbox(f.db, handlers);
   expect(seen).toEqual([]);
-  expect((await timeline(f)).at(-1)?.meta.brainFallback).toMatchObject({ from: "claude_code", code: "plan_not_owner" });
+  expect(f.provider.calls).toHaveLength(0);
+  const [first] = await f.db.select().from(schema.agentRuns);
+  expect((first?.transcript as { waitingForBrain?: { code: string } } | undefined)?.waitingForBrain?.code).toBe(
+    "plan_not_owner",
+  );
 
   // Her own account on that computer thinks for her agent, while she is in the organization.
   const ACCOUNT = "0193dddd-0000-4000-8000-000000000001";
@@ -1653,6 +2344,8 @@ test("someone else's plan never thinks for the agent: plan_not_owner falls back 
     label: "Pessoal",
     status: "active",
     createdBy: bia.id,
+    // "Atender todos": Bia lets her agents answer Ana on it.
+    replyMode: "everyone",
   });
   await f.db.update(schema.agents).set({ brainAccountId: ACCOUNT }).where(eq(schema.agents.id, f.agent.id));
   const [agent] = await f.db.select().from(schema.agents).where(eq(schema.agents.id, f.agent.id));
@@ -1665,3191 +2358,68 @@ test("someone else's plan never thinks for the agent: plan_not_owner falls back 
   await f.db.delete(schema.organizationMembers).where(eq(schema.organizationMembers.userId, bia.id));
   const gone = await resolveBrain({ db: f.db, machines: statusAccounts }, agent, run, f.general.id);
   expect(gone.unavailable).toMatchObject({ code: "plan_not_owner" });
-
-  // Ana's agent on a computer Bia connected, nothing to stand in: the run waits instead.
-  await f.db.update(schema.agents).set({ ownerUserId: f.owner.id, brainAccountId: null });
-  await f.db.update(schema.machines).set({ pairedByUserId: bia.id }).where(eq(schema.machines.id, machineId));
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  await post(f, "@dev de novo");
-  await drainOutbox(f.db, handlers);
-  const runs = await f.db.select().from(schema.agentRuns);
-  expect(runs.map((r) => r.status).sort()).toEqual(["done", "waiting_input"]);
-  const waiting = runs.find((r) => r.status === "waiting_input")?.transcript as { waitingForBrain?: { code: string } };
-  expect(waiting.waitingForBrain?.code).toBe("plan_not_owner");
-  expect(seen).toEqual([]);
 });
 
-test("with no model credential, an offline computer: the agent says so once and the run waits until it is back", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  // No key the API could answer with: nothing can stand in.
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  let online = false;
-  const { brain, seen } = scriptedComputerBrain(() => [{ type: "done", text: "Voltei e respondo." }]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id, { online }) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-
-  let [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("waiting_input");
-  expect(seen.length).toBe(0);
-  let main = await timeline(f);
-  expect(main.at(-1)?.meta).toMatchObject({
-    bodyCode: "brain_unavailable",
-    brainUnavailable: { brain: "claude_code", code: "machine_offline" },
-  });
-
-  // The computer it waits for is on the row (indexed), not only in the transcript.
-  expect(run?.waitingMachineId).toBe(machineId);
-  online = true;
-  expect(await resumeRunsWaitingForMachine(f.db, machineId)).toEqual([run?.id ?? ""]);
-  // Reconnecting again before the job ran: still one job for this wait.
-  expect(await resumeRunsWaitingForMachine(f.db, machineId)).toEqual([run?.id ?? ""]);
-  const back = (await f.db.select().from(schema.outbox)).filter((j) => j.dedupeKey?.includes(":brain_back:"));
-  expect(back.length).toBe(1);
-  await drainOutbox(f.db, handlers);
-  [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("done");
-  expect(run?.waitingMachineId).toBeNull();
-  // Nothing waits for that computer anymore.
-  expect(await resumeRunsWaitingForMachine(f.db, machineId)).toEqual([]);
-  expect(seen.length).toBe(1);
-  main = await timeline(f);
-  expect(main.at(-1)?.body).toBe("Voltei e respondo.");
-});
-
-test("a computer gone a few seconds ago: the run waits for it as one still working, and answers once it is back", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  const lastSeenAt = await justGone(f, machineId);
-  let looks = 0;
-  const { brain, seen } = scriptedComputerBrain(() => [{ type: "done", text: "Pronto." }]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    computerBlipWaitMs: 10_000,
-    brains: { claude_code: () => brain },
-    machines: {
-      status: async (id) => {
-        if (await waitingLook(f)) looks++;
-        // Back at its second look while the run waits.
-        return statusOf(id, { online: looks >= 2, lastSeenAt });
-      },
-    },
-  });
-  const events: { type: string; status?: string }[] = [];
-  f.pubsub.subscribe(channelTopic(f.general.id), (e) => events.push(e as { type: string; status?: string }));
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-
-  const [run] = await f.db.select().from(schema.agentRuns);
-  if (!run) throw new Error("no run");
-  expect(looks).toBeGreaterThanOrEqual(2);
-  expect(run.status).toBe("done");
-  expect(seen.length).toBe(1);
-  // No note, no wait stored, never parked: only its answer.
-  expect((await timeline(f)).map((m) => m.body)).toEqual(["@dev oi", "Pronto."]);
-  expect((run.transcript as { waitingForBrain?: unknown }).waitingForBrain).toBeUndefined();
-  expect(events.some((e) => e.type === "run.finished" && e.status === "waiting_input")).toBe(false);
-  const steps = await f.db
-    .select({ data: schema.agentRunSteps.data })
-    .from(schema.agentRunSteps)
-    .where(eq(schema.agentRunSteps.runId, run.id));
-  expect(steps.some((s) => s.data.reason === "brain_unavailable")).toBe(false);
-});
-
-test("a computer still gone after that moment: it waits without a word until the outage grace is over, then says so once", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  let lastSeenAt = await justGone(f, machineId);
-  const outages = async () =>
-    (await listMachineOutages({ db: f.db }, f.owner.id, f.org.id)).outages.map((o) => o.machineId);
-  const { brain, seen } = scriptedComputerBrain(() => [{ type: "done", text: "Voltei." }]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    computerBlipWaitMs: 300,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id, { online: false, lastSeenAt }) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-
-  let [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("waiting_input");
-  expect(run?.waitingMachineId).toBe(machineId);
-  expect(seen.length).toBe(0);
-  const notes = async () => (await timeline(f)).filter((m) => m.meta.bodyCode === "brain_unavailable");
-  expect(await notes()).toEqual([]);
-  // A blip (a deploy, a runner dialing again) is no outage yet: no card, no note.
-  expect(await outages()).toEqual([]);
-  const look = (await f.db.select().from(schema.outbox)).find((j) => j.dedupeKey?.includes(":offline_note:"));
-  expect(look?.nextAttemptAt.getTime()).toBe(Date.parse(lastSeenAt) + 2 * 60_000);
-
-  // Still gone past the grace: the note, once, and the outage shows.
-  lastSeenAt = new Date(Date.now() - 3 * 60_000).toISOString();
-  await f.db
-    .update(schema.machines)
-    .set({ lastSeenAt: new Date(lastSeenAt) })
-    .where(eq(schema.machines.id, machineId));
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + 3 * 60_000) });
-  [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("waiting_input");
-  expect((await notes()).map((m) => m.meta.brainUnavailable)).toMatchObject([{ code: "machine_offline", machineId }]);
-  expect(await outages()).toEqual([machineId]);
-
-  // Another run of the agent waiting there for the same computer adds nothing.
-  const again = await insertMessage(f.db, {
-    orgId: f.org.id,
-    channelId: f.general.id,
-    author: { type: "person", userId: f.owner.id },
-    body: "e aí?",
-  });
-  await secondRun(f, again.id);
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + 3 * 60_000) });
-  expect((await f.db.select().from(schema.agentRuns)).map((r) => r.status)).toEqual(["waiting_input", "waiting_input"]);
-  expect(await notes()).toHaveLength(1);
-});
-
-test("a computer gone for minutes is an outage: the agent says so at once, without waiting", async () => {
-  f = await setup();
-  await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  const lastSeenAt = new Date(Date.now() - 10 * 60_000).toISOString();
-  let looks = 0;
-  const { brain } = scriptedComputerBrain(() => [{ type: "done", text: "Voltei." }]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    computerBlipWaitMs: 10_000,
-    brains: { claude_code: () => brain },
-    machines: {
-      status: async (id) => {
-        if (await waitingLook(f)) looks++;
-        return statusOf(id, { online: false, lastSeenAt });
-      },
-    },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  // One look to wait for it, one to tell an outage from a blip: never a wait.
-  expect(looks).toBe(2);
-  expect((await f.db.select().from(schema.agentRuns))[0]?.status).toBe("waiting_input");
-  expect((await timeline(f)).at(-1)?.meta).toMatchObject({ bodyCode: "brain_unavailable" });
-});
-
-/** The workspace's computer asleep in standby for hours (ADR 0161), as the hub says it; `wakes`: back once asked to. */
-function sleepingComputer(wakes: boolean) {
-  const slept = new Date(Date.now() - 6 * 3600_000).toISOString();
-  const woke: string[] = [];
-  const machines = {
-    status: async (id: string) =>
-      statusOf(
-        id,
-        wakes && woke.length > 0
-          ? { online: true }
-          : { online: false, standby: true, kind: "managed", lastSeenAt: slept },
-      ),
-    wake: async (id: string, why: string) => {
-      woke.push(`${id}:${why}`);
-    },
-  };
-  return { machines, woke };
-}
-
-test("a computer in standby: the run asks it to wake and waits quietly however long it slept, then answers", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  const sleeping = sleepingComputer(true);
-  const { brain, seen } = scriptedComputerBrain(() => [{ type: "done", text: "Pronto." }]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    computerBlipWaitMs: 10,
-    computerWakeWaitMs: 10_000,
-    brains: { claude_code: () => brain },
-    machines: sleeping.machines,
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-
-  const [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("done");
-  expect(seen.length).toBe(1);
-  expect(new Set(sleeping.woke)).toEqual(new Set([`${machineId}:run`]));
-  // No note, no wait stored: only its answer.
-  expect((await timeline(f)).map((m) => m.body)).toEqual(["@dev oi", "Pronto."]);
-  expect((run?.transcript as { waitingForBrain?: unknown } | undefined)?.waitingForBrain).toBeUndefined();
-});
-
-test("still asleep after the wake's wait: the note and the wait for the computer, as for any computer away", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  const sleeping = sleepingComputer(false);
-  const { brain, seen } = scriptedComputerBrain(() => [{ type: "done", text: "Pronto." }]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    computerBlipWaitMs: 10,
-    computerWakeWaitMs: 300,
-    brains: { claude_code: () => brain },
-    machines: sleeping.machines,
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("waiting_input");
-  expect(run?.waitingMachineId).toBe(machineId);
-  expect(seen.length).toBe(0);
-  expect(sleeping.woke).toEqual([`${machineId}:run`]);
-  expect((await timeline(f)).at(-1)?.meta).toMatchObject({
-    bodyCode: "brain_unavailable",
-    brainUnavailable: { code: "machine_offline", machineId },
-  });
-});
-
-test("a run back from another wait finds its computer fallen asleep: it asks it to wake and waits again", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  // Away for minutes, not asleep: the run says so and waits for it.
-  const lastSeenAt = new Date(Date.now() - 10 * 60_000).toISOString();
-  let asleep = false;
-  const woke: string[] = [];
-  const { brain, seen } = scriptedComputerBrain(() => [{ type: "done", text: "Voltei." }]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    computerBlipWaitMs: 10,
-    computerWakeWaitMs: 10_000,
-    brains: { claude_code: () => brain },
-    machines: {
-      status: async (id) =>
-        !asleep
-          ? statusOf(id, { online: false, lastSeenAt })
-          : woke.length > 0
-            ? statusOf(id, { online: true })
-            : statusOf(id, { online: false, standby: true, kind: "managed", lastSeenAt }),
-      wake: async (id, why) => {
-        woke.push(`${id}:${why}`);
-      },
-    },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  expect((await f.db.select().from(schema.agentRuns))[0]?.status).toBe("waiting_input");
-  expect(woke).toEqual([]);
-
-  // The operator put it in standby since; the run is asked to go on (a message, its computer's signal).
-  asleep = true;
-  await resumeRunsWaitingForMachine(f.db, machineId);
-  await drainOutbox(f.db, handlers);
-  expect((await f.db.select().from(schema.agentRuns))[0]?.status).toBe("done");
-  expect(seen.length).toBe(1);
-  expect(woke[0]).toBe(`${machineId}:run`);
-  expect((await timeline(f)).at(-1)?.body).toBe("Voltei.");
-});
-
-test("a cancel while the run waits for its computer ends it at once", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  const lastSeenAt = await justGone(f, machineId);
-  let canceled = false;
-  const { brain, seen } = scriptedComputerBrain(() => [{ type: "done", text: "Pronto." }]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    computerBlipWaitMs: 20_000,
-    brains: { claude_code: () => brain },
-    machines: {
-      status: async (id) => {
-        if (!canceled && (await waitingLook(f))) {
-          canceled = true;
-          const [run] = await f.db.select().from(schema.agentRuns);
-          void cancelRun({ db: f.db, pubsub: f.pubsub }, f.owner.id, f.org.id, run?.id ?? "");
-        }
-        return statusOf(id, { online: false, lastSeenAt });
-      },
-    },
-  });
-  await post(f, "@dev oi");
-  const started = Date.now();
-  await drainOutbox(f.db, handlers);
-  expect(Date.now() - started).toBeLessThan(5_000);
-  expect((await f.db.select().from(schema.agentRuns))[0]?.status).toBe("canceled");
-  expect(seen.length).toBe(0);
-  // The agent's own "stopped" line ends what people read (the notice after it is the agent's, ADR 0128).
-  const main = (await timeline(f)).filter((m) => !m.meta.notice);
-  expect(main.at(-1)?.body).toBe("_Stopped by ana._");
-  expect(main.some((m) => m.meta.bodyCode === "brain_unavailable")).toBe(false);
-});
-
-test("the computer drops mid-turn after a tool ran: the run stops working, resumes there when it is back, nothing runs twice", async () => {
-  let checks = 0;
-  const env: ToolSource = {
-    name: "env",
-    tools: async () => [
-      {
-        name: "check_env",
-        description: "Check the environment",
-        scope: "",
-        inputSchema: { type: "object", properties: {}, additionalProperties: false },
-        execute: async () => {
-          checks++;
-          return { content: "go 1.23" };
-        },
-      },
-    ],
-  };
-  f = await setup({ toolSources: [env], reply: () => ({ chunks: ["Respondi pela API."] }) });
-  const machineId = await computerAgent(f);
-  let online = true;
-  const { brain, seen } = scriptedComputerBrain(async function* (n, turn) {
-    if (n === 0) {
-      online = false;
-      const id = { orgId: turn.orgId, agentId: turn.agentId, runId: turn.runId, machineId };
-      const result = await executeToolForRun(f.jobDeps, id, { id: "c-1", name: "check_env", input: {} });
-      yield { type: "text_delta", text: "Verificando..." };
-      yield { type: "tool_call", id: "c-1", name: "check_env", input: {}, executed: result };
-      // The runner was killed (the desktop app reinstalled): the hub fails the request as offline.
-      yield { type: "error", code: "machine_offline", message: "The computer MacBook is offline.", retryable: true };
-      return;
-    }
-    yield { type: "done", text: "Tem Go 1.23." };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id, { online }) },
-  });
-  const events: string[] = [];
-  f.pubsub.subscribe(channelTopic(f.general.id), (e) => events.push(String(e.type)));
-  await post(f, "@dev tem Go aí?");
-  await drainOutbox(f.db, handlers);
-
-  // Not working anymore: waiting for that computer, quietly (no note yet), nothing redone by the API.
-  let [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("waiting_input");
-  expect(run?.waitingMachineId).toBe(machineId);
-  expect(seen.length).toBe(1);
-  let main = await timeline(f);
-  expect(main.length).toBe(1);
-  // The "working" indicator cleared.
-  expect(events).toContain("agent.idle");
-
-  // Back: the turn goes to the same computer again, told what already ran.
-  online = true;
-  expect(await resumeRunsWaitingForMachine(f.db, machineId)).toEqual([run?.id ?? ""]);
-  await drainOutbox(f.db, handlers);
-  [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("done");
-  expect(seen.length).toBe(2);
-  expect(seen[1]?.trigger).toContain("cut off because the computer disconnected");
-  expect(seen[1]?.trigger).toContain("do not repeat: check_env");
-  expect(seen[1]?.trigger).toContain("tem Go aí?");
-  expect(seen[1]?.session?.machineId).toBe(machineId);
-  expect(checks).toBe(1);
-  main = await timeline(f);
-  expect(main.at(-1)?.body).toBe("Tem Go 1.23.");
-  const usage = await f.db
-    .select()
-    .from(schema.usageRecords)
-    .where(eq(schema.usageRecords.runId, run?.id ?? ""));
-  expect(usage.some((u) => u.provider === "anthropic")).toBe(false);
-
-  // The grace job of that wait finds nothing to do (the run is not run twice).
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + 10 * 60_000) });
-  expect(seen.length).toBe(2);
-  expect((await f.db.select().from(schema.agentRuns))[0]?.status).toBe("done");
-});
-
-test("the computer drops mid-turn and is already back: the turn is sent again right away", async () => {
-  f = await setup();
-  await computerAgent(f);
-  const { brain, seen } = scriptedComputerBrain((n) =>
-    n === 0
-      ? [{ type: "error", code: "machine_offline", message: "The computer MacBook is offline.", retryable: true }]
-      : [{ type: "done", text: "Pronto." }],
-  );
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("done");
-  expect(seen.length).toBe(2);
-  // No fallback to the API and no "unavailable" note.
-  const main = await timeline(f);
-  expect(main.map((m) => m.body)).toEqual(["@dev oi", "Pronto."]);
-});
-
-test("the computer drops mid-turn and stays away: after the grace the agent says so once, and answers when it is back", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  let online = true;
-  const { brain, seen } = scriptedComputerBrain((n) => {
-    if (n > 0) return [{ type: "done", text: "Voltei." }];
-    online = false;
-    return [{ type: "error", code: "machine_offline", message: "The computer MacBook is offline.", retryable: true }];
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id, { online }) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  expect((await f.db.select().from(schema.agentRuns))[0]?.status).toBe("waiting_input");
-
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + 3 * 60_000) });
-  let [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("waiting_input");
-  expect(run?.waitingMachineId).toBe(machineId);
-  let main = await timeline(f);
-  expect(main.at(-1)?.meta).toMatchObject({ brainUnavailable: { brain: "claude_code", code: "machine_offline" } });
-  expect(seen.length).toBe(1);
-
-  online = true;
-  await resumeRunsWaitingForMachine(f.db, machineId);
-  await drainOutbox(f.db, handlers);
-  [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("done");
-  expect(seen.length).toBe(2);
-  expect(seen[1]?.trigger).toContain("cut off because the computer disconnected");
-  main = await timeline(f);
-  expect(main.at(-1)?.body).toBe("Voltei.");
-});
-
-test("a computer turn whose server died mid-turn is sent again as cut off, with what ran, never as the request again", async () => {
-  f = await setup();
-  await computerAgent(f);
-  const { brain, seen } = scriptedComputerBrain(() => [{ type: "done", text: "Tem Go 1.23." }]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev tem Go aí?");
-  // Its server died in the middle of the turn, after `check_env` ran through the bridge; the dead worker still
-  // holds the job.
-  const [run] = await f.db.select().from(schema.agentRuns);
-  if (!run) throw new Error("no run");
-  const long = new Date(Date.now() - 10 * 60_000);
-  await f.db
-    .update(schema.agentRuns)
-    .set({
-      status: "running",
-      brain: "claude_code",
-      startedAt: long,
-      heartbeatAt: long,
-      transcript: { system: [], messages: [], postedUpTo: 0, postedCount: 0, deltaSeq: 0 },
-    })
-    .where(eq(schema.agentRuns.id, run.id));
-  await addRunStep(f.db, run, "tool_call", { toolUseId: "c-1", name: "check_env", input: {} });
-  await addRunStep(f.db, run, "tool_result", { toolUseId: "c-1", name: "check_env", isError: false, content: "go" });
-  await f.db
-    .update(schema.outbox)
-    .set({ status: "processing", lockedUntil: new Date(Date.now() + 600_000), lockedBy: "dead" })
-    .where(eq(schema.outbox.kind, "agent_run.execute"));
-
-  expect((await recoverStaleRuns({ db: f.db, pubsub: f.pubsub })).resumed).toEqual([run.id]);
-  await drainOutbox(f.db, handlers);
-  expect(seen.length).toBe(1);
-  expect(seen[0]?.trigger).toContain("cut off because the server restarted");
-  expect(seen[0]?.trigger).toContain("do not repeat: check_env");
-  expect(seen[0]?.trigger).toContain("tem Go aí?");
-  expect((await f.db.select().from(schema.agentRuns))[0]?.status).toBe("done");
-  expect((await timeline(f)).at(-1)?.body).toBe("Tem Go 1.23.");
-});
-
-test("a computer turn cut by a crash while it answered a decision is sent again with that decision, not the request", async () => {
-  const gh = fakeGithub();
-  f = await setup({ toolSources: [gh.source] });
-  await grantScopes(f.db, f.org.id, f.agent.id, ALL_GITHUB_SCOPES);
-  const machineId = await computerAgent(f);
-  let midTurn: typeof schema.agentRuns.$inferSelect | undefined;
-  const { brain, seen } = scriptedComputerBrain(async function* (n, turn) {
-    if (n === 0) {
-      const result = await executeToolForRun(
-        f.jobDeps,
-        { orgId: turn.orgId, agentId: turn.agentId, runId: turn.runId, machineId },
-        {
-          id: "call-1",
-          name: "github_merge_pr",
-          input: { repo: "acme/app", pr: 42, why: "CI passed on the PR and it was reviewed: merging ships the fix." },
-        },
-      );
-      yield { type: "tool_call", id: "call-1", name: "github_merge_pr", input: {}, executed: result };
-      yield { type: "done", text: "Pedi aprovação para o merge." };
-      return;
-    }
-    // What a crash in the middle of this turn would leave behind: the run's row as it is now.
-    if (n === 1) [midTurn] = await f.db.select().from(schema.agentRuns);
-    yield { type: "done", text: "Merge feito." };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev faz o merge do PR 42");
-  await drainOutbox(f.db, handlers);
-  const [approval] = await listApprovals(f.db, f.owner.id, f.org.id, { status: "pending" });
-  await decideApproval({ db: f.db, pubsub: f.pubsub }, f.owner.id, f.org.id, approval?.id ?? "", {
-    decision: "approve",
-  });
-  await drainOutbox(f.db, handlers);
-  if (!midTurn) throw new Error("the second turn never ran");
-
-  // The server died in that turn instead: the row as it was then, its beat minutes old.
-  await f.db
-    .update(schema.agentRuns)
-    .set({ status: "running", transcript: midTurn.transcript, heartbeatAt: new Date(Date.now() - 10 * 60_000) })
-    .where(eq(schema.agentRuns.id, midTurn.id));
-  expect((await recoverStaleRuns({ db: f.db, pubsub: f.pubsub })).resumed).toEqual([midTurn.id]);
-  await drainOutbox(f.db, handlers);
-  expect(seen.length).toBe(3);
-  expect(seen[2]?.trigger).toContain("cut off because the server restarted");
-  expect(seen[2]?.trigger).toContain("github_merge_pr ok: acme/app#42");
-  expect(seen[2]?.trigger).not.toContain("faz o merge do PR 42");
-  expect(gh.executed).toHaveLength(1);
-});
-
-test("a turn its computer's return resumed, cut by a server shutdown, goes on at once on the next instance", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  let online = true;
-  const { brain, seen } = scriptedComputerBrain((n) => {
-    if (n === 0) {
-      online = false;
-      return [{ type: "error", code: "machine_offline", message: "The computer MacBook is offline.", retryable: true }];
-    }
-    if (n === 1) {
-      // The server begins shutting down in the middle of the turn sent again: it is cut.
-      void drainLocalRuns(0, { graceMs: 0 });
-      return [{ type: "error", code: "brain_failed", message: "The turn was stopped.", retryable: true }];
-    }
-    return [{ type: "done", text: "Voltei." }];
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id, { online }) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("waiting_input");
-
-  // Back: its "back" job resumes the wait, and the shutdown hands that job back.
-  online = true;
-  await resumeRunsWaitingForMachine(f.db, machineId);
-  await drainOutbox(f.db, handlers, { maxBatches: 1 });
-  expect(seen.length).toBe(2);
-  const back = (await f.db.select().from(schema.outbox)).find((j) => j.dedupeKey?.includes(":brain_back:"));
-  // Its wait is over: handed back, it goes on with the run instead of finding it no longer waiting.
-  expect(back).toMatchObject({ status: "pending", attempts: 0, payload: { runId: run?.id } });
-  expect(back?.payload).not.toHaveProperty("wait");
-  await drainOutbox(f.db, handlers);
-  expect((await f.db.select().from(schema.agentRuns))[0]?.status).toBe("done");
-  expect(seen.length).toBe(3);
-  expect((await timeline(f)).at(-1)?.body).toBe("Voltei.");
-});
-
-test("a resumed computer turn is told what each cut-off call ran on: a command's first line, a file's path", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  let online = true;
-  const { brain, seen } = scriptedComputerBrain(async function* (n) {
-    if (n === 0) {
-      online = false;
-      yield {
-        type: "tool_call",
-        id: "b-1",
-        name: "Bash",
-        input: { command: "git push origin main\necho done" },
-        executed: { content: "pushed" },
-      };
-      yield {
-        type: "tool_call",
-        id: "e-1",
-        name: "Edit",
-        input: { file_path: "src/app.ts" },
-        executed: { content: "ok" },
-      };
-      yield { type: "error", code: "machine_offline", message: "The computer MacBook is offline.", retryable: true };
-      return;
-    }
-    yield { type: "done", text: "Pronto." };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id, { online }) },
-  });
-  await post(f, "@dev publica");
-  await drainOutbox(f.db, handlers);
-  online = true;
-  await resumeRunsWaitingForMachine(f.db, machineId);
-  await drainOutbox(f.db, handlers);
-  expect(seen.length).toBe(2);
-  expect(seen[1]?.trigger).toContain("do not repeat: Bash (git push origin main), Edit (src/app.ts).");
-});
-
-test("drops caused by our own server stopping aren't the computer's: the turn resumes past the drop limit", async () => {
-  f = await setup();
-  await computerAgent(f);
-  const { brain, seen } = scriptedComputerBrain((n) =>
-    n <= MAX_COMPUTER_DROPS
-      ? [
-          {
-            type: "error",
-            code: "machine_offline",
-            message: "The connection to the computer MacBook dropped while this ran.",
-            retryable: true,
-            serverStop: true,
-          },
-        ]
-      : [{ type: "done", text: "Pronto." }],
-  );
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("done");
-  // One more cut than the limit allows the computer itself, and still the same session to the end.
-  expect(seen.length).toBe(MAX_COMPUTER_DROPS + 2);
-  // Each turn sent again reads what cut it: our server, not the computer.
-  expect(seen[1]?.trigger).toContain("cut off because the server restarted");
-  expect(seen.at(-1)?.trigger).toContain("cut off because the server restarted");
-  expect((await timeline(f)).at(-1)?.body).toBe("Pronto.");
-  const drops = await f.db
-    .select({ data: schema.agentRunSteps.data })
-    .from(schema.agentRunSteps)
-    .where(eq(schema.agentRunSteps.runId, run?.id ?? ""));
-  expect(drops.filter((s) => s.data.reason === "brain_dropped" && s.data.serverStop === true)).toHaveLength(
-    MAX_COMPUTER_DROPS + 1,
-  );
-});
-
-const offline = {
-  type: "error",
-  code: "machine_offline",
-  message: "The computer MacBook is offline.",
-  retryable: true,
-} as const;
-
-test("drops before the turn said or did anything don't use up the limit: the run goes on past it", async () => {
-  f = await setup();
-  await computerAgent(f);
-  const { brain, seen } = scriptedComputerBrain((n) =>
-    n <= MAX_COMPUTER_DROPS ? [offline] : [{ type: "done", text: "Pronto." }],
-  );
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  expect((await f.db.select().from(schema.agentRuns))[0]?.status).toBe("done");
-  expect(seen.length).toBe(MAX_COMPUTER_DROPS + 2);
-  expect((await timeline(f)).map((m) => m.body)).toEqual(["@dev oi", "Pronto."]);
-});
-
-test("drops after the turn ran something still count: past the limit the run ends on what it did", async () => {
-  f = await setup();
-  await computerAgent(f);
-  const { brain, seen } = scriptedComputerBrain(async function* (n) {
-    yield {
-      type: "tool_call",
-      id: `b-${n}`,
-      name: "Bash",
-      input: { command: `step ${n}` },
-      executed: { content: "ok" },
-    };
-    yield offline;
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev publica");
-  await drainOutbox(f.db, handlers);
-  expect(seen.length).toBe(MAX_COMPUTER_DROPS + 1);
-  expect((await timeline(f)).at(-1)?.meta.brainInterrupted).toMatchObject({ code: "machine_offline" });
-});
-
-test("a computer that keeps dropping every turn before it starts: the run ends after the early drops' limit", async () => {
-  f = await setup();
-  await computerAgent(f);
-  // No key the API could answer with: nothing can stand in.
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  const { brain, seen } = scriptedComputerBrain(() => [offline]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("failed");
-  expect(run?.error).toStartWith("brain_unavailable:");
-  expect(seen.length).toBe(MAX_EARLY_COMPUTER_DROPS + 1);
-});
-
-test("past the early drops' limit, the model brain stands in where it may", async () => {
+test("a run waiting on someone else's plan goes on once the agent's owner gives it her own account", async () => {
   f = await setup({ reply: () => ({ chunks: ["Respondi pela API."] }) });
-  await computerAgent(f);
-  const { brain, seen } = scriptedComputerBrain(() => [offline]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
+  const machineId = await computerAgent(f);
+  const bia = await addMember(f.db, f.org.id, "member", "bia");
+  await f.db.update(schema.agents).set({ ownerUserId: bia.id }).where(eq(schema.agents.id, f.agent.id));
+  const { brain, seen } = scriptedComputerBrain(() => [{ type: "done", text: "Pelo plano da Bia." }]);
+  const machines = { status: async (id: string) => statusOf(id, { protocol: ACCOUNTS_PROTOCOL }) };
+  const handlers = createJobHandlers({ ...f.jobDeps, brains: { claude_code: () => brain }, machines });
   await post(f, "@dev oi");
   await drainOutbox(f.db, handlers);
-  expect((await f.db.select().from(schema.agentRuns))[0]?.status).toBe("done");
-  expect(seen.length).toBe(MAX_EARLY_COMPUTER_DROPS + 1);
-  const reply = (await timeline(f)).at(-1);
-  expect(reply?.body).toBe("Respondi pela API.");
-  expect(reply?.meta.brainFallback).toMatchObject({ from: "claude_code", code: "machine_offline" });
-});
+  const parked = await f.db.select().from(schema.agentRuns);
+  expect(parked.map((r) => r.status)).toEqual(["waiting_input"]);
+  expect(parked[0]?.waitingMachineId).toBe(machineId);
 
-test("a message to a run parked for its computer: looked at again now; resumes with it, or parks again quietly", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  let online = false;
-  const { brain, seen } = scriptedComputerBrain(() => [{ type: "done", text: "Oi! Aqui." }]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id, { online }) },
-  });
-  const events: { type: string; status?: string }[] = [];
-  f.pubsub.subscribe(channelTopic(f.general.id), (e) => events.push(e as { type: string; status?: string }));
-  const question = await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  expect((await f.db.select().from(schema.agentRuns))[0]?.status).toBe("waiting_input");
-  const reply = (body: string) =>
-    postPersonMessage({ db: f.db, pubsub: f.pubsub }, f.owner.id, f.org.id, f.general.id, {
-      body,
-      threadId: question.id,
-    });
-
-  // Still away: one more look, no second note, and the run says it stopped (the "working" row goes).
-  events.length = 0;
-  await reply("oi?");
-  await drainOutbox(f.db, handlers);
-  let runs = await f.db.select().from(schema.agentRuns);
-  expect(runs).toHaveLength(1);
-  expect(runs[0]?.status).toBe("waiting_input");
-  expect(runs[0]?.waitingMachineId).toBe(machineId);
-  expect(events.some((e) => e.type === "run.finished" && e.status === "waiting_input")).toBe(true);
-  expect(events.some((e) => e.type === "agent.idle")).toBe(true);
-  let main = await timeline(f);
-  expect(main.filter((m) => m.meta.bodyCode === "brain_unavailable")).toHaveLength(1);
-  expect(seen.length).toBe(0);
-
-  // Actually there (a "not available" that was wrong, no reconnect coming): the next message resumes it.
-  online = true;
-  await reply("oi!!");
-  await drainOutbox(f.db, handlers);
-  runs = await f.db.select().from(schema.agentRuns);
-  expect(runs).toHaveLength(1);
-  expect(runs[0]?.status).toBe("done");
-  expect(seen.length).toBe(1);
-  expect(seen[0]?.trigger).toContain("@dev oi");
-  expect(seen[0]?.trigger).toContain("oi?");
-  expect(seen[0]?.trigger).toContain("oi!!");
-  main = await timeline(f);
-  expect(main.at(-1)?.body).toBe("Oi! Aqui.");
-});
-
-test("the mission engine: one run per agent and notice; a resume answers the call waiting on that id", async () => {
-  f = await setup();
-  const engine = createMissionEngine({ db: f.db, pubsub: f.pubsub });
-  const root = crypto.randomUUID();
-  const start = {
-    orgId: f.org.id,
-    agentId: f.agent.id,
-    channelId: f.general.id,
-    threadRootId: root,
-    triggerMessageId: root,
-    hop: 0,
-    trigger: "Plan it",
-    brain: "model" as const,
-    missionId: crypto.randomUUID(),
-    requestedBy: null,
-    kind: "system" as const,
-  };
-  const first = await f.db.transaction((tx) => engine.startRun(tx, start));
-  expect(first?.steered).toBe(false);
-  expect(await f.db.transaction((tx) => engine.startRun(tx, start))).toBeNull();
-  expect((await f.db.select().from(schema.agentRuns)).length).toBe(1);
-
-  // That run paused on a blocking decision (the tool returned `data.pause` with the decision's id).
-  await f.db
-    .update(schema.agentRuns)
-    .set({
-      status: "waiting_input",
-      transcript: { pending: { calls: [{ toolUseId: "call-9", name: "ask_decision", waitId: "decision-1" }] } },
-    })
-    .where(eq(schema.agentRuns.id, first?.runId ?? ""));
-  const identity = { orgId: f.org.id, agentId: f.agent.id, runId: first?.runId ?? "", machineId: "" };
-  expect(
-    await engine.resumeRun({ run: identity, pause: { kind: "input", id: "other" }, result: { content: "x" } }),
-  ).toBeNull();
-  expect(
-    await engine.resumeRun({
-      run: identity,
-      pause: { kind: "input", id: "decision-1" },
-      result: { content: "Decision: Tabs or drawer? → Tabs" },
-    }),
-  ).toEqual({ runId: first?.runId ?? "" });
-  const [run] = await f.db.select().from(schema.agentRuns);
-  expect(
-    (run?.transcript as { pending?: { calls: { result?: unknown }[] } } | undefined)?.pending?.calls[0]?.result,
-  ).toEqual({
-    content: "Decision: Tabs or drawer? → Tabs",
-    isError: false,
-  });
-  const jobs = await f.db.select().from(schema.outbox).where(eq(schema.outbox.kind, "agent_run.execute"));
-  expect(jobs.some((j) => j.dedupeKey?.startsWith(`agent_run.execute:${run?.id}:wait:decision-1:`))).toBe(true);
-  // Answered once: a second answer finds nothing waiting.
-  expect(
-    await engine.resumeRun({ run: identity, pause: { kind: "input", id: "decision-1" }, result: { content: "y" } }),
-  ).toBeNull();
-});
-
-// ── Review fixes (PR #9) ─────────────────────────────────────────────────────
-
-/** A run row that is running now, with the transcript the engine keeps (as before a computer turn). */
-async function runningRun(fx: Fixture, trigger: { id: string }, threadRootId = trigger.id) {
-  const [run] = await fx.db
-    .insert(schema.agentRuns)
-    .values({
-      orgId: fx.org.id,
-      agentId: fx.agent.id,
-      channelId: fx.general.id,
-      threadRootId,
-      triggerMessageId: trigger.id,
-      trigger: "mention",
-      hop: 1,
-      status: "running",
-      startedAt: new Date(),
-      transcript: { system: [], messages: [], postedUpTo: 0, postedCount: 0, deltaSeq: 0 },
-    })
-    .returning();
-  if (!run) throw new Error("no run");
-  return run;
-}
-
-/** Tools whose results carry side effects for the reply (`data`), like `react`, artifacts and memory tools. */
-function effectTools(fx: () => Fixture) {
-  const artifactId = crypto.randomUUID();
-  const source: ToolSource = {
-    name: "effects",
-    tools: async () => [
-      {
-        name: "react_now",
-        description: "React to the message",
-        scope: "",
-        inputSchema: { type: "object", properties: {}, additionalProperties: false },
-        execute: async () => ({ content: "Reacted.", data: { reacted: true } }),
-      },
-      {
-        name: "save_note",
-        description: "Save a note as a file and remember it",
-        scope: "",
-        inputSchema: { type: "object", properties: {}, additionalProperties: false },
-        execute: async () => ({
-          content: "Saved.",
-          data: {
-            artifact: { id: artifactId, version: 1, title: "deploy.md" },
-            memoryUpdate: {
-              action: "remembered",
-              itemId: "item-1",
-              text: "Deploys happen on Fridays",
-              requestedByUserId: fx().owner.id,
-            },
-          },
-        }),
-      },
-      {
-        name: "check_env",
-        description: "Check the environment",
-        scope: "",
-        inputSchema: { type: "object", properties: {}, additionalProperties: false },
-        execute: async () => ({ content: "go: not found" }),
-      },
-    ],
-  };
-  return { source, artifactId };
-}
-
-test("a routine's run: a bridged gated call posts its card and events in the main timeline, like its replies", async () => {
-  const gh = fakeGithub();
-  f = await setup({ toolSources: [gh.source] });
-  await grantScopes(f.db, f.org.id, f.agent.id, ALL_GITHUB_SCOPES);
-  const machineId = await computerAgent(f);
-  const call = await post(f, "Daily PR check");
-  await f.db
-    .update(schema.messages)
-    .set({ meta: { routine: { id: crypto.randomUUID(), name: "Daily" } } })
-    .where(eq(schema.messages.id, call.id));
-  const run = await runningRun(f, call);
-  expect(runWhere(run).threadId).toBeNull();
-  const events = f.listen(f.general.id);
-
-  const out = await invokeToolForRun(
-    { db: f.db, pubsub: f.pubsub, tools: f.tools },
-    { orgId: f.org.id, agentId: f.agent.id, runId: run.id, machineId },
-    {
-      id: "call-1",
-      name: "github_merge_pr",
-      input: { repo: "acme/app", pr: 1, why: "CI passed on the PR and it was reviewed: merging ships the fix." },
-    },
-  );
-  expect(out.result.pause?.kind).toBe("approval");
-  const card = (await f.db.select().from(schema.messages)).find((m) => typeof m.meta.approvalId === "string");
-  expect(card?.threadId).toBeNull();
-  const waiting = events.find((e) => e.type === "agent.run") as { threadId?: string | null; status?: string };
-  expect(waiting).toMatchObject({ status: "waiting_approval", threadId: null });
-  const chips = events.filter((e) => e.type === "agent.tool") as { threadId?: string | null }[];
-  expect(chips.length).toBeGreaterThan(0);
-  expect(chips.every((e) => e.threadId === null)).toBe(true);
-});
-
-/**
- * The computer's permission check, answering by the command: `rm` refused, `npm publish` waits on a person who
- * says no (`req-1`), `npm version` on one who says yes on the second time it is asked again (`req-2`).
- */
-function permissionTool() {
-  let polls = 0;
-  const source: ToolSource = {
-    name: "permission",
-    tools: async () => [
-      {
-        name: "permission_prompt",
-        description: "Claude Code's permission prompt",
-        scope: "",
-        inputSchema: { type: "object" },
-        execute: async (input) => {
-          const command = String((input.input as { command?: unknown } | undefined)?.command ?? "");
-          const answer = (a: Record<string, unknown>) => ({ content: JSON.stringify(a) });
-          if (input.request_id === "req-1")
-            return answer({ behavior: "deny", message: "A person said no. Don't try it again.", code: "person" });
-          if (input.request_id === "req-2")
-            return answer(++polls < 2 ? { status: "pending", request_id: "req-2" } : { behavior: "allow" });
-          if (command.startsWith("rm "))
-            return answer({
-              behavior: "deny",
-              message:
-                "This command was refused because it changes files outside the mission folder. Do it another way.",
-              code: "outside",
-            });
-          if (command === "npm publish") return answer({ status: "pending", request_id: "req-1" });
-          if (command === "npm version patch") return answer({ status: "pending", request_id: "req-2" });
-          return answer({ behavior: "allow" });
-        },
-      },
-    ],
-  };
-  return source;
-}
-
-/** Commands whose label could show what their whole command hides, and what it must never show. */
-const LABEL_PROBES = [
-  {
-    command: 'curl -s https://api.example.com/v1/items -H "Authorization: Bearer abc123def456ghi789"',
-    label: "curl api.example.com/v1/items",
-    secret: "abc123def456ghi789",
-  },
-  {
-    command: 'curl -sS https://api.example.com/v1 -H "X-Api-Key: 9f8e7d6c5b4a3210"',
-    label: "curl api.example.com/v1",
-    secret: "9f8e7d6c5b4a3210",
-  },
-  { command: "mysql -h db -u root --password hunter2", label: "mysql", secret: "hunter2" },
-  { command: 'node -e "console.log(1)"', label: "node", secret: null },
-  {
-    command: "psql postgres://user:pass@host:5432/db -c 'select 1'",
-    label: "psql postgres://***@host:5432/db",
-    secret: "user:pass",
-  },
-  {
-    command: "git clone https://x-token:s3cr3tvalue@github.com/acme/app.git",
-    label: "git clone github.com/acme/app.git",
-    secret: "s3cr3tvalue",
-  },
-];
-
-test("a bridged permission check: its line says the command, opens on it masked, says why it was refused", async () => {
-  f = await setup({ toolSources: [permissionTool()] });
-  const machineId = await computerAgent(f);
-  const run = await runningRun(f, await post(f, "Roda os testes"));
-  const events = f.listen(f.general.id);
-  const ask = (id: string, input: Record<string, unknown>) =>
-    invokeToolForRun(
-      { db: f.db, pubsub: f.pubsub, tools: f.tools },
-      { orgId: f.org.id, agentId: f.agent.id, runId: run.id, machineId },
-      { id, name: "permission_prompt", input },
-    );
-  const bash = (command: string, description?: string) => ({
-    tool_name: "Bash",
-    input: { command, ...(description ? { description } : {}) },
-  });
-  await ask("p1", bash("cd /w/app && npx jest src/a.test.ts --watch=false", "Rerun new unit tests after formatting"));
-  await ask(
-    "p2",
-    bash('curl -s -H "Authorization: Bearer sk-ant-api03-abcdefghijklmnop" https://api.example.com/v1/items?token=abc'),
-  );
-  await ask("p3", bash("rm -rf /etc/agentes"));
-  await ask("p4", bash("npm publish"));
-  // The runner asking again about the one waiting on a person: no line of its own, the person's answer ends it.
-  await ask("p5", { request_id: "req-1" });
-  for (const [i, probe] of LABEL_PROBES.entries()) await ask(`q${i}`, bash(probe.command));
-
-  const chips = events.filter((e) => e.type === "agent.tool") as Extract<ChannelEvent, { type: "agent.tool" }>[];
-  const started = chips.filter((e) => e.tool !== null);
-  expect(started.map((e) => [e.toolUseId, e.detail])).toEqual([
-    ["p1", "Rerun new unit tests after formatting"],
-    ["p2", "curl api.example.com/v1/items"],
-    ["p3", "rm /etc/agentes"],
-    ["p4", "npm publish"],
-    ...LABEL_PROBES.map((p, i) => [`q${i}`, p.label]),
-  ]);
-  expect(started[0]?.command).toBe("cd /w/app && npx jest src/a.test.ts --watch=false");
-  expect(started[1]?.command).toContain("curl -s -H");
-  expect(started[1]?.command).not.toContain("sk-ant-api03");
-  expect(started[1]?.command).not.toContain("token=abc");
-  for (const [i, probe] of LABEL_PROBES.entries()) {
-    const shown = started.find((e) => e.toolUseId === `q${i}`)?.command ?? "";
-    expect(shown.split(" ")[0]).toBe(probe.command.split(" ")[0]);
-    if (probe.secret) expect(shown).not.toContain(probe.secret);
-  }
-  const ends = chips.filter((e) => e.tool === null && e.toolUseId?.startsWith("p"));
-  expect(ends.map((e) => [e.toolUseId, e.failed ?? false, e.held ?? false, e.refusal ?? null])).toEqual([
-    ["p1", false, false, null],
-    ["p2", false, false, null],
-    ["p3", true, false, "outside"],
-    ["p4", false, true, null],
-  ]);
-  expect(ends[2]?.why).toBe(
-    "This command was refused because it changes files outside the mission folder. Do it another way.",
-  );
-  expect(ends[3]?.requestId).toBe("req-1");
-  // The person's answer reaches the line that waited for it, by its request.
-  const answered = chips.filter((e) => e.tool === null && !e.toolUseId);
-  expect(answered).toMatchObject([{ requestId: "req-1", failed: true, refusal: "person" }]);
-  // The steps keep the same label, and the command masked for the line's open view.
-  const steps = await f.db.select().from(schema.agentRunSteps).where(eq(schema.agentRunSteps.runId, run.id));
-  const call = (id: string) => steps.find((s) => s.kind === "tool_call" && s.data.toolUseId === id)?.data;
-  expect(call("p2")).toMatchObject({ detail: "curl api.example.com/v1/items" });
-  expect(call("p2")?.command).toBe(started[1]?.command);
-  expect(call("p5")?.detail).toBeUndefined();
-});
-
-test("a reply's tool count leaves out the runner asking again about a command waiting on a person", async () => {
-  f = await setup({ toolSources: [permissionTool()] });
-  const machineId = await computerAgent(f);
-  const { brain } = scriptedComputerBrain(async function* (_n, turn) {
-    const id = { orgId: turn.orgId, agentId: turn.agentId, runId: turn.runId, machineId };
-    const ask = (call: string, input: Record<string, unknown>) =>
-      executeToolForRun(f.jobDeps, id, { id: call, name: "permission_prompt", input });
-    await ask("v1", { tool_name: "Bash", input: { command: "npm version patch" } });
-    await ask("v2", { request_id: "req-2" });
-    await ask("v3", { request_id: "req-2" });
-    yield { type: "done", text: "Versão nova." };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev sobe a versão");
-  await drainOutbox(f.db, handlers);
-
-  const reply = (await timeline(f)).at(-1);
-  expect(reply?.body).toBe("Versão nova.");
-  expect((reply?.meta.work as { steps?: number } | undefined)?.steps).toBe(1);
-});
-
-test("bridged side effects reach the engine: a bridged react ends the turn silently (no Done.)", async () => {
-  const fx = effectTools(() => f);
-  f = await setup({ toolSources: [fx.source] });
-  const machineId = await computerAgent(f);
-  const { brain } = scriptedComputerBrain(async function* (_n, turn) {
-    const id = { orgId: turn.orgId, agentId: turn.agentId, runId: turn.runId, machineId };
-    const result = await executeToolForRun(f.jobDeps, id, { id: "r-1", name: "react_now", input: {} });
-    yield { type: "tool_call", id: "r-1", name: "react_now", input: {}, executed: result };
-    yield { type: "done", text: "" };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev valeu!");
-  await drainOutbox(f.db, handlers);
-
-  const [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("done");
-  const main = await timeline(f);
-  expect(main.map((m) => m.body)).toEqual(["@dev valeu!"]);
-  // Taken by the engine: nothing left over on the run.
-  expect(JSON.stringify(run?.transcript)).not.toContain("bridgeEffects");
-});
-
-test("a bridged call the brain doesn't replay still counts as executed", async () => {
-  const fx = effectTools(() => f as Fixture);
-  f = await setup({ toolSources: [fx.source] });
-  const fixture = f;
-  const machineId = await computerAgent(f);
-  const { brain } = scriptedComputerBrain(async function* (_n, turn) {
-    await executeToolForRun(
-      fixture.jobDeps,
-      { orgId: turn.orgId, agentId: turn.agentId, runId: turn.runId, machineId },
-      { id: "check-1", name: "check_env", input: {} },
-    );
-    // Codex app-server calls our bridge directly and doesn't replay it as a tool_call event.
-    yield { type: "done", text: "go: not found" };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev confere o ambiente");
-  await drainOutbox(f.db, handlers);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  expect((run?.transcript as { executedCalls?: number } | null)?.executedCalls).toBe(1);
-  expect(run?.transcript).not.toHaveProperty("bridgeCalls");
-  const reply = (await timeline(f)).at(-1);
-  expect(reply?.body).toBe("go: not found");
-});
-
-test("a bridged call replayed with another id is counted once", async () => {
-  const fx = effectTools(() => f as Fixture);
-  f = await setup({ toolSources: [fx.source] });
-  const fixture = f;
-  const machineId = await computerAgent(f);
-  const { brain } = scriptedComputerBrain(async function* (_n, turn) {
-    const result = await executeToolForRun(
-      fixture.jobDeps,
-      { orgId: turn.orgId, agentId: turn.agentId, runId: turn.runId, machineId },
-      { id: "check-1", name: "check_env", input: {} },
-    );
-    yield { type: "tool_call", id: "different-replay-id", name: "check_env", input: {}, executed: result };
-    yield { type: "done", text: "go: not found" };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev confere o ambiente");
-  await drainOutbox(f.db, handlers);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  expect((run?.transcript as { executedCalls?: number } | null)?.executedCalls).toBe(1);
-});
-
-test("a bridged react followed by the emoji as text posts nothing (no 👍 message); a real reply still posts", async () => {
-  const fx = effectTools(() => f);
-  f = await setup({ toolSources: [fx.source] });
-  const machineId = await computerAgent(f);
-  const finals = ["👍", "Valeu! Qualquer coisa me chama."];
-  const { brain } = scriptedComputerBrain(async function* (n, turn) {
-    const id = { orgId: turn.orgId, agentId: turn.agentId, runId: turn.runId, machineId };
-    const result = await executeToolForRun(f.jobDeps, id, { id: `r-${n}`, name: "react_now", input: {} });
-    yield { type: "tool_call", id: `r-${n}`, name: "react_now", input: {}, executed: result };
-    yield { type: "text_delta", text: finals[n] ?? "" };
-    yield { type: "done", text: finals[n] ?? "" };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev valeu, perfeito!");
-  await drainOutbox(f.db, handlers);
-  expect((await timeline(f)).map((m) => m.body)).toEqual(["@dev valeu, perfeito!"]);
-  await post(f, "@dev valeu, e o deploy?");
-  await drainOutbox(f.db, handlers);
-  expect((await timeline(f)).map((m) => m.body)).toEqual([
-    "@dev valeu, perfeito!",
-    "@dev valeu, e o deploy?",
-    "Valeu! Qualquer coisa me chama.",
-  ]);
-});
-
-test("a computer brain with the react tool is told to end with an empty reply after reacting", async () => {
-  f = await setup({ react: true });
-  await computerAgent(f);
-  const systems: string[] = [];
-  const brain: Brain = {
-    kind: "claude_code",
-    async *run(turn) {
-      systems.push(turn.system);
-      yield { type: "done", text: "Oi." };
-    },
-  };
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  expect(systems[0]).toContain(COMPUTER_REACT_NOTE);
-  expect(systems[0]).toContain("not even the emoji again");
-});
-
-test("a computer brain with the GIF and sticker tools is told an empty reply after one adds nothing", async () => {
-  f = await setup({ mediaTools: true });
-  await computerAgent(f);
-  const systems: string[] = [];
-  const brain: Brain = {
-    kind: "claude_code",
-    async *run(turn) {
-      systems.push(turn.system);
-      yield { type: "done", text: "Oi." };
-    },
-  };
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  // No GIF search on this server: the note names only the sticker, and no reaction note without `react`.
-  expect(systems[0]).toContain(computerMediaNote(["send_sticker"]));
-  expect(systems[0]).not.toContain("`send_gif`");
-  expect(systems[0]).not.toContain(COMPUTER_REACT_NOTE);
-});
-
-test("bridged side effects reach the engine: artifacts and memory cards on the reply, memory.updated published", async () => {
-  const fx = effectTools(() => f);
-  f = await setup({ toolSources: [fx.source] });
-  const machineId = await computerAgent(f);
-  const { brain } = scriptedComputerBrain(async function* (_n, turn) {
-    const id = { orgId: turn.orgId, agentId: turn.agentId, runId: turn.runId, machineId };
-    const result = await executeToolForRun(f.jobDeps, id, { id: "s-1", name: "save_note", input: {} });
-    yield { type: "tool_call", id: "s-1", name: "save_note", input: {}, executed: result };
-    yield { type: "done", text: "Anotado." };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  const events = f.listen(f.general.id);
-  await post(f, "@dev anota que deploy é na sexta");
-  await drainOutbox(f.db, handlers);
-
-  const reply = (await f.db.select().from(schema.messages)).find((m) => m.body === "Anotado.");
-  expect(reply?.threadId).toBeNull();
-  expect(reply?.meta.artifacts).toEqual([{ id: fx.artifactId, version: 1, title: "deploy.md" }]);
-  expect(reply?.meta.memoryUpdates).toMatchObject([{ action: "remembered", text: "Deploys happen on Fridays" }]);
-  expect(events.some((e) => e.type === "memory.updated")).toBe(true);
-});
-
-test("a computer brain that fails after a bridged tool ran: no fallback, what it did is posted, nothing runs twice", async () => {
-  let checks = 0;
-  const env: ToolSource = {
-    name: "env",
-    tools: async () => [
-      {
-        name: "check_env",
-        description: "Check the environment",
-        scope: "",
-        inputSchema: { type: "object", properties: {}, additionalProperties: false },
-        execute: async () => {
-          checks++;
-          return { content: "go: not found" };
-        },
-      },
-    ],
-  };
-  f = await setup({ toolSources: [env], reply: () => ({ chunks: ["Respondi pela API."] }) });
-  const machineId = await computerAgent(f);
-  const { brain, seen } = scriptedComputerBrain(async function* (_n, turn) {
-    const id = { orgId: turn.orgId, agentId: turn.agentId, runId: turn.runId, machineId };
-    const result = await executeToolForRun(f.jobDeps, id, { id: "c-1", name: "check_env", input: {} });
-    yield { type: "text_delta", text: "Verifiquei o ambiente." };
-    yield { type: "tool_call", id: "c-1", name: "check_env", input: {}, executed: result };
-    yield { type: "error", code: "executor_crashed", message: "Claude Code exited", retryable: true };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev tem Go aí?");
-  await drainOutbox(f.db, handlers);
-
-  expect(seen.length).toBe(1);
-  expect(checks).toBe(1);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("done");
-  expect((run?.transcript as { executedCalls?: number } | null)?.executedCalls).toBe(1);
-  // The model brain never redid the turn.
-  const usage = await f.db
-    .select()
-    .from(schema.usageRecords)
-    .where(eq(schema.usageRecords.runId, run?.id ?? ""));
-  expect(usage.some((u) => u.provider === "anthropic")).toBe(false);
-  const main = await timeline(f);
-  const last = main.at(-1);
-  expect(last?.body).toContain("Verifiquei o ambiente.");
-  expect(last?.meta.brainInterrupted).toMatchObject({
-    brain: "claude_code",
-    code: "executor_crashed",
-    text: "Verifiquei o ambiente.",
-    tools: ["check_env"],
-  });
-  expect(last?.meta.brainFallback).toBeUndefined();
-});
-
-test("a computer brain that fails after a bridged pause: the run keeps waiting with its pending call, then resumes", async () => {
-  const gh = fakeGithub();
-  f = await setup({ toolSources: [gh.source], reply: () => ({ chunks: ["Respondi pela API."] }) });
-  await grantScopes(f.db, f.org.id, f.agent.id, ALL_GITHUB_SCOPES);
-  const machineId = await computerAgent(f);
-  const { brain, seen } = scriptedComputerBrain(async function* (n, turn) {
-    if (n === 0) {
-      const id = { orgId: turn.orgId, agentId: turn.agentId, runId: turn.runId, machineId };
-      const result = await executeToolForRun(f.jobDeps, id, {
-        id: "call-1",
-        name: "github_merge_pr",
-        input: { repo: "acme/app", pr: 42, why: "CI passed on the PR and it was reviewed: merging ships the fix." },
-      });
-      yield { type: "tool_call", id: "call-1", name: "github_merge_pr", input: {}, executed: result };
-      yield { type: "error", code: "executor_crashed", message: "Claude Code exited", retryable: true };
-      return;
-    }
-    yield { type: "done", text: "Merge feito." };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev faz o merge do PR 42");
-  await drainOutbox(f.db, handlers);
-
-  let [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("waiting_approval");
-  expect(run?.error).toBeNull();
-  const transcript = run?.transcript as { pending?: { calls: { toolUseId: string; bridged?: boolean }[] } };
-  expect(transcript.pending?.calls).toMatchObject([{ toolUseId: "call-1", bridged: true }]);
-  const usage = await f.db
-    .select()
-    .from(schema.usageRecords)
-    .where(eq(schema.usageRecords.runId, run?.id ?? ""));
-  expect(usage.some((u) => u.provider === "anthropic")).toBe(false);
-
-  const [approval] = await listApprovals(f.db, f.owner.id, f.org.id, { status: "pending" });
-  await decideApproval({ db: f.db, pubsub: f.pubsub }, f.owner.id, f.org.id, approval?.id ?? "", {
-    decision: "approve",
-  });
-  await drainOutbox(f.db, handlers);
-  [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("done");
-  expect(seen.length).toBe(2);
-  expect(gh.executed).toEqual([{ tool: "github_merge_pr", input: { repo: "acme/app", pr: 42 } }]);
-});
-
-/** Its pending `agent_run.execute` jobs due now: their backoff and waits are over. */
-const runJobsDue = (fx: Fixture) =>
-  fx.db
-    .update(schema.outbox)
-    .set({ nextAttemptAt: new Date(Date.now() - 1000) })
-    .where(and(eq(schema.outbox.kind, "agent_run.execute"), eq(schema.outbox.status, "pending")));
-
-test("a CLI that refuses to start on its computer fails the run at once with what it said, never retried", async () => {
-  f = await setup();
-  await computerAgent(f, { brainFallback: false });
-  // Grok Build 1.0.70 on a Linux computer without bubblewrap; the runner calls every Grok failure retryable.
-  const said =
-    "Grok Build exited with code 1: error: this sandbox could not enforce its deny list on Linux: bwrap exec failed: No such file or directory (os error 2). Install bubblewrap with `apt install -y bubblewrap`. Refusing to start with denied paths unprotected.";
-  const { brain, seen } = scriptedComputerBrain(() => [
-    { type: "error", code: "grok_failed", message: said, retryable: true },
-  ]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev roda os testes");
-  await drainOutbox(f.db, handlers);
-  await runJobsDue(f);
-  await drainOutbox(f.db, handlers);
-
-  expect(seen.length).toBe(1);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("failed");
-  expect(run?.error).toStartWith("cli_failed: Grok Build: this sandbox could not enforce its deny list on Linux");
-  expect(run?.error).toContain("Install bubblewrap with `apt install -y bubblewrap`");
-  const pending = (await f.db.select().from(schema.outbox)).filter(
-    (j) => j.kind === "agent_run.execute" && j.status === "pending",
-  );
-  expect(pending).toEqual([]);
-});
-
-test("a CLI whose sandbox can't start fails the run at once with that cause, whether the runner calls it retryable or not", async () => {
-  const said =
-    "Grok Build exited with code 1: bwrap: Can't mkdir parents for /var/lib/agentes-runner-agents/accounts: Permission denied";
-  for (const retryable of [true, undefined]) {
-    if (retryable === undefined) await f.close();
-    f = await setup();
-    await computerAgent(f, { brainFallback: false });
-    const { brain, seen } = scriptedComputerBrain(() => [
-      { type: "error", code: "grok_failed", message: said, ...(retryable ? { retryable } : {}) },
-    ]);
-    const handlers = createJobHandlers({
-      ...f.jobDeps,
-      brains: { claude_code: () => brain },
-      machines: { status: async (id) => statusOf(id) },
-    });
-    await post(f, "@dev roda os testes");
-    await drainOutbox(f.db, handlers);
-    await runJobsDue(f);
-    await drainOutbox(f.db, handlers);
-
-    expect(seen.length).toBe(1);
-    const [run] = await f.db.select().from(schema.agentRuns);
-    expect([retryable, run?.status, run?.error]).toEqual([retryable, "failed", "cli_sandbox: Grok Build"]);
-    const pending = (await f.db.select().from(schema.outbox)).filter(
-      (j) => j.kind === "agent_run.execute" && j.status === "pending",
-    );
-    expect(pending).toEqual([]);
-  }
-});
-
-test("woken before its resume, a run parked on its CLI's failure keeps one resume; a sign-in that never answered isn't woken by its computer", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f, { brainFallback: false });
-  const { brain, seen } = scriptedComputerBrain((): BrainEvent[] => [
-    {
-      type: "error",
-      code: "grok_failed",
-      message: "Grok Build exited with code 1: error: connection reset by peer",
-      retryable: true,
-    },
-  ]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  const runRow = async () => (await f.db.select().from(schema.agentRuns))[0];
-  const parked = async () => ((await runRow())?.transcript as { outage?: { n: number } } | null)?.outage?.n ?? 0;
-  const resumes = async () =>
-    (await f.db.select().from(schema.outbox)).filter(
-      (j) => j.status === "pending" && j.dedupeKey?.includes(":outage:"),
-    );
-  await post(f, "@dev roda os testes");
-  await drainOutbox(f.db, handlers);
-  for (let i = 0; i < 8 && (await parked()) === 0; i++) {
-    await runJobsDue(f);
-    await drainOutbox(f.db, handlers);
-  }
-  expect(await parked()).toBe(1);
-  expect(await resumes()).toHaveLength(1);
-  const run = await runRow();
-
-  // Its agent's sign-in never answered a turn: the computer coming back changes nothing, its own resume stays.
-  const account = crypto.randomUUID();
+  // The computer stays online, so no reconnect resumes it: picking her own account in Quem pensa does.
+  const ACCOUNT = "0193dddd-0000-4000-8000-000000000002";
   await f.db.insert(schema.machineAccounts).values({
-    id: account,
+    id: ACCOUNT,
     orgId: f.org.id,
     machineId,
-    kind: "grok",
-    label: "Grok",
-    status: "active",
-    createdBy: f.owner.id,
-  });
-  await f.db.update(schema.agents).set({ brainAccountId: account }).where(eq(schema.agents.id, f.agent.id));
-  expect(await resumeRunsWaitingForMachine(f.db, machineId)).toEqual([]);
-
-  // One that answered before (a row from before every CLI kept `lastSuccessAt`: `lastUsedAt` alone): woken, it fails
-  // again and parks with one resume, the earlier one replaced.
-  await f.db
-    .update(schema.machineAccounts)
-    .set({ lastUsedAt: new Date() })
-    .where(eq(schema.machineAccounts.id, account));
-  expect(await resumeRunsWaitingForMachine(f.db, machineId)).toEqual([run?.id ?? ""]);
-  await f.db.update(schema.agents).set({ brainAccountId: null }).where(eq(schema.agents.id, f.agent.id));
-  const tries = seen.length;
-  await drainOutbox(f.db, handlers);
-  expect(seen.length).toBe(tries + 1);
-  expect(await parked()).toBe(2);
-  expect(await resumes()).toHaveLength(1);
-});
-
-test("a failure that keeps coming back parks after its tries in a row, though waits for room hand it new jobs", async () => {
-  f = await setup();
-  await computerAgent(f, { brainFallback: false });
-  let healed = false;
-  // Every other turn the computer has no room: each wait for room goes on in a job of its own.
-  const { brain, seen } = scriptedComputerBrain((n): BrainEvent[] => {
-    if (healed) return [{ type: "done", text: "Testes passaram." }];
-    if (n % 2 === 1) return [{ type: "error", code: "busy", message: "The computer is busy.", retryable: true }];
-    return [
-      {
-        type: "error",
-        code: "grok_failed",
-        message: "Grok Build exited with code 1: error: connection reset by peer",
-        retryable: true,
-      },
-    ];
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  const runRow = async () => (await f.db.select().from(schema.agentRuns))[0];
-  const stored = async () =>
-    (await runRow())?.transcript as { outage?: { n: number }; failedTries?: number } | null | undefined;
-  await post(f, "@dev roda os testes");
-  await drainOutbox(f.db, handlers);
-  for (let i = 0; i < 12 && !(await stored())?.outage; i++) {
-    await runJobsDue(f);
-    await drainOutbox(f.db, handlers);
-  }
-
-  // Four failures, three waits for room between them: parked on the outage ladder, its first wake 2 minutes away.
-  expect(seen.length).toBe(2 * OUTAGE_PARK.tries - 1);
-  expect((await runRow())?.status).toBe("waiting_input");
-  expect((await stored())?.outage).toMatchObject({ n: 1 });
-  const wake = (await f.db.select().from(schema.outbox)).find(
-    (j) => j.status === "pending" && j.dedupeKey?.includes(":outage:"),
-  );
-  const inMinutes = ((wake?.nextAttemptAt.getTime() ?? 0) - Date.now()) / 60_000;
-  expect(inMinutes).toBeGreaterThan(OUTAGE_PARK.ladderMinutes[0] - 0.5);
-  expect(inMinutes).toBeLessThanOrEqual(OUTAGE_PARK.ladderMinutes[0]);
-  // Its note names the CLI and what it said (the apps word it, `provider_wait_said`), never "can't answer right now".
-  const notes = (await timeline(f)).filter((m) => m.author.type === "agent");
-  expect(notes.map((m) => [m.meta.bodyCode, m.meta.bodyParams])).toEqual([
-    ["provider_wait_said", { provider: "Grok Build", detail: "connection reset by peer" }],
-  ]);
-
-  // It passes: the wake answers, and the count starts over.
-  healed = true;
-  await runJobsDue(f);
-  await drainOutbox(f.db, handlers);
-  expect((await runRow())?.status).toBe("done");
-  expect((await stored())?.failedTries).toBeUndefined();
-  expect((await timeline(f)).at(-1)?.body).toBe("Testes passaram.");
-});
-
-test("a short line before a bridged approval is never posted: the card says it", async () => {
-  const gh = fakeGithub();
-  f = await setup({ toolSources: [gh.source] });
-  await grantScopes(f.db, f.org.id, f.agent.id, ALL_GITHUB_SCOPES);
-  const machineId = await computerAgent(f);
-  const { brain } = scriptedComputerBrain(async function* (_n, turn) {
-    yield { type: "text_delta", text: "Vou pedir a aprovação." };
-    const id = { orgId: turn.orgId, agentId: turn.agentId, runId: turn.runId, machineId };
-    await executeToolForRun(f.jobDeps, id, {
-      id: "call-1",
-      name: "github_merge_pr",
-      input: { repo: "acme/app", pr: 42, why: "CI passed on the PR and it was reviewed: merging ships the fix." },
-    });
-    yield { type: "done", text: "Vou pedir a aprovação." };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev faz o merge do PR 42");
-  await drainOutbox(f.db, handlers);
-
-  expect((await f.db.select().from(schema.agentRuns))[0]?.status).toBe("waiting_approval");
-  expect((await timeline(f)).some((m) => m.body.includes("Vou pedir"))).toBe(false);
-});
-
-test("a long line said before a bridged approval goes right after its card, below what came meanwhile", async () => {
-  const gh = fakeGithub();
-  f = await setup({ toolSources: [gh.source] });
-  await grantScopes(f.db, f.org.id, f.agent.id, ALL_GITHUB_SCOPES);
-  const machineId = await computerAgent(f);
-  const said = `Revisei o PR 42: ${"os testes passaram e a revisão aprovou a troca da chave do cache. ".repeat(5)}Peço a aprovação do merge.`;
-  const { brain } = scriptedComputerBrain(async function* (n, turn) {
-    if (n > 0) {
-      yield { type: "done", text: "Ok." };
-      return;
-    }
-    yield { type: "text_delta", text: said };
-    // Someone writes while it writes, before it asks.
-    await Bun.sleep(5);
-    await post(f, "manda ver");
-    await Bun.sleep(5);
-    const id = { orgId: turn.orgId, agentId: turn.agentId, runId: turn.runId, machineId };
-    await executeToolForRun(f.jobDeps, id, {
-      id: "call-1",
-      name: "github_merge_pr",
-      input: { repo: "acme/app", pr: 42, why: "CI passed on the PR and it was reviewed: merging ships the fix." },
-    });
-    yield { type: "done", text: said };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  const events = f.listen(f.general.id);
-  await post(f, "@dev faz o merge do PR 42");
-  await drainOutbox(f.db, handlers);
-
-  expect(events.some((e) => e.type === "agent.typing")).toBe(true);
-  const main = await timeline(f);
-  const meanwhile = main.findIndex((m) => m.body === "manda ver");
-  const card = main.findIndex((m) => typeof m.meta.approvalId === "string");
-  const lead = main.findIndex((m) => m.body.startsWith("Revisei o PR 42"));
-  expect(meanwhile).toBeGreaterThan(0);
-  // The bridge posted the card when it asked: what the agent said reads right after it.
-  expect(card).toBeGreaterThan(meanwhile);
-  expect(lead).toBe(card + 1);
-});
-
-test("stopped between calls: the stopped reply keeps the stretch it was on, never the working text before a call", async () => {
-  f = await setup();
-  await computerAgent(f);
-  const { brain } = scriptedComputerBrain(async function* (_n, turn) {
-    yield { type: "text_delta", text: "I need the inbox id first." };
-    yield { type: "tool_call", id: "c1", name: "Bash", input: {}, executed: { content: "ok" } };
-    yield { type: "text_delta", text: "Resumo das lojas:" };
-    await cancelRun({ db: f.db, pubsub: f.pubsub }, f.owner.id, f.org.id, turn.runId);
-    yield { type: "error", code: "executor_crashed", message: "stopped" };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev resume as lojas");
-  await drainOutbox(f.db, handlers);
-
-  expect((await f.db.select().from(schema.agentRuns))[0]?.status).toBe("canceled");
-  expect((await timeline(f)).at(-1)?.body).toBe("Resumo das lojas:\n\n_Stopped by ana._");
-});
-
-test("two gated bridged calls in one turn both wait; a gated call for a run that isn't running posts nothing", async () => {
-  const gh = fakeGithub();
-  f = await setup({ toolSources: [gh.source] });
-  await grantScopes(f.db, f.org.id, f.agent.id, ALL_GITHUB_SCOPES);
-  const machineId = await computerAgent(f);
-  // No mention: the run row below is the only one for this message.
-  const question = await post(f, "merge os dois");
-  const run = await runningRun(f, question);
-  const deps = { db: f.db, pubsub: f.pubsub, tools: f.tools };
-  const id = { orgId: f.org.id, agentId: f.agent.id, runId: run.id, machineId };
-  const [first, second] = await Promise.all([
-    invokeToolForRun(deps, id, {
-      id: "m-1",
-      name: "github_merge_pr",
-      input: { repo: "acme/app", pr: 1, why: "CI passed on the PR and it was reviewed: merging ships the fix." },
-    }),
-    invokeToolForRun(deps, id, {
-      id: "m-2",
-      name: "github_merge_pr",
-      input: { repo: "acme/app", pr: 2, why: "CI passed on the PR and it was reviewed: merging ships the fix." },
-    }),
-  ]);
-  expect(first.result.pause?.kind).toBe("approval");
-  expect(second.result.pause?.kind).toBe("approval");
-  const [after] = await f.db.select().from(schema.agentRuns).where(eq(schema.agentRuns.id, run.id));
-  expect(after?.status).toBe("waiting_approval");
-  const pending =
-    (after?.transcript as { pending?: { calls: { toolUseId: string }[] } } | undefined)?.pending?.calls ?? [];
-  expect(pending.map((c) => c.toolUseId).sort()).toEqual(["m-1", "m-2"]);
-  // Both requests share one card, each its own row.
-  const cards = (await f.db.select().from(schema.messages)).filter((m) => typeof m.meta.approvalId === "string");
-  expect(cards.length).toBe(1);
-  const asked = await f.db.select().from(schema.approvals).where(eq(schema.approvals.runId, run.id));
-  expect(asked.map((a) => a.messageId)).toEqual([cards[0]?.id ?? "", cards[0]?.id ?? ""]);
-
-  // The run ended: the gated call is refused before anything is posted, and its request canceled.
-  await f.db.update(schema.agentRuns).set({ status: "done" }).where(eq(schema.agentRuns.id, run.id));
-  const late = await invokeToolForRun(deps, id, {
-    id: "m-3",
-    name: "github_merge_pr",
-    input: { repo: "acme/app", pr: 3, why: "CI passed on the PR and it was reviewed: merging ships the fix." },
-  });
-  expect(late).toMatchObject({ code: "bridge.run_not_running", result: { isError: true } });
-  expect(late.result.pause).toBeUndefined();
-  const all = (await f.db.select().from(schema.messages)).filter((m) => typeof m.meta.approvalId === "string");
-  expect(all.length).toBe(1);
-  const [third] = await f.db.select().from(schema.approvals).where(eq(schema.approvals.toolUseId, "m-3"));
-  expect(third?.status).toBe("canceled");
-  expect(gh.executed).toEqual([]);
-});
-
-test("one 'computer away' note per outage and place: later messages there join the waiting run; another channel gets its own", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  const { brain } = scriptedComputerBrain(() => [{ type: "done", text: "Voltei." }]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id, { online: false }) },
-  });
-  // A message in the main timeline; a routine's call when `routine` (like an hourly routine).
-  const call = async (channelId: string, routine = false) => {
-    const m = await postPersonMessage({ db: f.db, pubsub: f.pubsub }, f.owner.id, f.org.id, channelId, {
-      body: "@dev check",
-    });
-    if (routine)
-      await f.db
-        .update(schema.messages)
-        .set({ meta: { routine: { id: crypto.randomUUID(), name: "Hourly" } } })
-        .where(eq(schema.messages.id, m.id));
-    await drainOutbox(f.db, handlers);
-    return m;
-  };
-  const notices = async () =>
-    (await f.db.select().from(schema.messages)).filter((m) => m.meta.bodyCode === "brain_unavailable");
-
-  // A routine's run waits without a note (a computer that naps and wakes would post one every run).
-  await call(f.general.id, true);
-  let runs = await f.db.select().from(schema.agentRuns);
-  expect(runs.map((r) => r.status)).toEqual(["waiting_input"]);
-  expect(await notices()).toHaveLength(0);
-
-  // People write there: their messages join that run (one turn when the computer is back), and they hear it once.
-  await call(f.general.id);
-  await call(f.general.id);
-  runs = await f.db.select().from(schema.agentRuns);
-  expect(runs.map((r) => r.status)).toEqual(["waiting_input"]);
-  expect(runs[0]?.waitingMachineId).toBe(machineId);
-  expect(await notices()).toHaveLength(1);
-
-  // Another channel: its people didn't see the note, so it is said there once.
-  const other = await createChannel(f.db, f.owner.id, f.org.id, { name: "tech" });
-  await addChannelMember(f.db, f.owner.id, f.org.id, other.id, { agentId: f.agent.id });
-  await call(other.id);
-  // The conversation list's last line carries the note's code (the app says it in the reader's language).
-  const tech = (await listChannels(f.db, f.owner.id, f.org.id)).find((c) => c.id === other.id);
-  expect(tech?.lastMessage?.meta).toMatchObject({
-    bodyCode: "brain_unavailable",
-    bodyParams: { brain: "Claude Code" },
-  });
-  await call(other.id);
-  const all = await notices();
-  expect(all).toHaveLength(2);
-  expect(all.filter((m) => m.channelId === other.id)).toHaveLength(1);
-
-  // All of them still wait and come back together.
-  runs = await f.db.select().from(schema.agentRuns);
-  expect(runs.filter((r) => r.status === "waiting_input")).toHaveLength(2);
-  expect((await resumeRunsWaitingForMachine(f.db, machineId)).length).toBe(2);
-});
-
-test("waiting for its computer isn't working: left out of 'working now' and a thread's working flag", async () => {
-  f = await setup();
-  await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => scriptedComputerBrain(() => []).brain },
-    machines: { status: async (id) => statusOf(id, { online: false }) },
-  });
-  // Asked in a thread, so the run (and its note) live there.
-  const root = await post(f, "deploy de hoje");
-  await postPersonMessage({ db: f.db, pubsub: f.pubsub }, f.owner.id, f.org.id, f.general.id, {
-    body: "@dev oi",
-    threadId: root.id,
-  });
-  await drainOutbox(f.db, handlers);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("waiting_input");
-  expect(await listWorkingRuns(f.db, f.owner.id, f.org.id)).toEqual([]);
-  const threads = await listThreads(f.db, f.owner.id, { orgId: f.org.id });
-  const thread = threads.threads.find((t) => t.id === root.id);
-  expect(thread?.working).toBe(false);
-  // The list's last line says it in the reader's language: the note's code comes with it.
-  expect(thread?.lastMessage?.meta).toMatchObject({
-    bodyCode: "brain_unavailable",
-    bodyParams: { brain: "Claude Code" },
-  });
-});
-
-test("no room on the computer: nothing in the chat, the person's message says it is in line, it asks again quietly without spending the job's tries, and answers once there is room", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  // No key the API could answer with: nothing can stand in.
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  const busy: BrainEvent = { type: "error", code: "busy", message: "The computer is busy.", retryable: true };
-  const { brain, seen } = scriptedComputerBrain((n) => (n < 2 ? [busy] : [{ type: "done", text: "Pronto." }]));
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  const events: { type: string; status?: string; computer?: string }[] = [];
-  f.pubsub.subscribe(channelTopic(f.general.id), (e) => events.push(e as { type: string; status?: string }));
-  const asked = await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-
-  let [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("waiting_input");
-  expect(run?.waitingMachineId).toBe(machineId);
-  const notes = async () =>
-    (await f.db.select().from(schema.messages)).filter((m) => m.meta.bodyCode === "brain_unavailable");
-  // Waiting for room is a live state on the person's message, never a line in the chat.
-  expect(await notes()).toEqual([]);
-  expect(events.find((e) => e.type === "agent.run" && e.status === "waiting_input")?.computer).toBe("queued");
-  expect(events.find((e) => e.type === "message.handled")?.computer).toBe("queued");
-  const [listed] = (await timeline(f)).filter((m) => m.id === asked.id);
-  expect(listed?.receipts?.handled).toMatchObject([
-    { agentId: f.agent.id, status: "waiting_input", computer: "queued" },
-  ]);
-  // The run's own job ended with its first try; the next look is a job of its own, a few seconds later.
-  const jobs = await f.db.select().from(schema.outbox).where(eq(schema.outbox.kind, "agent_run.execute"));
-  expect(jobs.find((j) => j.dedupeKey === `agent_run.execute:${run?.id}`)).toMatchObject({
-    status: "done",
-    attempts: 1,
-  });
-  const retry = jobs.find((j) => j.dedupeKey?.includes(":room:"));
-  expect(retry?.status).toBe("pending");
-  expect((retry?.nextAttemptAt.getTime() ?? 0) - Date.now()).toBeGreaterThan(COMPUTER_BUSY_RETRY_MS - 5_000);
-
-  // Still full: it waits on, saying nothing more and never flashing "thinking" in the conversation.
-  events.length = 0;
-  const once = { now: new Date(Date.now() + COMPUTER_BUSY_RETRY_MS + 1_000), maxBatches: 1 };
-  await drainOutbox(f.db, handlers, once);
-  [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("waiting_input");
-  expect(seen.length).toBe(2);
-  expect(await notes()).toEqual([]);
-  expect(events.filter((e) => e.type === "agent.thinking" || e.status === "running")).toEqual([]);
-  const steps = await f.db
-    .select()
-    .from(schema.agentRunSteps)
-    .where(eq(schema.agentRunSteps.runId, run?.id ?? ""));
-  expect(steps.filter((s) => s.data.reason === "brain_unavailable")).toHaveLength(1);
-
-  // Room: the turn runs and the answer comes.
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + 2 * COMPUTER_BUSY_RETRY_MS + 2_000) });
-  [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("done");
-  expect(seen.length).toBe(3);
-  expect((await timeline(f)).at(-1)?.body).toBe("Pronto.");
-  expect(run?.transcript).not.toHaveProperty("roomWaitSince");
-  // The wait ended when the computer took the turn: a step the operator's analytics end it at.
-  const after = await f.db
-    .select()
-    .from(schema.agentRunSteps)
-    .where(eq(schema.agentRunSteps.runId, run?.id ?? ""));
-  expect(after.filter((s) => s.data.roomFound === true)).toHaveLength(1);
-});
-
-test("no room for over 30 minutes: the run never fails, it keeps its place and asks again (long work wakes through turns)", async () => {
-  f = await setup();
-  await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  const { brain, seen } = scriptedComputerBrain(() => [
-    { type: "error", code: "busy", message: "The computer is busy.", retryable: true },
-  ]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  let [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("waiting_input");
-
-  const t = run?.transcript as { roomWaitSince?: number };
-  const since = Date.now() - 31 * 60_000;
-  await f.db
-    .update(schema.agentRuns)
-    .set({ transcript: { ...t, roomWaitSince: since } })
-    .where(eq(schema.agentRuns.id, run?.id ?? ""));
-  // Exactly when its look is due: the look it queues next is due 15 s after it ran, later than this.
-  const due = (await f.db.select().from(schema.outbox))
-    .filter((j) => j.kind === "agent_run.execute" && j.status === "pending")
-    .reduce((max, j) => Math.max(max, j.nextAttemptAt.getTime()), 0);
-  await drainOutbox(f.db, handlers, { now: new Date(due) });
-
-  [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("waiting_input");
-  expect(run?.error).toBeNull();
-  expect((run?.transcript as { roomWaitSince?: number } | undefined)?.roomWaitSince).toBe(since);
-  expect(seen.length).toBe(2);
-  const pending = (await f.db.select().from(schema.outbox)).filter(
-    (j) => j.kind === "agent_run.execute" && j.status === "pending",
-  );
-  expect(pending.length).toBe(1);
-});
-
-test("no room on the computer and a model key: the model brain answers, as for any computer that can't", async () => {
-  f = await setup({ reply: () => ({ chunks: ["Respondi pela API."] }) });
-  await computerAgent(f);
-  const { brain } = scriptedComputerBrain(() => [
-    { type: "error", code: "busy", message: "The computer is busy.", retryable: true },
-  ]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("done");
-  const last = (await timeline(f)).at(-1);
-  expect(last?.body).toBe("Respondi pela API.");
-  expect(last?.meta).toMatchObject({ brainFallback: { from: "claude_code", code: "busy" } });
-});
-
-/** Sets when a run started waiting for room (ms). */
-async function roomSince(fx: Fixture, runId: string, since: number) {
-  const [row] = await fx.db.select().from(schema.agentRuns).where(eq(schema.agentRuns.id, runId));
-  await fx.db
-    .update(schema.agentRuns)
-    .set({ transcript: { ...row?.transcript, roomWaitSince: since } })
-    .where(eq(schema.agentRuns.id, runId));
-}
-
-/** Another agent's turn went to this computer a moment ago (still running). */
-async function askedJustNow(fx: Fixture, machineId: string) {
-  const id = Bun.randomUUIDv7();
-  await fx.db.insert(schema.agentRuns).values({
-    orgId: fx.org.id,
-    agentId: fx.agent.id,
-    channelId: fx.general.id,
-    threadRootId: id,
-    triggerMessageId: id,
-    trigger: "mention",
-    hop: 2,
-    status: "running",
-    heartbeatAt: new Date(),
-    transcript: { roomAsk: { machineId, at: Date.now() } },
-  });
-}
-
-const personMessage = (fx: Fixture, body: string, threadId?: string) =>
-  insertMessage(fx.db, {
-    orgId: fx.org.id,
-    channelId: fx.general.id,
-    ...(threadId ? { threadId } : {}),
-    author: { type: "person", userId: fx.owner.id },
-    body,
-  });
-
-const runById = async (fx: Fixture, id: string) =>
-  (await fx.db.select().from(schema.agentRuns).where(eq(schema.agentRuns.id, id)))[0];
-
-/** Each `computer.queue` broadcast, with the line as an app that refetched on it read it. */
-function queueReads(fx: Fixture) {
-  const reads: Promise<Awaited<ReturnType<typeof computerQueue>>>[] = [];
-  fx.pubsub.subscribe(orgTopic(fx.org.id), (e) => {
-    const event = (e as { event?: { type?: string; machineId?: string } }).event;
-    if (event?.type === "computer.queue" && event.machineId)
-      reads.push(computerQueue(fx.db, fx.owner.id, fx.org.id, event.machineId));
-  });
-  return reads;
-}
-
-test("the line is told only when it changes: admitted once its ask is saved, a refused re-ask says nothing", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  let room = false;
-  const reads = queueReads(f);
-  // Each turn waits for the reads its events started: what an app refetching at once would see.
-  const { brain } = scriptedComputerBrain(async function* (): AsyncGenerator<BrainEvent> {
-    await Promise.all(reads);
-    if (!room) {
-      yield { type: "error", code: "busy", message: "The computer is busy.", retryable: true };
-      return;
-    }
-    yield { type: "text_delta", text: "Pronto." };
-    await Bun.sleep(0);
-    await Promise.all(reads);
-    yield { type: "done", text: "Pronto." };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  const id = run?.id ?? "";
-  // Admitted, then refused: it joined the line (one event, read after its ask was saved: working).
-  expect((await Promise.all(reads)).map((q) => [q.working.map((w) => w.runId), q.waiting.map((w) => w.runId)])).toEqual(
-    [
-      [[id], []],
-      [[], [id]],
-    ],
-  );
-
-  // The head asks again and is refused again: nothing changed, nothing is sent.
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + COMPUTER_BUSY_RETRY_MS + 1_000) });
-  expect(reads).toHaveLength(2);
-
-  // Room at last: told when its turn is taken, and again when the run is done.
-  room = true;
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + 2 * COMPUTER_BUSY_RETRY_MS + 2_000) });
-  const all = await Promise.all(reads);
-  expect(all[2]?.working.map((w) => w.runId)).toEqual([id]);
-  expect(all.at(-1)).toMatchObject({ machineId, working: [], waiting: [] });
-});
-
-test("a run asking again from the line stays in it for everyone reading, until the computer takes its turn", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  let room = false;
-  const reads: { waiting: string[]; working: string[]; handled: unknown; active: string[] }[] = [];
-  let asked = "";
-  const look = async () => {
-    const line = await computerQueue(f.db, f.owner.id, f.org.id, machineId);
-    const listed = (await timeline(f)).find((m) => m.id === asked);
-    reads.push({
-      waiting: line.waiting.map((w) => w.runId),
-      working: line.working.map((w) => w.runId),
-      handled: listed?.receipts?.handled.map((h) => [h.status, h.computer]),
-      active: (await activeRunsIn(f.db, f.org.id, f.general.id)).map((r) => r.status),
-    });
-  };
-  const { brain } = scriptedComputerBrain(async function* (n): AsyncGenerator<BrainEvent> {
-    if (n > 0) await look();
-    if (!room) {
-      yield { type: "error", code: "busy", message: "The computer is busy.", retryable: true };
-      return;
-    }
-    yield { type: "text_delta", text: "Pronto." };
-    await Bun.sleep(0);
-    await Bun.sleep(0);
-    await look();
-    yield { type: "done", text: "Pronto." };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  const events: { type: string; status?: string }[] = [];
-  f.pubsub.subscribe(channelTopic(f.general.id), (e) => events.push(e as { type: string; status?: string }));
-  asked = (await post(f, "@dev oi")).id;
-  await drainOutbox(f.db, handlers);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  const id = run?.id ?? "";
-
-  // The head asks again: every read made during the ask finds it where it was, waiting in line.
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + COMPUTER_BUSY_RETRY_MS + 1_000), maxBatches: 1 });
-  expect(reads).toEqual([
-    { waiting: [id], working: [], handled: [["waiting_input", "queued"]], active: ["waiting_input"] },
-  ]);
-  const [after] = await f.db.select().from(schema.agentRuns);
-  expect(after?.waitingMachineId).toBe(machineId);
-
-  // The computer takes the turn: it left the line, and the conversation hears it works before any word of it.
-  room = true;
-  reads.length = 0;
-  events.length = 0;
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + 2 * COMPUTER_BUSY_RETRY_MS + 2_000) });
-  // The ask itself, then the read inside the turn.
-  expect(reads).toEqual([
-    { waiting: [id], working: [], handled: [["waiting_input", "queued"]], active: ["waiting_input"] },
-    { waiting: [], working: [id], handled: [["running", undefined]], active: ["running"] },
-  ]);
-  const seenTypes = events.map((e) => e.type);
-  expect(seenTypes.indexOf("agent.thinking")).toBeGreaterThanOrEqual(0);
-  expect(seenTypes.indexOf("agent.thinking")).toBeLessThan(seenTypes.indexOf("agent.typing"));
-  expect(seenTypes).toContain("message.claimed");
-});
-
-test("the Task Manager and a consultation read an ask from the line as the wait it is", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  const reads: unknown[] = [];
-  const { brain } = scriptedComputerBrain(async function* (n): AsyncGenerator<BrainEvent> {
-    if (n > 0) {
-      const view = await taskManager(f.db, f.owner.id, f.org.id);
-      const [run] = await f.db.select().from(schema.agentRuns);
-      const consult = run && consultationWait(run);
-      reads.push({ task: view.tasks.map((t) => [t.status, t.held]), computers: view.computers, consult });
-    }
-    yield { type: "error", code: "busy", message: "The computer is busy.", retryable: true };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + COMPUTER_BUSY_RETRY_MS + 1_000), maxBatches: 1 });
-  expect(reads).toEqual([
-    {
-      task: [["waiting_input", "computer_busy"]],
-      computers: [{ id: machineId, name: "MacBook", working: 0, inLine: 1 }],
-      consult: "computer",
-    },
-  ]);
-});
-
-test("an ask cut off by a restart: its new job asks again, and a turn taken shows it working to everyone", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  const reads: { waiting: string[]; working: string[]; handled: unknown; active: string[]; machine: unknown }[] = [];
-  let asked = "";
-  const { brain } = scriptedComputerBrain(async function* (n): AsyncGenerator<BrainEvent> {
-    if (n === 0) {
-      yield { type: "error", code: "busy", message: "The computer is busy.", retryable: true };
-      return;
-    }
-    yield { type: "text_delta", text: "Pronto." };
-    await Bun.sleep(0);
-    await Bun.sleep(0);
-    const line = await computerQueue(f.db, f.owner.id, f.org.id, machineId);
-    const [row] = await f.db.select().from(schema.agentRuns);
-    reads.push({
-      waiting: line.waiting.map((w) => w.runId),
-      working: line.working.map((w) => w.runId),
-      handled: (await timeline(f)).find((m) => m.id === asked)?.receipts?.handled.map((h) => h.status),
-      active: (await activeRunsIn(f.db, f.org.id, f.general.id)).map((r) => r.status),
-      machine: row?.waitingMachineId,
-    });
-    yield { type: "done", text: "Pronto." };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  asked = (await post(f, "@dev oi")).id;
-  await drainOutbox(f.db, handlers);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  const id = run?.id ?? "";
-
-  // The worker died asking: `running`, its machine kept, its beat old, and its wait's job gone with it.
-  const long = new Date(Date.now() - 3_600_000);
-  await f.db.delete(schema.outbox).where(eq(schema.outbox.kind, "agent_run.execute"));
-  await f.db.update(schema.agentRuns).set({ status: "running", heartbeatAt: long }).where(eq(schema.agentRuns.id, id));
-  expect((await recoverStaleRuns({ db: f.db, pubsub: f.pubsub })).resumed).toEqual([id]);
-  await drainOutbox(f.db, handlers);
-  expect(reads).toEqual([{ waiting: [], working: [id], handled: ["running"], active: ["running"], machine: null }]);
-});
-
-test("a run that waited in line counts its work from the turn it got, not from the wait", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  let room = false;
-  const notes: unknown[] = [];
-  const heard: string[] = [];
-  const { brain } = scriptedComputerBrain(async function* (): AsyncGenerator<BrainEvent> {
-    if (!room) {
-      yield { type: "error", code: "busy", message: "The computer is busy.", retryable: true };
-      return;
-    }
-    yield { type: "text_delta", text: "Pronto." };
-    await Bun.sleep(0);
-    await Bun.sleep(0);
-    const [row] = await f.db.select().from(schema.agentRuns);
-    notes.push((await statusReply(f.db, row as NonNullable<typeof row>, new Date())).meta.bodyParams.minutes);
-    notes.push(
-      Date.now() - Date.parse((await activeRunsIn(f.db, f.org.id, f.general.id))[0]?.startedAt ?? "") < 60_000,
-    );
-    notes.push(heard.filter((type) => type === "agent.status").length);
-    yield { type: "done", text: "Pronto." };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  await f.db.update(schema.agentRuns).set({ startedAt: new Date(Date.now() - 11 * 60_000) });
-  expect((await computerQueue(f.db, f.owner.id, f.org.id, machineId)).waiting).toHaveLength(1);
-  room = true;
-  f.pubsub.subscribe(orgTopic(f.org.id), (e) => {
-    const event = (e as { event?: { type?: string } }).event;
-    if (event?.type) heard.push(event.type);
-  });
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + COMPUTER_BUSY_RETRY_MS + 1_000) });
-  // Once as the ask starts, once as the computer takes the turn.
-  expect(notes).toEqual(["1", true, 2]);
-});
-
-test("a person's message during the ask joins the wait: its receipt says the line, as a reload would", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  const busy: BrainEvent = { type: "error", code: "busy", message: "The computer is busy.", retryable: true };
-  const events: { type: string; computer?: string; messageId?: string }[] = [];
-  f.pubsub.subscribe(channelTopic(f.general.id), (e) => events.push(e as (typeof events)[number]));
-  let second = "";
-  const { brain } = scriptedComputerBrain(async function* (n): AsyncGenerator<BrainEvent> {
-    if (n === 1) {
-      const [run] = await f.db.select().from(schema.agentRuns);
-      const message = await personMessage(f, "?");
-      second = message.id;
-      await queueOnRun(f.db, run?.id ?? "", message.id);
-      await afterSteered(
-        { db: f.db, pubsub: f.pubsub },
-        {
-          orgId: f.org.id,
-          userId: f.owner.id,
-          channelId: f.general.id,
-          message,
-          runIds: [run?.id ?? ""],
-          now: false,
-        },
-      );
-    }
-    yield busy;
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + COMPUTER_BUSY_RETRY_MS + 1_000), maxBatches: 1 });
-  expect(second).not.toBe("");
-  expect(events.find((e) => e.type === "agent.run.steered" && e.messageId === second)?.computer).toBe("queued");
-  const [after] = await f.db.select().from(schema.agentRuns);
-  expect(after?.waitingMachineId).toBe(machineId);
-});
-
-test("still in line after ten minutes: one note in the agent's words, and no other from it there", async () => {
-  f = await setup();
-  await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  const { brain } = scriptedComputerBrain(() => [
-    { type: "error", code: "busy", message: "The computer is busy.", retryable: true },
-  ]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  const [first] = await f.db.select().from(schema.agentRuns);
-  if (!first) throw new Error("no run");
-  const longAgo = Date.now() - COMPUTER_QUEUE_NOTE_MS - 1_000;
-  await roomSince(f, first.id, longAgo);
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + COMPUTER_BUSY_RETRY_MS + 1_000) });
-  const notes = async () =>
-    (await f.db.select().from(schema.messages)).filter((m) => m.meta.bodyCode === "brain_unavailable");
-  expect((await notes()).map((m) => [m.body, m.meta.brainUnavailable])).toMatchObject([
-    ["Still in line for the computer. I'll answer as soon as it has room.", { code: "busy", long: true }],
-  ]);
-
-  // A second run of the agent there, first in line by now: it asks, finds no room, and says nothing more.
-  const second = await secondRun(f, (await personMessage(f, "e aí?")).id);
-  await drainOutbox(f.db, handlers);
-  await roomSince(f, second.id, longAgo - 1_000);
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + COMPUTER_BUSY_RETRY_MS + 1_000) });
-  expect((await runById(f, second.id))?.status).toBe("waiting_input");
-  expect(await notes()).toHaveLength(1);
-});
-
-test("a deploy drops the computer for seconds: runs in line keep their place, and nobody hears about it", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  let online = true;
-  let lastSeenAt: string | null = null;
-  const { brain } = scriptedComputerBrain(() => [
-    { type: "error", code: "busy", message: "The computer is busy.", retryable: true },
-  ]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id, { online, lastSeenAt }) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  if (!run) throw new Error("no run");
-  const since = (run.transcript as { roomWaitSince?: number }).roomWaitSince;
-  expect(typeof since).toBe("number");
-
-  online = false;
-  lastSeenAt = new Date(Date.now() - 5_000).toISOString();
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + COMPUTER_BUSY_RETRY_MS + 1_000) });
-  let t = (await runById(f, run.id))?.transcript as {
-    roomWaitSince?: number;
-    waitingForBrain?: { code: string; quiet?: boolean };
-  };
-  expect(t.waitingForBrain).toMatchObject({ code: "machine_offline", quiet: true });
-  expect(t.roomWaitSince).toBe(since);
-
-  online = true;
-  await resumeRunsWaitingForMachine(f.db, machineId);
-  await drainOutbox(f.db, handlers);
-  t = (await runById(f, run.id))?.transcript as typeof t;
-  expect(t.waitingForBrain?.code).toBe("busy");
-  expect(t.roomWaitSince).toBe(since);
-  expect((await timeline(f)).filter((m) => m.meta.bodyCode === "brain_unavailable")).toEqual([]);
-});
-
-test("agents' turns on one computer start apart, parked in line (never handed to the API); a person's goes at once", async () => {
-  f = await setup({ reply: () => ({ chunks: ["Pela API."] }) });
-  const machineId = await computerAgent(f);
-  const { brain, seen } = scriptedComputerBrain(() => [{ type: "done", text: "Pronto." }]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await askedJustNow(f, machineId);
-  const fromAgents = await secondRun(f, (await personMessage(f, "@dev revisa")).id, 2);
-  await drainOutbox(f.db, handlers);
-  const parked = await runById(f, fromAgents.id);
-  expect(parked?.status).toBe("waiting_input");
-  expect(parked?.transcript).toMatchObject({ waitingForBrain: { code: "busy" } });
-  expect(parked?.transcript).not.toHaveProperty("fallback");
-  expect(seen).toHaveLength(0);
-  expect((await timeline(f)).filter((m) => m.meta.bodyCode === "brain_unavailable")).toEqual([]);
-
-  // A person asks in a thread: no spacing for them, and when that turn ends the next in line is asked.
-  const root = await personMessage(f, "sobre o deploy");
-  await postPersonMessage({ db: f.db, pubsub: f.pubsub }, f.owner.id, f.org.id, f.general.id, {
-    body: "@dev responde",
-    threadId: root.id,
-  });
-  await drainOutbox(f.db, handlers);
-  expect(seen).toHaveLength(1);
-  expect((await runById(f, fromAgents.id))?.status).toBe("waiting_input");
-  const kick = (await f.db.select().from(schema.outbox)).find(
-    (j) => j.dedupeKey?.startsWith(`agent_run.execute:${fromAgents.id}:room-kick:`) && j.status === "pending",
-  );
-  expect(kick).toBeDefined();
-});
-
-test("only the head of the computer's line asks it: an agent's run waits behind a person's", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  const { brain, seen } = scriptedComputerBrain(() => [
-    { type: "error", code: "busy", message: "The computer is busy.", retryable: true },
-  ]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await askedJustNow(f, machineId);
-  const fromAgents = await secondRun(f, (await personMessage(f, "@dev revisa")).id, 3);
-  await drainOutbox(f.db, handlers);
-  const root = await personMessage(f, "sobre o deploy");
-  await postPersonMessage({ db: f.db, pubsub: f.pubsub }, f.owner.id, f.org.id, f.general.id, {
-    body: "@dev responde",
-    threadId: root.id,
-  });
-  await drainOutbox(f.db, handlers);
-  const personRun = (await f.db.select().from(schema.agentRuns)).find((r) => r.threadRootId === root.id);
-  expect(personRun?.status).toBe("waiting_input");
-  expect(personRun?.transcript).toMatchObject({ roomPeople: true });
-  expect((await roomHead(f.db, machineId))?.id).toBe(personRun?.id ?? "");
-  const asked = seen.length;
-
-  // The agent's run looks again first: it isn't the head, so it doesn't ask.
-  const waitOf = async () =>
-    ((await runById(f, fromAgents.id))?.transcript as { waitingForBrain?: { waitId?: string } } | null)?.waitingForBrain
-      ?.waitId;
-  const waitId = await waitOf();
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + 11_000) });
-  expect(seen.length).toBe(asked);
-  expect((await runById(f, fromAgents.id))?.status).toBe("waiting_input");
-  expect(await waitOf()).toBe(waitId);
-  const next = (await f.db.select().from(schema.outbox)).filter(
-    (j) => j.dedupeKey?.startsWith(`agent_run.execute:${fromAgents.id}:room:`) && j.status === "pending",
-  );
-  expect(next).toHaveLength(1);
-});
-
-test("background work in the computer's line ranks as asked work: a person's reply turn goes ahead of it", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  const { brain } = scriptedComputerBrain(() => [
-    { type: "error", code: "busy", message: "The computer is busy.", retryable: true },
-  ]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  // Its first turn, before it moved, waited in line as a person's.
-  const workRun = await secondRun(f, (await personMessage(f, "@dev faz o QA do site")).id);
-  await drainOutbox(f.db, handlers);
-  expect((await runById(f, workRun.id))?.transcript).toMatchObject({ roomPeople: true });
-  const [work] = await f.db
-    .insert(schema.agentWorks)
-    .values({
-      orgId: f.org.id,
-      agentId: f.agent.id,
-      channelId: f.general.id,
-      anchorMessageId: Bun.randomUUIDv7(),
-      ownThread: true,
-      title: "QA do site",
-      status: "live",
-      how: "agent",
-      lastUpdateAt: new Date(),
-    })
-    .returning();
-  await f.db.update(schema.agentRuns).set({ workId: work?.id }).where(eq(schema.agentRuns.id, workRun.id));
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + COMPUTER_BUSY_RETRY_MS + 1_000), maxBatches: 1 });
-  const parked = await runById(f, workRun.id);
-  expect(parked?.transcript).toMatchObject({ waitingForBrain: { code: "busy" }, roomAsked: true });
-  expect(parked?.transcript).not.toHaveProperty("roomPeople");
-
-  const reply = await secondRun(f, (await personMessage(f, "@dev aqui só a LP tá sendo testada?")).id);
-  await drainOutbox(f.db, handlers);
-  expect((await runById(f, reply.id))?.transcript).toMatchObject({ roomPeople: true });
-  expect((await roomHead(f.db, machineId))?.id).toBe(reply.id);
-});
-
-test("the right hand never waits behind the line: its turn goes to the computer past a person's run in it", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f, { builtin: "right_hand" });
-  // It thinks on the computer of the plan it was given.
-  const [plan] = await f.db
-    .insert(schema.machineAccounts)
-    .values({
-      id: Bun.randomUUIDv7(),
-      orgId: f.org.id,
-      machineId,
-      kind: "claude_code",
-      label: "plan",
-      status: "active",
-      createdBy: f.owner.id,
-      shared: true,
-    })
-    .returning();
-  await f.db.update(schema.agents).set({ brainAccountId: plan?.id }).where(eq(schema.agents.id, f.agent.id));
-  const { brain, seen } = scriptedComputerBrain(() => [{ type: "done", text: "Pronto." }]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id, { protocol: MACHINE_PROTOCOL_VERSION }) },
-  });
-  const other = await createAgent(
-    f.db,
-    f.owner.id,
-    f.org.id,
-    { name: "Rio", handle: "rio", role: "Dev", instructions: "You build.", credentialId: f.credential.id },
-    { model: "claude-sonnet-5-5" },
-  );
-  const ahead = await personAhead(f, machineId, other.id);
-  await post(f, "@dev o que está rodando?");
-  await drainOutbox(f.db, handlers);
-  expect(seen).toHaveLength(1);
-  const own = (await f.db.select().from(schema.agentRuns)).find((r) => r.id !== ahead.id);
-  expect(own?.status).toBe("done");
-  expect(own?.transcript).not.toHaveProperty("waitingForBrain");
-});
-
-test("the right hand refused for room goes first in the line, past the people already in it", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f, { builtin: "right_hand" });
-  const [plan] = await f.db
-    .insert(schema.machineAccounts)
-    .values({
-      id: Bun.randomUUIDv7(),
-      orgId: f.org.id,
-      machineId,
-      kind: "claude_code",
-      label: "plan",
-      status: "active",
-      createdBy: f.owner.id,
-      shared: true,
-    })
-    .returning();
-  await f.db.update(schema.agents).set({ brainAccountId: plan?.id }).where(eq(schema.agents.id, f.agent.id));
-  const { brain } = scriptedComputerBrain(() => [
-    { type: "error", code: "busy", message: "The computer is busy.", retryable: true },
-  ]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id, { protocol: MACHINE_PROTOCOL_VERSION }) },
-  });
-  const other = await createAgent(
-    f.db,
-    f.owner.id,
-    f.org.id,
-    { name: "Rio", handle: "rio", role: "Dev", instructions: "You build.", credentialId: f.credential.id },
-    { model: "claude-sonnet-5-5" },
-  );
-  const ahead = await personAhead(f, machineId, other.id);
-  await post(f, "@dev o que está rodando?");
-  await drainOutbox(f.db, handlers);
-  const own = (await f.db.select().from(schema.agentRuns)).find((r) => r.id !== ahead.id);
-  expect(own?.transcript).toMatchObject({ waitingForBrain: { code: "busy" } });
-  expect((await roomHead(f.db, machineId))?.id).toBe(own?.id);
-});
-
-/** A person's run already waiting for room on this computer, ahead of anything that comes now. */
-async function personAhead(fx: Fixture, machineId: string, agentId = fx.agent.id) {
-  const id = Bun.randomUUIDv7();
-  const [run] = await fx.db
-    .insert(schema.agentRuns)
-    .values({
-      orgId: fx.org.id,
-      agentId,
-      channelId: fx.general.id,
-      threadRootId: id,
-      triggerMessageId: id,
-      trigger: "mention",
-      hop: 1,
-      status: "waiting_input",
-      waitingMachineId: machineId,
-      transcript: {
-        waitingForBrain: { kind: "claude_code", machineId, code: "busy", waitId: Bun.randomUUIDv7() },
-        roomPeople: true,
-        roomWaitSince: Date.now() - 60_000,
-      },
-    })
-    .returning();
-  if (!run) throw new Error("no run");
-  return run;
-}
-
-test("held in line as it resumes after a decision: the turn that runs later reads what the person decided", async () => {
-  const gh = fakeGithub();
-  f = await setup({ toolSources: [gh.source] });
-  await grantScopes(f.db, f.org.id, f.agent.id, ALL_GITHUB_SCOPES);
-  const machineId = await computerAgent(f);
-  const { brain, seen } = scriptedComputerBrain(async function* (n, turn) {
-    if (n === 0) {
-      const result = await executeToolForRun(
-        f.jobDeps,
-        { orgId: turn.orgId, agentId: turn.agentId, runId: turn.runId, machineId },
-        {
-          id: "call-1",
-          name: "github_merge_pr",
-          input: { repo: "acme/app", pr: 42, why: "CI passed on the PR and it was reviewed: merging ships the fix." },
-        },
-      );
-      yield { type: "tool_call", id: "call-1", name: "github_merge_pr", input: {}, executed: result };
-      yield { type: "done", text: "Pedi aprovação para o merge." };
-      return;
-    }
-    yield { type: "done", text: "Merge feito." };
-  });
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev faz o merge do PR 42");
-  await drainOutbox(f.db, handlers);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  if (!run) throw new Error("no run");
-  expect(run.status).toBe("waiting_approval");
-
-  const ahead = await personAhead(f, machineId);
-  const [approval] = await listApprovals(f.db, f.owner.id, f.org.id, { status: "pending" });
-  await decideApproval({ db: f.db, pubsub: f.pubsub }, f.owner.id, f.org.id, approval?.id ?? "", {
-    decision: "approve",
-  });
-  await drainOutbox(f.db, handlers);
-  expect((await runById(f, run.id))?.transcript).toMatchObject({ waitingForBrain: { code: "busy" } });
-  expect(seen).toHaveLength(1);
-  expect(gh.executed).toHaveLength(1);
-
-  // The run ahead is done: this one's turn goes, with the decision (not the first message again).
-  await f.db.update(schema.agentRuns).set({ status: "done" }).where(eq(schema.agentRuns.id, ahead.id));
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + 11_000) });
-  expect((await runById(f, run.id))?.status).toBe("done");
-  expect(seen).toHaveLength(2);
-  expect(seen[1]?.trigger).toContain("github_merge_pr ok: acme/app#42");
-  expect(gh.executed).toHaveLength(1);
-});
-
-test("a real outage starts the wait for room over: a run in line isn't failed as busy for the time its computer was gone", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  let online = true;
-  let lastSeenAt: string | null = null;
-  const { brain } = scriptedComputerBrain(() => [
-    { type: "error", code: "busy", message: "The computer is busy.", retryable: true },
-  ]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    computerBlipWaitMs: 50,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id, { online, lastSeenAt }) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  if (!run) throw new Error("no run");
-  const longAgo = Date.now() - 20 * 60_000;
-  await roomSince(f, run.id, longAgo);
-
-  // Gone past the outage grace: no blip, its wait for room is over.
-  online = false;
-  lastSeenAt = new Date(Date.now() - 3 * 60_000).toISOString();
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + COMPUTER_BUSY_RETRY_MS + 1_000), maxBatches: 1 });
-  let t = (await runById(f, run.id))?.transcript as { roomWaitSince?: number; waitingForBrain?: { code: string } };
-  expect(t.waitingForBrain?.code).toBe("machine_offline");
-  expect(t.roomWaitSince).toBeUndefined();
-
-  // Back, and still full: in line again from now, not failed.
-  online = true;
-  await resumeRunsWaitingForMachine(f.db, machineId);
-  await drainOutbox(f.db, handlers, { maxBatches: 1 });
-  const back = await runById(f, run.id);
-  t = back?.transcript as typeof t;
-  expect(back?.status).toBe("waiting_input");
-  expect(t.waitingForBrain?.code).toBe("busy");
-  expect(t.roomWaitSince).toBeGreaterThan(longAgo);
-});
-
-test("the computer drops as the turn of a run in line goes out: it keeps its place", async () => {
-  f = await setup();
-  await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  const { brain, seen } = scriptedComputerBrain((n) => [
-    n === 1
-      ? { type: "error", code: "machine_offline", message: "The computer MacBook is offline.", retryable: true }
-      : { type: "error", code: "busy", message: "The computer is busy.", retryable: true },
-  ]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  if (!run) throw new Error("no run");
-  const since = (run.transcript as { roomWaitSince?: number }).roomWaitSince;
-  expect(typeof since).toBe("number");
-
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + COMPUTER_BUSY_RETRY_MS + 1_000), maxBatches: 3 });
-  expect(seen.length).toBeGreaterThanOrEqual(2);
-  expect((await runById(f, run.id))?.transcript).toMatchObject({ roomWaitSince: since });
-});
-
-test("a session whose folder is gone from the computer goes on fresh in the agent's own folder, told so", async () => {
-  f = await setup();
-  await computerAgent(f);
-  // A Claude Code runner answers a missing folder as `bad_request`; nothing ran.
-  const { brain, seen } = scriptedComputerBrain((n) =>
-    n === 0
-      ? [{ type: "error", code: "bad_request", message: "The folder repos/acme/app doesn't exist", retryable: false }]
-      : [{ type: "done", text: "Pronto." }],
-  );
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  const [run] = await f.db.select().from(schema.agentRuns);
-  expect(run?.status).toBe("done");
-  expect(seen).toHaveLength(2);
-  const [lost, fresh] = seen as [BrainTurn, BrainTurn];
-  expect(lost.session?.ownFolder).toBeUndefined();
-  expect(fresh.session).toMatchObject({ resume: false, cwd: "", ownFolder: true });
-  expect(fresh.session?.id).not.toBe(lost.session?.id);
-  // Later turns and resumes of the run continue that one.
-  expect(run?.brainSessionId).toBe(fresh.session?.id ?? "");
-  expect((fresh as BrainTurn & { thisTurn?: string }).thisTurn).toContain(
-    "Your previous session on the computer was lost: the folder it worked in (repos/acme/app) isn't there anymore.",
-  );
-  expect((await timeline(f)).map((m) => m.body)).toEqual(["@dev oi", "Pronto."]);
-});
-
-test("a Codex session whose folder is gone: a fresh session before the API takes over, once per run", async () => {
-  f = await setup();
-  await computerAgent(f);
-  // A Codex runner throws the same refusal, which the brain says is retryable: the model brain would take it.
-  const gone = {
-    type: "error",
-    code: "runner_failed",
-    message: "The folder repos/acme/app doesn't exist",
-    retryable: true,
-  };
-  const { brain, seen } = scriptedComputerBrain(() => [gone as BrainEvent]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(f, "@dev oi");
-  await drainOutbox(f.db, handlers);
-  // Gone again in the fresh session: no third session, the run goes on as any failed turn would.
-  expect(seen).toHaveLength(2);
-  expect(seen[1]?.session).toMatchObject({ resume: false, ownFolder: true });
-  expect(f.provider.calls.length).toBeGreaterThan(0);
-});
-
-test("in a busy channel, its teammates now and why its session was lost reach the computer brain whole", async () => {
-  f = await setup();
-  await computerAgent(f);
-  for (const [name, handle, role] of [
-    ["Caio", "caio", "Desenvolvedor"],
-    ["Lia", "lia", "Revisora de código"],
-    ["Rui", "rui", "Backend"],
-  ] as const) {
-    const a = await createAgent(
-      f.db,
-      f.owner.id,
-      f.org.id,
-      { name, handle, role, instructions: "", credentialId: f.credential.id },
-      { model: "claude-sonnet-5-5" },
-    );
-    await addChannelMember(f.db, f.owner.id, f.org.id, f.general.id, { agentId: a.id });
-  }
-  await f.db
-    .update(schema.channels)
-    .set({
-      topic:
-        "Canal do time de produto: aqui combinamos o que entra no app, quem revisa cada PR e quando cada entrega vai para produção. Use threads.",
-    })
-    .where(eq(schema.channels.id, f.general.id));
-  const { brain, seen } = scriptedComputerBrain((n) =>
-    n === 0
-      ? [{ type: "error", code: "bad_request", message: "The folder repos/acme/app doesn't exist", retryable: false }]
-      : [{ type: "done", text: "Pronto." }],
-  );
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  // Nobody named it: the router brought it in, so "# This turn" also says why it was called.
-  const message = await insertMessage(f.db, {
-    orgId: f.org.id,
-    channelId: f.general.id,
-    author: { type: "person", userId: f.owner.id },
-    body: "alguém revisa o PR do app hoje?",
-  });
-  await f.db.transaction((tx) => createAgentRuns(tx, message, [f.agent.id], "router"));
-  await drainOutbox(f.db, handlers);
-  expect(seen).toHaveLength(2);
-  const thisTurn = (seen[1] as BrainTurn & { thisTurn?: string }).thisTurn ?? "";
-  expect(thisTurn).toContain("## Why you were called");
-  expect(thisTurn).toContain(
-    "## Your teammates now\n- @caio: has an AI, answers when called\n- @lia: has an AI, answers when called\n- @rui: has an AI, answers when called\nThis is how they are now: it outweighs what older messages here say about them",
-  );
-  expect(thisTurn).toContain(sessionLostNote("repos/acme/app").replace(/^# /, "## "));
-});
-
-test("a run that waited for its computer reads its teammates as they are when it goes on, not as they were", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  const rui = await createAgent(
-    f.db,
-    f.owner.id,
-    f.org.id,
-    { name: "Rui", handle: "rui", role: "Backend", instructions: "", credentialId: f.credential.id },
-    { model: "claude-sonnet-5-5" },
-  );
-  await addChannelMember(f.db, f.owner.id, f.org.id, f.general.id, { agentId: rui.id });
-  // No key anywhere: Rui has no AI, and @dev has nothing to fall back on while its computer is off.
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  let online = false;
-  const { brain, seen } = scriptedComputerBrain(() => [{ type: "done", text: "Já tem." }]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id, { online }) },
-  });
-  await post(f, "@dev o Rui já tem IA?");
-  await drainOutbox(f.db, handlers);
-  expect((await f.db.select().from(schema.agentRuns))[0]?.status).toBe("waiting_input");
-
-  // Meanwhile Rui gets a key of his own, and the computer comes back.
-  const key = await createCredential(f.db, f.keyWrapper, f.owner.id, f.org.id, {
-    provider: "anthropic",
-    label: "rui",
-    apiKey: "sk-ant-test-key-1234",
-  });
-  await f.db.update(schema.agents).set({ credentialId: key.id }).where(eq(schema.agents.id, rui.id));
-  online = true;
-  await resumeRunsWaitingForMachine(f.db, machineId);
-  await drainOutbox(f.db, handlers);
-  expect(seen).toHaveLength(1);
-  const thisTurn = (seen[0] as BrainTurn & { thisTurn?: string }).thisTurn ?? "";
-  expect(thisTurn).toContain("## Your teammates now\n- @rui: has an AI, answers when called\n");
-  expect(thisTurn).not.toContain("no AI connected yet");
-});
-
-/** Opens once, from outside the turn. */
-function opening<T = void>() {
-  let open!: (v: T) => void;
-  const promise = new Promise<T>((r) => {
-    open = r;
-  });
-  return { promise, open };
-}
-
-/**
- * A computer brain whose first turn goes to the background through the bridge (`work_in_background`), then holds
- * until `finish`. `live`: it takes messages mid-turn (Claude Code, Codex app-server); without it, like Cursor or
- * `codex exec`, it reads them at its turn's end.
- */
-function backgroundBrain(live: boolean) {
-  const seen: BrainTurn[] = [];
-  const handed: string[] = [];
-  const moved = opening();
-  const finish = opening();
-  const brain: Brain = {
     kind: "claude_code",
-    async *run(turn, io) {
-      const n = seen.length;
-      seen.push({ ...turn, system: "", messages: [] });
-      if (n > 0) {
-        yield { type: "done", text: "Migração pronta: 3 tabelas conferidas." };
-        return;
-      }
-      if (live)
-        io.steerable?.(async (messages) => {
-          handed.push(...messages.map((m) => m.text));
-          return { status: "accepted", accepted: messages.map((m) => m.uuid) };
-        });
-      try {
-        const result = await io.executeTool?.({
-          id: "w1",
-          name: "work_in_background",
-          input: { title: "Migrar a cobrança", say: "Vou cuidar disso em segundo plano." },
-        });
-        yield {
-          type: "tool_call",
-          id: "w1",
-          name: "mcp__agentes__work_in_background",
-          input: {},
-          executed: { content: result?.content ?? "" },
-        };
-        moved.open();
-        await finish.promise;
-        yield { type: "done", text: "Migração pronta: 3 tabelas conferidas." };
-      } finally {
-        if (live) io.steerable?.(null);
-      }
-    },
-  };
-  return { brain, seen, handed, moved, finish };
-}
-
-test("long work on a steerable computer brain: the check-in reaches the turn live, the same session goes on, the conversation gets a new one", async () => {
-  f = await setup({ workTools: true });
-  const fx = f;
-  await computerAgent(fx);
-  const { brain, seen, handed, moved, finish } = backgroundBrain(true);
-  const handlers = createJobHandlers({
-    ...fx.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
+    label: "Pessoal",
+    status: "active",
+    createdBy: bia.id,
+    // "Atender todos": Bia lets her agents answer Ana on it.
+    replyMode: "everyone",
   });
-  await post(fx, "@dev migra a cobrança");
-  const drained = drainOutbox(fx.db, handlers);
-  await moved.promise;
-  const [work] = await fx.db.select().from(schema.agentWorks);
-  if (!work?.nextUpdateAt) throw new Error("no work");
-  const { checkInWork } = await import("../src/works");
-  const due = new Date(work.nextUpdateAt.getTime() + 1000);
-  expect(
-    await checkInWork({ db: fx.db, pubsub: fx.pubsub }, fx.org.id, { workId: work.id, seq: 0, phase: "nudge" }, due),
-  ).toBe("nudged");
-  // Handed to the turn in flight, like a person's message (ADR 0112).
-  expect(handed.some((h) => h.includes("You promised an update"))).toBe(true);
-  // Meanwhile the conversation is free: a new message starts a run of its own.
-  await post(fx, "@dev quanto é 2+2?");
-  finish.open();
-  await drained;
-  await drainOutbox(fx.db, handlers);
-  const runs = await fx.db.select().from(schema.agentRuns).orderBy(schema.agentRuns.createdAt);
-  expect(runs).toHaveLength(2);
-  expect(runs[0]?.workId).toBe(work.id);
-  expect(runs[1]?.workId).toBeNull();
-  // The work kept its session; the conversation's run never takes it.
-  expect(seen[0]?.session?.id).toBe(runs[0]?.brainSessionId ?? "");
-  expect(runs[1]?.brainSessionId).not.toBe(runs[0]?.brainSessionId);
-  const report = (await timeline(fx)).find((m) => (m.meta?.workEnd as { id?: string } | undefined)?.id === work.id);
-  expect(report?.body).toBe("Migração pronta: 3 tabelas conferidas.");
-});
-
-test("long work on a brain that reads at its turn's end (Cursor, codex exec): the server's line covers the silence, and the unread nudge doesn't turn the report into a thread line", async () => {
-  f = await setup({ workTools: true });
-  const fx = f;
-  await computerAgent(fx);
-  const { brain, seen, moved, finish } = backgroundBrain(false);
-  const handlers = createJobHandlers({
-    ...fx.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(fx, "@dev migra a cobrança");
-  const drained = drainOutbox(fx.db, handlers);
-  await moved.promise;
-  const [work] = await fx.db.select().from(schema.agentWorks);
-  if (!work?.nextUpdateAt) throw new Error("no work");
-  const { checkInWork, WORK_LIMITS } = await import("../src/works");
-  const deps = { db: fx.db, pubsub: fx.pubsub };
-  const due = new Date(work.nextUpdateAt.getTime() + 1000);
-  expect(await checkInWork(deps, fx.org.id, { workId: work.id, seq: 0, phase: "nudge" }, due)).toBe("nudged");
-  const later = new Date(due.getTime() + WORK_LIMITS.graceMs);
-  expect(await checkInWork(deps, fx.org.id, { workId: work.id, seq: 0, phase: "fallback" }, later)).toBe("posted");
-  finish.open();
-  await drained;
-  await drainOutbox(fx.db, handlers);
-  // The nudge it never read is stale once the turn ends: its text is the report, home, in one turn.
+  await setAgentBrain({ db: f.db }, bia.id, f.org.id, f.agent.id, { account: ACCOUNT });
+  await drainOutbox(f.db, handlers);
+  const [done] = await f.db.select().from(schema.agentRuns);
+  expect(done?.status).toBe("done");
   expect(seen).toHaveLength(1);
-  const all = await fx.db.select().from(schema.messages);
-  expect(all.filter((m) => (m.meta.workUpdate as { auto?: boolean } | undefined)?.auto)).toHaveLength(1);
-  const report = all.filter((m) => m.body === "Migração pronta: 3 tabelas conferidas.");
-  expect(report).toHaveLength(1);
-  expect(report[0]?.meta.workEnd).toEqual({ id: work.id, status: "done" });
-  expect(report[0]?.threadId).toBeNull();
-  const [done] = await fx.db.select().from(schema.agentWorks);
-  expect(done).toMatchObject({ status: "done", resultMessageId: report[0]?.id });
+  expect(f.provider.calls).toHaveLength(0);
 });
 
-test("a computer brain's work that waits in line parks at its turn's end instead of ending, and goes on when its turn comes", async () => {
-  f = await setup({ workTools: true });
-  const fx = f;
-  const machineId = await computerAgent(fx);
-  // Three works of this agent already live: the next one waits in line.
-  const busy = [1, 2, 3].map((n) => ({
-    orgId: fx.org.id,
-    agentId: fx.agent.id,
-    channelId: fx.general.id,
-    anchorMessageId: Bun.randomUUIDv7(),
-    ownThread: true,
-    title: `Tarefa ${n}`,
-    status: "live",
-    how: "agent",
-    lastUpdateAt: new Date(),
-  }));
-  const live = await fx.db.insert(schema.agentWorks).values(busy).returning();
-  const { brain, seen } = scriptedComputerBrain(async function* (n, turn) {
-    if (n === 0) {
-      const result = await executeToolForRun(
-        fx.jobDeps,
-        { orgId: turn.orgId, agentId: turn.agentId, runId: turn.runId, machineId },
-        { id: "w1", name: "work_in_background", input: { title: "Migrar a cobrança", say: "Vou cuidar disso." } },
-      );
-      yield { type: "tool_call", id: "w1", name: "mcp__agentes__work_in_background", input: {}, executed: result };
-      yield { type: "done", text: "Ok, fico na fila." };
-      return;
-    }
-    yield { type: "done", text: "Migração pronta." };
-  });
-  const handlers = createJobHandlers({
-    ...fx.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  await post(fx, "@dev migra a cobrança");
-  await drainOutbox(fx.db, handlers);
-  const [run] = await fx.db.select().from(schema.agentRuns);
-  const work = (await fx.db.select().from(schema.agentWorks)).find((w) => w.title === "Migrar a cobrança");
-  expect(run?.status).toBe("waiting_input");
-  expect(work).toMatchObject({ status: "queued", finishedAt: null });
-  expect((await fx.db.select().from(schema.messages)).some((m) => m.meta.workEnd)).toBe(false);
-
-  // One of the others ends: it starts, reads that its turn came, and reports home.
-  await fx.db
-    .update(schema.agentWorks)
-    .set({ status: "done", finishedAt: new Date() })
-    .where(eq(schema.agentWorks.id, live[0]?.id ?? ""));
-  const { releaseQueuedWorks } = await import("../src/works");
-  await fx.db.transaction((tx) => releaseQueuedWorks(tx, fx.org.id));
-  await drainOutbox(fx.db, handlers);
-  expect(seen[1]?.trigger).toContain("Your background work's turn came");
-  const report = (await fx.db.select().from(schema.messages)).find((m) => m.meta.workEnd);
-  expect(report).toMatchObject({ body: "Migração pronta.", threadId: null });
-  const [after] = await fx.db
-    .select()
-    .from(schema.agentWorks)
-    .where(eq(schema.agentWorks.id, work?.id ?? ""));
-  expect(after?.status).toBe("done");
-});
-
-test("computer sessions: a conversation run never takes a session an active run or background work shares, even through an earlier finished run", async () => {
-  f = await setup();
-  const fx = f;
-  await computerAgent(fx);
-  const { brain } = scriptedComputerBrain(() => [{ type: "done", text: "ok" }]);
-  const handlers = createJobHandlers({
-    ...fx.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
-  const dm = await openDm(fx.db, fx.owner.id, fx.org.id, { agentId: fx.agent.id });
-  await postPersonMessage({ db: fx.db, pubsub: fx.pubsub }, fx.owner.id, fx.org.id, dm.id, { body: "oi" });
-  await drainOutbox(fx.db, handlers);
-  const [first] = await fx.db.select().from(schema.agentRuns);
-  const [agent] = await fx.db.select().from(schema.agents).where(eq(schema.agents.id, fx.agent.id));
-  if (!first?.brainSessionId || !agent) throw new Error("no session");
-  // A later run picked that session up and is still at it (a flat DM's long job).
-  const holder = { ...first, id: Bun.randomUUIDv7(), status: "running" as const, triggerMessageId: Bun.randomUUIDv7() };
-  await fx.db.insert(schema.agentRuns).values(holder);
-  const next = { ...first, id: Bun.randomUUIDv7(), brainSessionId: null, triggerMessageId: Bun.randomUUIDv7() };
-  await fx.db.insert(schema.agentRuns).values(next);
-  const plan = await resolveBrain({ db: fx.db }, agent, next, dm.id, {});
-  expect(plan.session?.id).not.toBe(first.brainSessionId);
-
-  // It moved to the background and its turn ended: its session is still the work's.
-  const [work] = await fx.db
-    .insert(schema.agentWorks)
-    .values({
-      orgId: fx.org.id,
-      agentId: fx.agent.id,
-      channelId: dm.id,
-      anchorMessageId: Bun.randomUUIDv7(),
-      ownThread: true,
-      title: "Relatório",
-      status: "live",
-      how: "agent",
-      lastUpdateAt: new Date(),
-    })
-    .returning();
-  await fx.db
-    .update(schema.agentRuns)
-    .set({ status: "done", workId: work?.id })
-    .where(eq(schema.agentRuns.id, holder.id));
-  const again = { ...next, id: Bun.randomUUIDv7(), triggerMessageId: Bun.randomUUIDv7() };
-  await fx.db.insert(schema.agentRuns).values(again);
-  expect((await resolveBrain({ db: fx.db }, agent, again, dm.id, {})).session?.id).not.toBe(first.brainSessionId);
-});
-
-/** The run's job may try once: its next failure is its last attempt (`finalAttempt`), where a wait parks it. */
-const lastAttempt = (fx: Fixture) =>
-  fx.db.update(schema.outbox).set({ maxAttempts: 1 }).where(eq(schema.outbox.kind, "agent_run.execute"));
-
-/** What the person's message, the agent's line and a hand-off read of the agent's one run. */
-async function readsOf(fx: Fixture) {
-  const [run] = await fx.db.select().from(schema.agentRuns);
-  if (!run) throw new Error("no run");
-  const asked = await getMessage(fx.db, fx.org.id, run.triggerMessageId);
-  const receipts = await receiptsFor(fx.db, fx.org.id, asked ? [asked] : []);
-  const [status] = await loadAgentStatuses(fx.db, fx.org.id, new Date(), [fx.agent.id]);
-  return {
-    run,
-    handled: receipts.get(run.triggerMessageId)?.handled.map(({ status, outage, computer }) => ({
-      status,
-      ...(outage ? { outage } : {}),
-      ...(computer ? { computer } : {}),
-    })),
-    line: status?.status?.kind,
-  };
-}
-
-test("back from a provider outage and in line for its computer, it reads as in line, never as the provider being down", async () => {
-  f = await setup();
+test("a run waiting for commands turned off on its computer goes on when they are turned on there", async () => {
+  f = await setup({ reply: () => ({ chunks: ["Respondi pela API."] }) });
   const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  const { brain } = scriptedComputerBrain((n) => [
-    n === 0
-      ? {
-          type: "error",
-          code: "claude_failed",
-          message: "API Error: 529 Overloaded",
-          retryable: true,
-          cause: "provider_transient",
-          httpStatus: 529,
-        }
-      : { type: "error", code: "busy", message: "The computer is busy with other requests.", retryable: true },
-  ]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
-  });
+  let execAllowed = false;
+  const { brain, seen } = scriptedComputerBrain(() => [{ type: "done", text: "Comandos de volta." }]);
+  const machines = { status: async (id: string) => statusOf(id, { execAllowed }) };
+  const handlers = createJobHandlers({ ...f.jobDeps, brains: { claude_code: () => brain }, machines });
   await post(f, "@dev oi");
-  await lastAttempt(f);
   await drainOutbox(f.db, handlers);
-  expect((await readsOf(f)).handled).toEqual([{ status: "waiting_input", outage: true }]);
+  const [parked] = await f.db.select().from(schema.agentRuns);
+  expect(parked?.status).toBe("waiting_input");
+  expect((parked?.transcript as { waitingForBrain?: { code: string } } | undefined)?.waitingForBrain?.code).toBe(
+    "exec_disabled",
+  );
 
-  // The provider's wait is over and the computer has no room: the run waits in its line, the outage marker kept.
-  await drainOutbox(f.db, handlers, { now: new Date(Date.now() + 3 * 60_000), maxBatches: 1 });
-  const reads = await readsOf(f);
-  expect(reads.run.transcript).toMatchObject({ outage: { n: 1 }, waitingForBrain: { code: "busy" } });
-  expect(reads.run.waitingMachineId).toBe(machineId);
-  expect(reads.handled).toEqual([{ status: "waiting_input", computer: "queued" }]);
-  expect(reads.line).toBe("queued_computer");
-});
-
-test("a refusal of the computer's own waits for that computer: never the provider's words, back when it is", async () => {
-  f = await setup();
-  const machineId = await computerAgent(f);
-  await f.db.update(schema.providerCredentials).set({ revokedAt: new Date() });
-  let ready = false;
-  const { brain } = scriptedComputerBrain(() => [
-    ready
-      ? { type: "done", text: "Pronto." }
-      : {
-          type: "error",
-          code: "unsupported",
-          message: "This computer can't run this Claude sign-in right now. Try again later.",
-          retryable: true,
-        },
-  ]);
-  const handlers = createJobHandlers({
-    ...f.jobDeps,
-    brains: { claude_code: () => brain },
-    machines: { status: async (id) => statusOf(id) },
+  // The hub stores the runner's access.changed and then calls its online hook (machines.test.ts covers that call).
+  execAllowed = true;
+  await storeMachineAccess({ db: f.db }, machineId, {
+    folders: [],
+    tools: { commands: true, claude: true, codex: false },
   });
-  await post(f, "@dev oi");
-  await lastAttempt(f);
+  await createMissionHooks({ db: f.db, pubsub: f.pubsub }).online?.(machineId);
   await drainOutbox(f.db, handlers);
-  const reads = await readsOf(f);
-  expect(reads.run.status).toBe("waiting_input");
-  expect(reads.run.waitingMachineId).toBe(machineId);
-  expect(reads.handled).toEqual([{ status: "waiting_input", computer: "away" }]);
-  expect(reads.line).toBe("waiting_computer");
-  expect(consultationWait(reads.run)).toBe("computer");
-  // A plain note in the computer's words: it names no computer, so no app shows the card that waits for one to come back.
-  const notes = (await timeline(f)).filter((m) => m.author.type === "agent");
-  expect(notes.map((m) => [m.body, m.meta.bodyCode, m.meta.bodyParams, m.meta.brainUnavailable])).toEqual([
-    [
-      "Claude Code can't answer right now. I'll answer when it's back.",
-      "brain_unavailable",
-      { brain: "Claude Code" },
-      { brain: "claude_code", code: "unsupported" },
-    ],
-  ]);
-
-  // Its runner reconnects with the sign-in ready: the run goes on there.
-  ready = true;
-  await resumeRunsWaitingForMachine(f.db, machineId);
-  await drainOutbox(f.db, handlers);
-  const after = await runById(f, reads.run.id);
-  expect(after?.status).toBe("done");
-  expect(after?.waitingMachineId).toBeNull();
+  const [done] = await f.db.select().from(schema.agentRuns);
+  expect(done?.status).toBe("done");
+  expect(seen).toHaveLength(1);
+  expect(f.provider.calls).toHaveLength(0);
 });

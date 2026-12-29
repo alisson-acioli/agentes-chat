@@ -1,8 +1,32 @@
 import { type CodeToken, codeLabel, formatJson, highlightCode, isJsonLang } from "@agenteschat/client/lib/code";
-import { Button, Dialog, DialogBody } from "@agenteschat/ui";
-import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { BoundedMap, Button, Dialog, DialogBody, matchesNow, PHONE_QUERY } from "@agenteschat/ui";
+import { type CSSProperties, type ReactNode, type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useGrowFrom } from "@/lib/grow";
+
+/**
+ * Blocks highlighted already, by language and text: a row drawn again (the conversation opened again, scrolled back
+ * to) shows its code without reading it all over again. Weighed by characters, not blocks: an editor's preview
+ * highlights its whole block again at every key, and each of those versions would stay.
+ */
+const HIGHLIGHTS = new BoundedMap<string, CodeToken[][]>(300_000, (key) => key.length);
+/**
+ * The browser lays out a block's lines, and a line's colored pieces, in time that grows with the square of how many
+ * they are: a list of 100,000 numbers, or a script kept on one line, would hold the page for a minute. Past these it is
+ * drawn as the plain text it is.
+ */
+const MAX_LINES = 10_000;
+const MAX_PIECES = 1_000;
+export function highlightedCode(text: string, lang: string) {
+  const key = `${lang}\n${text}`;
+  let lines = HIGHLIGHTS.get(key);
+  if (!lines) {
+    lines = highlightCode(text, lang);
+    if (lines.length > MAX_LINES || lines.some((line) => line.length > MAX_PIECES)) lines = [[{ kind: "plain", text }]];
+    HIGHLIGHTS.set(key, lines);
+  }
+  return lines;
+}
 
 /**
  * Fenced code in a message or document: the language on top, copy
@@ -18,24 +42,28 @@ export function CodeBlock({
   text,
   preview,
   action,
+  cardRef,
 }: {
   lang: string;
   text: string;
   preview?: ReactNode;
   action?: ReactNode;
+  cardRef?: RefObject<HTMLDivElement | null>;
 }) {
   const { t } = useTranslation();
   const formatted = useMemo(() => (isJsonLang(lang) ? formatJson(text) : null), [lang, text]);
   const [raw, setRaw] = useState(false);
   const pretty = formatted !== null && !raw;
   const shown = pretty ? formatted : text;
-  const lines = useMemo(() => highlightCode(shown, lang), [shown, lang]);
+  const lines = useMemo(() => highlightedCode(shown, lang), [shown, lang]);
   const label = codeLabel(lang) || t("common.code");
   const [open, setOpen] = useState(false);
-  const [wrap, setWrap] = useState(false);
+  // A phone shows a long line whole: the sheet is too narrow to scroll one sideways and read it.
+  const [wrap, setWrap] = useState(() => matchesNow(PHONE_QUERY));
   const [code, setCode] = useState(false);
   const drawing = code ? null : preview;
-  const card = useRef<HTMLDivElement>(null);
+  const ownCard = useRef<HTMLDivElement>(null);
+  const card = cardRef ?? ownCard;
   const remember = useGrowFrom(open, card, ".code-viewer");
   const expand = () => {
     remember();
@@ -84,7 +112,7 @@ export function CodeBlock({
         onOpenChange={setOpen}
         title={label}
         closeLabel={t("common.close")}
-        width={920}
+        size="lg"
         className="code-viewer"
         actions={
           <>
@@ -113,8 +141,11 @@ export function CodeBlock({
   );
 }
 
-/** `hang`: a wrapped line goes on under its own indent (`--hang`, its leading spaces), not at the block's edge. */
-function CodeLines({
+/**
+ * The highlighted lines of a block (`highlightCode`), numbered or not. `hang`: a wrapped line goes on under its own
+ * indent (`--hang`, its leading spaces), not at the block's edge.
+ */
+export function CodeLines({
   lines,
   numbered = false,
   hang = false,
@@ -145,8 +176,8 @@ function CodeLines({
   ));
 }
 
-/** Copy, then "Copiado" with a check for a moment. */
-function CopyCode({ text }: { text: string }) {
+/** Copy, then "Copied" with a check for a moment. A Markdown table's card (`TableCard`) copies its cells with it. */
+export function CopyCode({ text }: { text: string }) {
   const { t } = useTranslation();
   const [done, setDone] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);

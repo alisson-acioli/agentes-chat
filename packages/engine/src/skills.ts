@@ -1,22 +1,51 @@
 import type { BlobStoreResolver, PubSub } from "@agenteschat/adapters";
-import { and, asc, type Database, eq, gt, inArray, isNull, lte, or, type SQL, schema, sql } from "@agenteschat/db";
-import { SKILL_ASSET_BYTES, SKILL_TEXT_BYTES } from "@agenteschat/tokens/skills";
+import {
+  and,
+  asc,
+  type Database,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNull,
+  lte,
+  or,
+  type SQL,
+  schema,
+  sql,
+} from "@agenteschat/db";
+import { SKILL_ASSET_BYTES, SKILL_TEXT_BYTES, SKILL_ZIP_BYTES } from "@agenteschat/tokens/skills";
 import { getAgent } from "./agents";
+import { type ArtifactActor, fileBytesOf } from "./artifacts";
+import { editsAgent } from "./audience";
 import { recordAudit } from "./audit";
 import { mapInBatches } from "./batches";
 import { activeConnections, type ConnectorDeps } from "./connectors/connections";
-import { type ErrorParams, ForbiddenError, NotFoundError, TooManyError, ValidationError } from "./errors";
+import { teamGitHub } from "./connectors/own-github";
+import { publishDelivery } from "./delivery";
+import {
+  ConflictError,
+  type ErrorParams,
+  ForbiddenError,
+  NotFoundError,
+  TooManyError,
+  ValidationError,
+} from "./errors";
 import { publishAgentsChanged } from "./events";
 import { formatBytes } from "./format";
 import { connectionToken } from "./git/branches";
 import { appTokenForRepo, boundInstallations, type GitHubAppConfig, type GitHubHttp } from "./git/github-app";
 import { assertStorageRoom } from "./limits";
 import { assertPublicHttpsUrl, type ResolveHost } from "./net-guard";
-import { can, type Membership, requirePermission } from "./organizations";
+import { resolveNotifications } from "./notifications";
+import { can, getMembership, type Membership, requirePermission } from "./organizations";
+import { firstIn, productEvent } from "./product-events";
+import { deliverNoticeToRun } from "./run-resume";
+import { agentSkillUses, describedHashOf, queueSkillDescribe, weekUsesBySkill } from "./skill-library";
 import { vaultPersonOfRun } from "./vault/access";
 import { inflateZipEntry, listZip, type ZipListing } from "./zip";
 
-const { skills, skillFiles, agentSkills } = schema;
+const { skills, skillFiles, agentSkills, agentRuns, messages, notifications, users } = schema;
 
 export type SkillRow = typeof skills.$inferSelect;
 
@@ -25,7 +54,9 @@ export type SkillRow = typeof skills.$inferSelect;
  * other binary files it keeps, in folder order (past it the rest are only listed). `imageBytes`: the largest image
  * shown to a model (5 MB of base64, what the Claude API takes). The first two sized for the largest skills published
  * for other agents (design kits of about 1,600 files, 8 MB of text and scripts, 28 MB of images), with room to grow;
- * a version is held in memory whole while it installs, so they bound that too.
+ * a version is held in memory whole while it installs, so they bound that too. `bridgeReadBytes`: a page for a
+ * computer brain; Codex keeps 10,000 tokens of a tool's result, counted as 4 bytes each, and drops the middle of a
+ * longer one, so the page leaves room for the file list.
  */
 export const SKILL_LIMITS = {
   maxFiles: 3000,
@@ -34,6 +65,7 @@ export const SKILL_LIMITS = {
   imageBytes: 3_750_000,
   bodyChars: 200_000,
   fileReadChars: 40_000,
+  bridgeReadBytes: 30_000,
 };
 export const SKILL_NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
@@ -290,9 +322,24 @@ export interface SkillView {
    * Its last update from its link, or an agent's last change to it (`agentId`), while it can be undone (the skill is
    * still at the version it made).
    */
-  lastUpdate: { fromVersion: number; at: string; agentId: string | null; waited: boolean } | null;
+  lastUpdate: {
+    fromVersion: number;
+    at: string;
+    agentId: string | null;
+    waited: boolean;
+    /** A change a person asked for in words: who asked. */
+    byUserId: string | null;
+  } | null;
   /** "Agentes melhoram as skills sozinhos" set for this skill; null: the workspace's setting. */
   agentsImprove: boolean | null;
+  /** A name a person gave it (renaming it, or the draft of one taught in words); null: its own `name`. */
+  title: string | null;
+  /** When to use it, one line for people; null until written. */
+  summary: string | null;
+  /** One of the app's icons (`SKILL_ICONS`); null until written. */
+  icon: string | null;
+  /** A person named it: new versions keep the title. */
+  titleByPerson: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -361,9 +408,14 @@ const view = (s: SkillRow): SkillView => ({
           at: s.lastUpdate.at,
           agentId: s.lastUpdate.agentId ?? null,
           waited: !!s.lastUpdate.waited,
+          byUserId: s.lastUpdate.byUserId ?? null,
         }
       : null,
   agentsImprove: s.agentsImprove,
+  title: s.title,
+  summary: s.summary,
+  icon: s.icon,
+  titleByPerson: s.titleByPerson,
   createdAt: s.createdAt.toISOString(),
   updatedAt: s.updatedAt.toISOString(),
 });
@@ -378,6 +430,10 @@ export async function skillFilesOf(db: Database, s: SkillRow) {
   return rows.map((f) => ({ path: f.path, size: f.size, mime: f.mime, status: f.status as SkillFileStatus }));
 }
 
+/** A write prepared from a previous audience must not cross the move, even if it moves back. */
+export const sameSkillScope = (s: Pick<SkillRow, "id" | "orgId" | "scopeVersion">) =>
+  and(eq(skills.id, s.id), eq(skills.orgId, s.orgId), eq(skills.scopeVersion, s.scopeVersion));
+
 /** The agents' changes to its text, newest first (`SKILL_CHANGES_SHOWN`). */
 async function skillChanges(db: Database, s: SkillRow): Promise<SkillAgentChange[]> {
   const rows = await db
@@ -388,6 +444,7 @@ async function skillChanges(db: Database, s: SkillRow): Promise<SkillAgentChange
         eq(schema.agentActions.orgId, s.orgId),
         eq(schema.agentActions.kind, "skill.updated"),
         eq(schema.agentActions.targetId, s.id),
+        s.scopeChangedAt ? gt(schema.agentActions.createdAt, s.scopeChangedAt) : undefined,
       ),
     )
     .orderBy(sql`${schema.agentActions.createdAt} desc`)
@@ -590,6 +647,10 @@ export async function saveSkill(
   orgId: string,
   input: ParsedSkill & {
     source: "upload" | "url" | "manual";
+    /** An edit or fetch of an existing skill must still find it in the same library. */
+    expected?: Pick<SkillRow, "id" | "scopeVersion">;
+    /** A package adds new skills only, including where the old one is in the trash. */
+    createOnly?: boolean;
     sourceUrl?: string | null;
     sourceVia?: SkillVia | null;
     /** Its link was read folder by folder (`skills.sourceByFolder`). */
@@ -611,8 +672,12 @@ export async function saveSkill(
     .select()
     .from(skills)
     .where(and(eq(skills.orgId, orgId), eq(skills.slug, input.name), skillsOf(owner)));
+  if (input.expected && (existing?.id !== input.expected.id || existing.scopeVersion !== input.expected.scopeVersion))
+    throw new ConflictError("The skill changed meanwhile.", "skill.changed_meanwhile");
   let row: SkillRow;
   if (existing) {
+    if (input.createOnly)
+      throw new ConflictError("A skill already has this name", "agent_package.skill", { name: input.name });
     // Same name: a new version of that skill. A deleted one comes back with its agents' assignments, except from a link
     // (a pick of one too): it may hold anything under that name, so it comes back on for none of its old agents.
     const [updated] = await deps.db
@@ -637,9 +702,9 @@ export async function saveSkill(
         linkBase: null,
         updatedAt: new Date(),
       })
-      .where(eq(skills.id, existing.id))
+      .where(sameSkillScope(existing))
       .returning();
-    if (!updated) throw new Error("skill update returned nothing");
+    if (!updated) throw new ConflictError("The skill changed meanwhile.", "skill.changed_meanwhile");
     row = updated;
     if (existing.deletedAt && input.source === "url")
       await deps.db.update(agentSkills).set({ enabled: false }).where(eq(agentSkills.skillId, existing.id));
@@ -685,6 +750,7 @@ export async function saveSkill(
     }
   }
   await storeFiles(deps, row, row.version, files);
+  if (row.describedHash !== describedHashOf(row)) await queueSkillDescribe(deps.db, orgId, row.id);
   await recordAudit(deps.db, {
     orgId,
     actor: { type: "person", id: actorId },
@@ -699,29 +765,157 @@ export async function saveSkill(
       ...(owner ? { personal: true } : {}),
     },
   });
+  // Product analytics: a skill new to the workspace (not one updated or brought back).
+  if (!existing)
+    await productEvent(deps.db, {
+      orgId,
+      userId: actorId,
+      event: "skill_added",
+      props: { source: input.source, personal: owner !== null },
+      first: { event: "first_skill_added", is: firstIn.skill(orgId) },
+    });
   return skillDetail(deps.db, row);
 }
 
-/** Import from a zip of the skill folder (`SKILL.md` + files); `personal`: the actor's own skill. */
+/**
+ * The skill folders a .zip holds (`archiveSkills`), the Finder's `__MACOSX` copies and hidden files left out, each
+ * inflated when read; `single`: the whole .zip as one skill's folder, as a .zip of one skill always was read.
+ */
+function zipSkills(zip: Uint8Array) {
+  const entries = listZip(zip).filter((e) => !e.symlink);
+  const read = async (e: ZipListing) => inflateZipEntry(zip, e);
+  const files = new Map<string, ZipListing>();
+  for (const e of entries) {
+    const path = safePath(e.path);
+    if (!path.split("/").some((p) => (p.startsWith(".") && p !== ".") || p === "__MACOSX")) files.set(path, e);
+  }
+  const archive = archiveSkills(files, "", read, "That .zip");
+  if (archive.found.size > SKILL_SEARCH.max) {
+    throw new ValidationError(
+      `That .zip holds more than ${SKILL_SEARCH.max} skills. Send them in parts.`,
+      "skill.zip_too_many_skills",
+      { max: SKILL_SEARCH.max },
+    );
+  }
+  const skillAt = async (dir: string) => ({
+    ...(await repositorySkill(read, dir, archive.skillIn(dir).files)),
+    source: "upload" as const,
+  });
+  const single = async () => ({
+    ...(await repositorySkill(
+      read,
+      "",
+      entries.map((e) => [e.path, e]),
+    )),
+    source: "upload" as const,
+  });
+  return { ...archive, skillAt, single };
+}
+
+/**
+ * Import from a .zip: a skill's folder (`SKILL.md` + files) installs at once; a .zip holding several skills' folders
+ * answers with them to pick (`importPickedZipSkills`), nothing installed, as a GitHub link holding several does.
+ * `personal`: the actor's own skill.
+ */
+export async function importSkillsZip(
+  deps: SkillDeps,
+  actorId: string,
+  orgId: string,
+  zip: Uint8Array,
+  /** `fileId`: the Drive file the .zip is, which the card names. */
+  options: { list?: boolean; forAgentId?: string; personal?: boolean; fileId?: string } = {},
+): Promise<SkillDetail | SkillPick> {
+  await requirePermission(deps.db, actorId, orgId, options.personal ? "read" : "manage_agents");
+  const owner = options.personal ? actorId : null;
+  const skills = zipSkills(zip);
+  if (skills.found.size > 1 || (options.list && skills.found.size > 0)) return pickFrom(deps, orgId, owner, skills);
+  const skill = await saveSkill(deps, actorId, orgId, { ...(await skills.single()), owner });
+  await turnOnFor(deps, actorId, orgId, options, [skill], options.fileId);
+  return skill;
+}
+
+/** Import from a .zip of one skill's folder; one holding several is refused (`importSkillsZip` lists them). */
 export async function importSkillZip(
   deps: SkillDeps,
   actorId: string,
   orgId: string,
   zip: Uint8Array,
   options: { personal?: boolean } = {},
+): Promise<SkillDetail> {
+  const result = await importSkillsZip(deps, actorId, orgId, zip, options);
+  if ("choices" in result) throw new ValidationError("That .zip holds several skills: pick the ones to install");
+  return result;
+}
+
+/** Installs the skills picked among a .zip's (`paths`, as `importSkillZip` gave them). */
+export async function importPickedZipSkills(
+  deps: SkillDeps,
+  actorId: string,
+  orgId: string,
+  zip: Uint8Array,
+  paths: string[],
+  options: { forAgentId?: string; personal?: boolean; fileId?: string } = {},
 ) {
   await requirePermission(deps.db, actorId, orgId, options.personal ? "read" : "manage_agents");
-  const entries = listZip(zip).filter((e) => !e.symlink);
-  return saveSkill(deps, actorId, orgId, {
-    ...(await repositorySkill(
-      async (e) => inflateZipEntry(zip, e),
-      "",
-      entries.map((e) => [e.path, e]),
-    )),
-    source: "upload",
-    owner: options.personal ? actorId : null,
-  });
+  const installed = await installPicked(deps, actorId, orgId, zipSkills(zip), paths, options.personal ? actorId : null);
+  await turnOnFor(deps, actorId, orgId, options, installed, options.fileId);
+  return installed;
 }
+
+/**
+ * A .zip of skills sent in a conversation (a Drive file), as the installer reads it: what an agent's card
+ * (`offer_install_skill` with `file`) opens the install on, so the bytes never go through the app and back. Then as
+ * `importSkillsZip`, or `importPickedZipSkills` with `paths`.
+ */
+export async function importSkillsFromFile(
+  deps: SkillDeps,
+  actorId: string,
+  orgId: string,
+  fileId: string,
+  options: { paths?: string[]; list?: boolean; forAgentId?: string; personal?: boolean } = {},
+): Promise<SkillDetail | SkillPick | SkillDetail[]> {
+  await requirePermission(deps.db, actorId, orgId, options.personal ? "read" : "manage_agents");
+  const { bytes: zip } = await skillZipOfFile(deps, { type: "person", userId: actorId }, orgId, fileId);
+  const { paths, ...given } = options;
+  const rest = { ...given, fileId };
+  return paths
+    ? importPickedZipSkills(deps, actorId, orgId, zip, paths, rest)
+    : importSkillsZip(deps, actorId, orgId, zip, rest);
+}
+
+/**
+ * A Drive file as a skills .zip, as `actor` reads it, with the names its `SKILL.md` files give (the first
+ * `NAMED_IN_FILE`, those that read); refused when it isn't a .zip or is past the install's size.
+ */
+export async function skillZipOfFile(deps: SkillDeps, actor: ArtifactActor, orgId: string, fileId: string) {
+  const file = await fileBytesOf(deps, actor, orgId, fileId);
+  if (!/\.zip$/i.test(file.name) && file.contentType !== "application/zip") {
+    throw new ValidationError(`${file.name} isn't a .zip: only a .zip of a skill's folder installs from a file`);
+  }
+  if (file.bytes.byteLength > SKILL_ZIP_BYTES) {
+    throw new ValidationError(
+      `${file.name} is past the ${formatBytes(SKILL_ZIP_BYTES)} a skill's .zip may be`,
+      "skill.zip_too_big",
+      { maxMb: Math.floor(SKILL_ZIP_BYTES / 1024 / 1024) },
+    );
+  }
+  const found = listZip(file.bytes).filter(
+    (e) => !e.symlink && /(^|\/)SKILL\.md$/i.test(e.path) && !e.path.split("/").includes("__MACOSX"),
+  );
+  const names = new Set<string>();
+  for (const e of found.slice(0, NAMED_IN_FILE)) {
+    try {
+      const name = parseSkillMarkdown(new TextDecoder().decode(inflateZipEntry(file.bytes, e))).name;
+      if (name) names.add(name);
+    } catch {
+      // One that doesn't read is the install dialog's to say, as for a .zip picked there.
+    }
+  }
+  return { name: file.name, bytes: file.bytes, skillFiles: found.length, names: [...names] };
+}
+
+/** The skill names `skillZipOfFile` reads out of a .zip: what an install card checks it against. */
+const NAMED_IN_FILE = 20;
 
 const GITHUB_HOSTS = new Set(["github.com", "raw.githubusercontent.com", "api.github.com", "codeload.github.com"]);
 
@@ -891,8 +1085,13 @@ const ARCHIVE: GithubFetchOptions = {
   timeoutMs: 60_000,
 };
 
-/** How deep below a link a SKILL.md is looked for, and how many skills one link may hold. */
-const SKILL_SEARCH = { depth: 6, max: 100 };
+/**
+ * How deep below a link (or a .zip's root) a SKILL.md is looked for, and how many skills one may hold: far past any
+ * collection people publish, only so a small archive of thousands of one-line SKILL.md files can't make the server
+ * list (and look up) every one of them.
+ */
+export const SKILLS_PER_ARCHIVE = 1000;
+const SKILL_SEARCH = { depth: 6, max: SKILLS_PER_ARCHIVE };
 
 /** A path for a URL: each segment percent-encoded, the slashes kept. */
 export const encodePath = (path: string) => path.split("/").map(encodeURIComponent).join("/");
@@ -1204,7 +1403,7 @@ async function workspaceRepository<R>(
 ) {
   const repo = `${target.owner}/${target.repo}`;
   const github = deps.github;
-  const connection = github && (await activeConnections(deps.db, orgId)).find((c) => c.connector === "github");
+  const connection = github && teamGitHub(await activeConnections(deps.db, orgId));
   let state: GithubConnectionState = connection ? "ok" : "none";
   let unanswered = false;
   let tried = false;
@@ -1325,7 +1524,8 @@ async function repositorySkill<E extends { size: number }>(
 }
 
 /**
- * A skill a GitHub link holds, offered to pick when it holds several. `path`: its folder from the repository's root.
+ * A skill a GitHub link or a .zip holds, offered to pick when it holds several. `path`: its folder from the
+ * repository's (or the .zip's) root.
  * `replaces`: a skill of this name is installed (it becomes a new version of it, for every agent that has it) or was
  * removed (it comes back on for none of its old agents).
  */
@@ -1334,9 +1534,11 @@ export interface SkillChoice {
   name: string;
   description: string;
   replaces?: "installed" | "removed";
+  /** Another skill there has this name (different content): one of them may be picked. */
+  sameName?: true;
 }
 
-/** A skill a GitHub link holds that can't be installed, with the refusal: its code, English text and params. */
+/** A skill a GitHub link or a .zip holds that can't be installed, with the refusal: its code, English text and params. */
 export interface SkillSkipped {
   path: string;
   code: string;
@@ -1370,6 +1572,52 @@ async function linkRepository(
 }
 
 /**
+ * The skill folders among an archive's files (a repository's or a .zip's) at or below `folder`, each read when asked:
+ * `skillIn` its files within the skill limits, `about` its SKILL.md alone (refused as installing it would be for its
+ * limits or its text), `printOf` what tells copies apart. `holder` names the archive in refusals ("That link").
+ */
+function archiveSkills<E extends { size: number }>(
+  files: ReadonlyMap<string, E>,
+  folder: string,
+  read: (entry: E) => Promise<Uint8Array>,
+  holder: string,
+) {
+  const found = new Map(
+    [...skillFolders(files, folder)].map(([dir, skillMd]) => [dir, { skillMd, files: [] as [string, E][] }]),
+  );
+  // Every skill's files in one pass: no skill folder holds another.
+  for (const file of files) {
+    const dir = folderOf(found, parentOf(file[0]));
+    if (dir !== undefined) found.get(dir)?.files.push(file);
+  }
+  const skillIn = (dir: string) => {
+    const skill = found.get(dir);
+    if (!skill) throw new ValidationError(`${holder} holds no skill at ${dir}`);
+    assertSkillSize(skill.files.map(([path, entry]) => ({ path, size: entry.size })));
+    return skill;
+  };
+  const about = async (dir: string) => parseSkillMarkdown(new TextDecoder().decode(await read(skillIn(dir).skillMd)));
+  // Two folders with the same print (its SKILL.md and each file's path and size) hold the same skill.
+  const printOf = async (dir: string) => {
+    const skill = skillIn(dir);
+    const prefix = dir ? `${dir}/` : "";
+    const listed = skill.files.map(([path, entry]) => `${path.slice(prefix.length)}:${entry.size}`).sort();
+    const md = new TextDecoder().decode(await read(skill.skillMd));
+    return new Bun.CryptoHasher("sha256").update(`${md}\u0000${listed.join("\n")}`).digest("hex");
+  };
+  return { found, skillIn, about, printOf };
+}
+
+/** What an archive holds to pick from (`archiveSkills`), with what a skill there would be saved as. */
+interface PickableSkills {
+  found: ReadonlyMap<string, unknown>;
+  about: (dir: string) => Promise<ParsedSkill>;
+  printOf: (dir: string) => Promise<string>;
+  skillAt: (dir: string) => Promise<Omit<Parameters<typeof saveSkill>[3], "owner">>;
+  via?: SkillVia | null;
+}
+
+/**
  * What a GitHub link holds: the repository, how it was read, and the skill folders at or below the link (a file's:
  * its folder's).
  */
@@ -1383,36 +1631,19 @@ async function readGithubLink(
   const target = parseGithubUrl(url);
   const folder = target.kind === "file" ? parentOf(target.path) : target.path;
   const repository = await linkRepository(deps, orgId, target, folder, through, byFolder);
-  const folders = skillFolders(repository.files, folder);
   const repo = `${target.owner}/${target.repo}`;
-  if (folders.size === 0) {
+  const { found, skillIn, about, printOf } = archiveSkills(repository.files, folder, repository.read, "That link");
+  if (found.size === 0) {
     const where = folder ? `${repo}/${folder}` : repo;
     throw new ValidationError(`No SKILL.md in ${where} or the folders inside it`, "skill.no_skill_md", { path: where });
   }
-  if (folders.size > SKILL_SEARCH.max) {
+  if (found.size > SKILL_SEARCH.max) {
     throw new ValidationError(
       `That link holds more than ${SKILL_SEARCH.max} skills. Link one of its folders.`,
       "skill.too_many_skills",
       { max: SKILL_SEARCH.max },
     );
   }
-  type Entry = { size: number };
-  const found = new Map([...folders].map(([dir, skillMd]) => [dir, { skillMd, files: [] as [string, Entry][] }]));
-  // Every skill's files in one pass: no skill folder holds another.
-  for (const file of repository.files) {
-    const dir = folderOf(found, parentOf(file[0]));
-    if (dir !== undefined) found.get(dir)?.files.push(file);
-  }
-  /** The skill at `dir`, refused past the skill limits. */
-  const skillIn = (dir: string) => {
-    const skill = found.get(dir);
-    if (!skill) throw new ValidationError(`That link holds no skill at ${dir}`);
-    assertSkillSize(skill.files.map(([path, entry]) => ({ path, size: entry.size })));
-    return skill;
-  };
-  /** The skill at `dir` from its SKILL.md alone, refused as installing it would be for its limits or its text. */
-  const about = async (dir: string) =>
-    parseSkillMarkdown(new TextDecoder().decode(await repository.read(skillIn(dir).skillMd)));
   /** The skill at `dir`, ready to save: from the link itself when it points at the skill, else from its folder. */
   const skillAt = async (dir: string) => {
     const skill = await repositorySkill(repository.read, dir, skillIn(dir).files);
@@ -1428,12 +1659,12 @@ async function readGithubLink(
       sourceByFolder: repository.byFolder,
     };
   };
-  return { found, about, skillAt, via: repository.via };
+  return { found, about, printOf, skillAt, via: repository.via };
 }
 
 /**
- * A GitHub link holding several skills: those that can be installed, to pick, and those that can't, with why. `via`:
- * which of the workspace's GitHub connections read it, when the repository needed one.
+ * A GitHub link or a .zip holding several skills: those that can be installed, to pick, and those that can't, with
+ * why. `via`: which of the workspace's GitHub connections read a link, when the repository needed one.
  */
 export interface SkillPick {
   choices: SkillChoice[];
@@ -1462,6 +1693,7 @@ export async function importSkillFromUrl(
   options: {
     list?: boolean;
     through?: SkillVia | null;
+    expected?: Pick<SkillRow, "id" | "scopeVersion">;
     byFolder?: boolean;
     forAgentId?: string;
     personal?: boolean;
@@ -1472,14 +1704,47 @@ export async function importSkillFromUrl(
   const link = await readGithubLink(githubFor(deps, membership), orgId, url, options.through, options.byFolder);
   const [only, ...more] = link.found.keys();
   if (!options.list && only !== undefined && more.length === 0) {
-    const skill = await saveSkill(deps, actorId, orgId, { ...(await link.skillAt(only)), owner });
-    await turnOnFor(deps, actorId, orgId, options.forAgentId, [skill.id]);
+    const skill = await saveSkill(deps, actorId, orgId, {
+      ...(await link.skillAt(only)),
+      owner,
+      expected: options.expected,
+    });
+    await turnOnFor(deps, actorId, orgId, options, [skill], url);
     return skill;
   }
+  return pickFrom(deps, orgId, owner, link);
+}
+
+/**
+ * The skills an archive holds, to pick: each once (a copy in a deeper folder left out), those that can't be installed
+ * apart with why, two of one name marked, and which would replace an installed or removed skill.
+ */
+async function pickFrom(
+  deps: SkillDeps,
+  orgId: string,
+  owner: string | null,
+  link: PickableSkills,
+): Promise<SkillPick> {
   const choices: SkillChoice[] = [];
   const skipped: SkillSkipped[] = [];
   let refused: unknown;
+  // A repository may hold the same skill twice (a plugin's folder with a copy of its skills): it is offered once, from
+  // the folder nearest the repository's root, so "All" never picks two skills of one name.
+  const depth = (path: string) => (path ? path.split("/").length : 0);
+  const nearestFirst = [...link.found.keys()].sort((a, b) => depth(a) - depth(b) || (a < b ? -1 : 1));
+  const prints = new Set<string>();
+  const copies = new Set<string>();
+  for (const path of nearestFirst) {
+    try {
+      const print = await link.printOf(path);
+      if (prints.has(print)) copies.add(path);
+      prints.add(print);
+    } catch (err) {
+      if (!(err instanceof ValidationError)) throw err;
+    }
+  }
   for (const path of link.found.keys()) {
+    if (copies.has(path)) continue;
     try {
       const { name, description } = await link.about(path);
       choices.push({ path, name, description });
@@ -1490,6 +1755,10 @@ export async function importSkillFromUrl(
     }
   }
   if (choices.length === 0) throw refused;
+  // Two different skills of one name: each shows its folder, and only one of them may be picked.
+  const named = new Map<string, number>();
+  for (const c of choices) named.set(c.name, (named.get(c.name) ?? 0) + 1);
+  for (const c of choices) if ((named.get(c.name) ?? 0) > 1) c.sameName = true;
   const same = await deps.db
     .select({ slug: skills.slug, deletedAt: skills.deletedAt })
     .from(skills)
@@ -1515,24 +1784,102 @@ export async function importSkillFromUrl(
  * the installer may change its skills, as on its page. Not for an agent archived or gone: the install still stands,
  * and an agent asks for them on its own settings card.
  */
-async function turnOnFor(deps: SkillDeps, actorId: string, orgId: string, agentId: string | undefined, ids: string[]) {
-  if (!agentId || ids.length === 0) return;
+async function turnOnFor(
+  deps: SkillDeps,
+  actorId: string,
+  orgId: string,
+  { forAgentId: agentId, personal }: { forAgentId?: string; personal?: boolean },
+  installed: { id: string; name: string }[],
+  /** The link, or the .zip's file id, the card names. */
+  from?: string,
+) {
+  if (installed.length === 0) return;
+  if (from) await settleInstallCards(deps, orgId, from, personal ? actorId : null).catch(() => {});
+  if (!agentId) return;
   const agent = await getAgent(deps.db, orgId, agentId);
   if (!agent || agent.archivedAt) return;
+  let on = true;
   try {
     await setAgentSkills(
       deps.db,
       actorId,
       orgId,
       agentId,
-      ids.map((skillId) => ({ skillId, enabled: true })),
+      installed.map((k) => ({ skillId: k.id, enabled: true })),
     );
   } catch (error) {
-    if (error instanceof ForbiddenError) return;
-    throw error;
+    if (!(error instanceof ForbiddenError)) throw error;
+    on = false;
   }
   // An open agent page saves its whole list: it reads the new one first.
-  await publishAgentsChanged(deps.pubsub, orgId);
+  if (on) await publishAgentsChanged(deps.pubsub, orgId);
+  if (from) await tellOfferer(deps, actorId, orgId, agentId, installed, on, from).catch(() => {});
+}
+
+/**
+ * The install cards that name `from` are answered: their inbox rows leave, wherever it was installed from. Installed as
+ * someone's own skill (`personOnly`), it answers the cards they asked for and their own rows, nobody else's.
+ */
+async function settleInstallCards(deps: SkillDeps, orgId: string, from: string, personOnly: string | null) {
+  const card = sql`${messages.meta}->'actionCard'`;
+  const open = await deps.db
+    .select({ id: notifications.id })
+    .from(notifications)
+    .innerJoin(
+      messages,
+      and(eq(messages.orgId, notifications.orgId), sql`${messages.id} = (${notifications.source}->>'messageId')::uuid`),
+    )
+    .where(
+      and(
+        eq(notifications.orgId, orgId),
+        eq(notifications.kind, "change_request"),
+        isNull(notifications.doneAt),
+        sql`${notifications.source}->>'action' = 'install_skill'`,
+        sql`coalesce(${card}->'params'->>'file', ${card}->'params'->>'url') = ${from}`,
+        personOnly ? or(eq(notifications.userId, personOnly), sql`${card}->>'forUserId' = ${personOnly}`) : undefined,
+      ),
+    );
+  await resolveNotifications(deps, orgId, { ids: open.map((n) => n.id) });
+}
+
+/** The agent whose install card named `from` hears it was installed, in the run that posted the card. */
+async function tellOfferer(
+  deps: SkillDeps,
+  actorId: string,
+  orgId: string,
+  agentId: string,
+  installed: { name: string }[],
+  on: boolean,
+  from: string,
+) {
+  const params = sql`${messages.meta}->'actionCard'->'params'`;
+  const [card] = await deps.db
+    .select({ id: messages.id, run: agentRuns })
+    .from(messages)
+    .innerJoin(agentRuns, and(eq(agentRuns.orgId, messages.orgId), eq(agentRuns.id, messages.agentRunId)))
+    .where(
+      and(
+        eq(messages.orgId, orgId),
+        eq(messages.authorAgentId, agentId),
+        isNull(messages.deletedAt),
+        sql`${messages.meta}->'actionCard'->>'kind' = 'install_skill'`,
+        sql`coalesce(${params}->>'file', ${params}->>'url') = ${from}`,
+      ),
+    )
+    .orderBy(desc(messages.createdAt))
+    .limit(1);
+  if (!card) return;
+  const [person] = await deps.db.select({ name: users.name }).from(users).where(eq(users.id, actorId));
+  const names = installed.map((k) => k.name).join(", ");
+  const delivered = await deps.db.transaction((tx) =>
+    deliverNoticeToRun(tx, card.run, {
+      kind: "proposal_result",
+      from: "Your card to install a skill",
+      text: `${person?.name ?? "A person"} installed it: ${names}. ${on ? "On for you now." : "Not on for you: they may not change your skills."}`,
+      refs: { messageId: card.id, runId: card.run.id },
+    }),
+  );
+  await publishDelivery(deps.pubsub, delivered);
 }
 
 /** Installs the skills picked among a link's choices (`paths`, as `importSkillFromUrl` gave them). */
@@ -1546,7 +1893,24 @@ export async function importPickedSkills(
 ) {
   const membership = await requirePermission(deps.db, actorId, orgId, options.personal ? "read" : "manage_agents");
   const link = await readGithubLink(githubFor(deps, membership), orgId, url);
-  /** A refusal names the skill's folder. */
+  const installed = await installPicked(deps, actorId, orgId, link, paths, options.personal ? actorId : null);
+  await turnOnFor(deps, actorId, orgId, options, installed, url);
+  return installed;
+}
+
+/**
+ * Installs the skills picked among an archive's (`paths`), each refusal naming its folder. Every pick's limits and text
+ * are checked before any is saved, by the SKILL.md alone: its files are inflated one skill at a time, since a small
+ * archive can declare the most a skill keeps for each of the many it may hold.
+ */
+async function installPicked(
+  deps: SkillDeps,
+  actorId: string,
+  orgId: string,
+  link: PickableSkills,
+  paths: string[],
+  owner: string | null,
+) {
   const named = async <T>(dir: string, read: () => Promise<T>) => {
     try {
       return await read();
@@ -1556,31 +1920,20 @@ export async function importPickedSkills(
     }
   };
   const dirs = [...new Set(paths)];
-  // Every pick's limits and text are checked before any is saved, by the SKILL.md alone: its files are inflated one
-  // skill at a time, since a small archive can declare the most a skill keeps for each of the 100 it may hold.
   const names: string[] = [];
   for (const dir of dirs) {
-    if (!link.found.has(dir)) throw new ValidationError(`That link holds no skill at ${dir}`);
+    if (!link.found.has(dir)) throw new ValidationError(`There is no skill at ${dir}`);
     names.push((await named(dir, () => link.about(dir))).name);
   }
   const twin = names.find((name, i) => names.indexOf(name) !== i);
-  if (twin) throw new ValidationError(`Two of the skills picked are named ${twin}. Pick one of them.`);
+  if (twin)
+    throw new ValidationError(`Two of the skills picked are named ${twin}. Pick one of them.`, "skill.picked_twice", {
+      name: twin,
+    });
   const installed: SkillDetail[] = [];
   for (const dir of dirs) {
-    installed.push(
-      await saveSkill(deps, actorId, orgId, {
-        ...(await named(dir, () => link.skillAt(dir))),
-        owner: options.personal ? actorId : null,
-      }),
-    );
+    installed.push(await saveSkill(deps, actorId, orgId, { ...(await named(dir, () => link.skillAt(dir))), owner }));
   }
-  await turnOnFor(
-    deps,
-    actorId,
-    orgId,
-    options.forAgentId,
-    installed.map((k) => k.id),
-  );
   return installed;
 }
 
@@ -1638,6 +1991,7 @@ export async function reimportSkill(deps: SkillDeps, actorId: string, orgId: str
   const through = s.sourceVia as SkillVia | null;
   const again = await importSkillFromUrl(deps, actorId, orgId, s.sourceUrl, {
     through,
+    expected: s,
     byFolder: s.sourceByFolder,
     personal: s.ownerUserId !== null,
   });
@@ -1653,7 +2007,11 @@ export async function reimportSkill(deps: SkillDeps, actorId: string, orgId: str
  */
 export async function listSkills(db: Database, actorId: string, orgId: string, options: { others?: boolean } = {}) {
   const membership = await requirePermission(db, actorId, orgId, "read");
-  const others = options.others === true && can(membership, "manage_agents");
+  return skillsWithCounts(db, actorId, orgId, options.others === true && can(membership, "manage_agents"));
+}
+
+/** `listSkills`' rows once its caller checked who may see everyone else's personal skills (`others`). */
+async function skillsWithCounts(db: Database, actorId: string, orgId: string, others: boolean) {
   const rows = await db
     .select()
     .from(skills)
@@ -1665,22 +2023,36 @@ export async function listSkills(db: Database, actorId: string, orgId: string, o
       ),
     )
     .orderBy(asc(skills.name));
-  const counts = await db
-    .select({ skillId: agentSkills.skillId, n: sql<number>`count(*)::int` })
+  const on = await db
+    .select({ skillId: agentSkills.skillId, agentId: agentSkills.agentId })
     .from(agentSkills)
     .innerJoin(schema.agents, eq(schema.agents.id, agentSkills.agentId))
-    .where(and(eq(agentSkills.orgId, orgId), eq(agentSkills.enabled, true), isNull(schema.agents.archivedAt)))
-    .groupBy(agentSkills.skillId);
-  const byId = new Map(counts.map((c) => [c.skillId, Number(c.n)]));
-  /** How many active agents have each skill on. */
-  return rows.map((r) => ({ ...othersView(r, actorId), agentsCount: byId.get(r.id) ?? 0 }));
+    .where(
+      and(
+        eq(agentSkills.orgId, orgId),
+        eq(agentSkills.enabled, true),
+        isNull(schema.agents.archivedAt),
+        isNull(schema.agents.deletedAt),
+      ),
+    )
+    .orderBy(asc(schema.agents.name));
+  const byId = new Map<string, string[]>();
+  for (const o of on) byId.set(o.skillId, [...(byId.get(o.skillId) ?? []), o.agentId]);
+  const week = await weekUsesBySkill(db, orgId);
+  // Which active agents have each skill on, and how often agents loaded it in the last week.
+  return rows.map((r) => ({
+    ...othersView(r, actorId),
+    agentsCount: byId.get(r.id)?.length ?? 0,
+    agentIds: byId.get(r.id) ?? [],
+    weekUses: week.get(r.id)?.uses ?? 0,
+  }));
 }
 
 /** A skill as `actorId` may see it: someone else's personal skill shows its name and person only, never its text. */
 function othersView(s: SkillRow, actorId: string): SkillView {
   const v = view(s);
   if (!s.ownerUserId || s.ownerUserId === actorId) return v;
-  return { ...v, description: "", sourceUrl: null, sourceVia: null, metadata: {}, pendingUpdate: null };
+  return { ...v, description: "", summary: null, sourceUrl: null, sourceVia: null, metadata: {}, pendingUpdate: null };
 }
 
 export async function getSkill(db: Database, actorId: string, orgId: string, id: string): Promise<SkillDetail> {
@@ -1701,10 +2073,11 @@ export async function updateSkill(
     await deps.db
       .update(skills)
       .set({ defaultForNewAgents: input.defaultForNewAgents, updatedAt: new Date() })
-      .where(eq(skills.id, s.id));
+      .where(sameSkillScope(s));
     return getSkill(deps.db, actorId, orgId, id);
   }
   return saveSkill(deps, actorId, orgId, {
+    expected: s,
     name: s.name,
     description: input.description ?? s.description,
     body: input.body ?? s.body,
@@ -1720,7 +2093,7 @@ export async function deleteSkill(db: Database, actorId: string, orgId: string, 
   const s = await skillFor(db, actorId, orgId, id, "remove");
   // Soft delete: agents stop seeing it at once. Their assignments come back when it is restored or saved again under
   // its name, except by an install from a link (`saveSkill`).
-  await db.update(skills).set({ deletedAt: new Date() }).where(eq(skills.id, s.id));
+  await db.update(skills).set({ deletedAt: new Date() }).where(sameSkillScope(s));
   await recordAudit(db, {
     orgId,
     actor: { type: "person", id: actorId },
@@ -1746,15 +2119,16 @@ export async function writeSkillVersion(
   text: { body: string; description?: string; metadata?: Record<string, unknown> },
   filesOf = s.version,
 ): Promise<SkillRow> {
+  if (filesOf < s.scopeVersion) throw new NotFoundError("Skill version not found");
   const [row] = await db
     .update(skills)
     .set({ ...text, version: sql`${skills.version} + 1`, updatedAt: new Date() })
-    .where(eq(skills.id, s.id))
+    .where(sameSkillScope(s))
     .returning();
   if (!row) throw new NotFoundError("Skill not found");
   await db.execute(sql`insert into skill_files (org_id, skill_id, version, path, size, mime, status, storage_config_id, blob_key)
     select org_id, skill_id, ${row.version}, path, size, mime, status, storage_config_id, blob_key
-    from skill_files where skill_id = ${s.id}::uuid and version = ${filesOf}`);
+    from skill_files where org_id = ${s.orgId}::uuid and skill_id = ${s.id}::uuid and version = ${filesOf}`);
   return row;
 }
 
@@ -1848,7 +2222,7 @@ export async function setSkillAgentsImprove(
   on: boolean | null,
 ) {
   const s = await skillFor(db, actorId, orgId, id, "change");
-  const [row] = await db.update(skills).set({ agentsImprove: on }).where(eq(skills.id, s.id)).returning();
+  const [row] = await db.update(skills).set({ agentsImprove: on }).where(sameSkillScope(s)).returning();
   await recordAudit(db, {
     orgId,
     actor: { type: "person", id: actorId },
@@ -1859,12 +2233,16 @@ export async function setSkillAgentsImprove(
   return skillDetail(db, row ?? s);
 }
 
-/** Who may lock or undo an agent-made skill: who manages agents, or the owner of the agent that made it. */
+/**
+ * Who may lock or undo an agent-made skill: who manages the team's skills (`manage_agents`), or who edits the agent
+ * that made it (`editsAgent`: its owner, who manages it, its "Quem pode editar", ADR 0085 addendum of 2026-11-17).
+ */
 async function mayChangeAgentSkill(db: Database, actorId: string, orgId: string, ownerAgentId: string | null) {
   const membership = await requirePermission(db, actorId, orgId, "read");
   if (can(membership, "manage_agents")) return true;
   if (!ownerAgentId) return false;
-  return (await getAgent(db, orgId, ownerAgentId))?.ownerUserId === actorId;
+  const agent = await getAgent(db, orgId, ownerAgentId);
+  return !!agent && editsAgent(agent, actorId, membership);
 }
 
 export async function requireAgentSkillChange(db: Database, actorId: string, orgId: string, s: SkillRow) {
@@ -1883,7 +2261,7 @@ export async function requireAgentSkillChange(db: Database, actorId: string, org
 export async function setSkillLocked(db: Database, actorId: string, orgId: string, id: string, locked: boolean) {
   const s = await loadSkill(db, orgId, id);
   await requireAgentSkillChange(db, actorId, orgId, s);
-  await db.update(skills).set({ locked, updatedAt: new Date() }).where(eq(skills.id, s.id));
+  await db.update(skills).set({ locked, updatedAt: new Date() }).where(sameSkillScope(s));
   await recordAudit(db, {
     orgId,
     actor: { type: "person", id: actorId },
@@ -1908,7 +2286,7 @@ export async function restoreSkill(db: Database, actorId: string, orgId: string,
   const [s] = await db
     .update(skills)
     .set({ deletedAt: null, lastUsedAt: new Date(), updatedAt: new Date() })
-    .where(and(eq(skills.id, id), eq(skills.orgId, orgId)))
+    .where(sameSkillScope(found))
     .returning();
   if (!s) throw new NotFoundError("Skill not found");
   await recordAudit(db, {
@@ -1941,6 +2319,7 @@ export async function agentMadeSkills(db: Database, actorId: string, orgId: stri
     ? await db
         .selectDistinctOn([schema.agentActions.targetId], {
           targetId: schema.agentActions.targetId,
+          createdAt: schema.agentActions.createdAt,
           before: schema.agentActions.before,
           after: schema.agentActions.after,
         })
@@ -1963,6 +2342,7 @@ export async function agentMadeSkills(db: Database, actorId: string, orgId: stri
       .filter((c) => {
         const row = rows.find((r) => r.id === c.targetId);
         return (
+          (!row?.scopeChangedAt || c.createdAt > row.scopeChangedAt) &&
           typeof (c.before as { body?: unknown } | null)?.body === "string" &&
           (c.after as { body?: unknown } | null)?.body === row?.body
         );
@@ -1980,25 +2360,41 @@ export async function agentMadeSkills(db: Database, actorId: string, orgId: stri
 
 /**
  * The skills the actor sees with whether this agent has each one on, and someone else's personal skill while it is on
- * for this agent (name and person only), so who manages agents can turn it off.
+ * for this agent (name and person only), so who edits the agent (`editsAgent`) can turn it off.
  */
 export async function agentSkillList(db: Database, actorId: string, orgId: string, agentId: string) {
-  await requirePermission(db, actorId, orgId, "read");
-  if (!(await getAgent(db, orgId, agentId))) throw new NotFoundError("Agent not found");
+  const membership = await requirePermission(db, actorId, orgId, "read");
+  const agent = await getAgent(db, orgId, agentId);
+  if (!agent) throw new NotFoundError("Agent not found");
   const [all, mine] = await Promise.all([
-    listSkills(db, actorId, orgId, { others: true }),
+    skillsWithCounts(db, actorId, orgId, editsAgent(agent, actorId, membership)),
     db
       .select()
       .from(agentSkills)
       .where(and(eq(agentSkills.orgId, orgId), eq(agentSkills.agentId, agentId))),
   ]);
   const on = new Map(mine.map((m) => [m.skillId, m.enabled]));
+  const used = await agentSkillUses(db, orgId, agentId);
   return all
-    .map((s) => ({ ...s, enabled: on.get(s.id) ?? false }))
+    .map((s) => ({
+      ...s,
+      enabled: on.get(s.id) ?? false,
+      agentWeekUses: used.get(s.id)?.week ?? 0,
+      agentLastUsedAt: used.get(s.id)?.lastAt ?? null,
+    }))
     .filter((s) => !s.ownerUserId || s.ownerUserId === actorId || s.enabled);
 }
 
-/** Turns skills on or off for an agent (admins or its owner). */
+/**
+ * How many skills one save turns on or off for an agent, on its page and through the settings tools alike: room for
+ * every skill of a large plugin at once, so nobody splits one request in batches.
+ */
+export const AGENT_SKILLS_PER_SAVE = 500;
+
+/**
+ * Turns skills on or off for an agent: who edits it (`editsAgent`: its owner, who manages it, its "Quem pode editar",
+ * ADR 0085 addendum of 2026-11-17).
+ */
 export async function setAgentSkills(
   db: Database,
   actorId: string,
@@ -2009,8 +2405,8 @@ export async function setAgentSkills(
   const membership = await requirePermission(db, actorId, orgId, "read");
   const agent = await getAgent(db, orgId, agentId);
   if (!agent) throw new NotFoundError("Agent not found");
-  if (!can(membership, "manage_agents") && agent.ownerUserId !== actorId) {
-    throw new ForbiddenError("Only an admin or the agent's owner can change its skills");
+  if (!editsAgent(agent, actorId, membership)) {
+    throw new ForbiddenError("Only who can edit the agent changes the agent's skills");
   }
   const ids = [...new Set(input.map((i) => i.skillId))];
   if (ids.length > 0) {
@@ -2116,6 +2512,47 @@ export async function agentSkillByName(
 }
 
 /**
+ * A skill of the workspace by name that `personId` may change on its page (`maySkill`): the team's, else their own
+ * personal one. What an agent reads and changes for a person who manages skills, though it isn't on for that agent.
+ */
+export async function skillPersonMayChange(db: Database, orgId: string, name: string, personId: string) {
+  const membership = await getMembership(db, personId, orgId);
+  if (!membership) return null;
+  const rows = await db
+    .select()
+    .from(skills)
+    .where(
+      and(
+        eq(skills.orgId, orgId),
+        eq(skills.slug, name.trim().toLowerCase()),
+        isNull(skills.deletedAt),
+        or(isNull(skills.ownerUserId), eq(skills.ownerUserId, personId)),
+      ),
+    )
+    .orderBy(sql`${skills.ownerUserId} is not null`);
+  return rows.find((s) => maySkill(s, personId, membership, "change")) ?? null;
+}
+
+/** The active agents that have this skill on, by handle. */
+export async function skillHolders(db: Database, orgId: string, skillId: string) {
+  const rows = await db
+    .select({ handle: schema.agents.handle })
+    .from(agentSkills)
+    .innerJoin(schema.agents, eq(schema.agents.id, agentSkills.agentId))
+    .where(
+      and(
+        eq(agentSkills.orgId, orgId),
+        eq(agentSkills.skillId, skillId),
+        eq(agentSkills.enabled, true),
+        isNull(schema.agents.archivedAt),
+        isNull(schema.agents.deletedAt),
+      ),
+    )
+    .orderBy(asc(schema.agents.handle));
+  return rows.map((r) => r.handle);
+}
+
+/**
  * Why a listed file wasn't kept, from the version's files: past the binaries a skill keeps (with those kept, it
  * doesn't fit), or installed before binaries were kept (it would fit now).
  */
@@ -2134,10 +2571,18 @@ export function notKeptReason(
 
 /** A kept file of the skill's version with its bytes: `text` when the model reads it as text. */
 export async function skillFile(deps: SkillDeps, s: SkillRow, path: string, version = s.version) {
+  if (version < s.scopeVersion || version > s.version) throw new NotFoundError("Skill version not found");
   const [f] = await deps.db
     .select()
     .from(skillFiles)
-    .where(and(eq(skillFiles.skillId, s.id), eq(skillFiles.version, version), eq(skillFiles.path, path)));
+    .where(
+      and(
+        eq(skillFiles.orgId, s.orgId),
+        eq(skillFiles.skillId, s.id),
+        eq(skillFiles.version, version),
+        eq(skillFiles.path, path),
+      ),
+    );
   if (!f) throw new NotFoundError(`No file ${path} in this skill`);
   if (f.status === "script") {
     throw new NotFoundError(`${path} is a script: it is never shown, only run on your computer with run_skill_script`);
