@@ -1,17 +1,28 @@
-import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
-import { MACHINE_PROTOCOL_VERSION, type ServerFrame } from "@agenteschat/adapters/machine-protocol";
+import {
+  MACHINE_PROTOCOL_VERSION,
+  type RunnerReportParts,
+  type ServerFrame,
+} from "@agenteschat/adapters/machine-protocol";
 import { CONTROL_PROTOCOL_VERSION, type ControlEvent, type ControlOut } from "@agenteschat/adapters/runner-control";
+import { BrowserManager } from "../../runner/browser";
+import { windowsCodexSandbox } from "../../runner/codex-windows";
 import { configPath, readStoredConfig, type StoredConfig, writeConfig } from "../../runner/config";
 import type { Dial, Socket, SocketHandlers } from "../../runner/connection";
 import { EXIT_LOCKED, type RunControlOptions, runControl } from "../../runner/control";
-import { DEFAULT_LIMITS, RunnerDaemon } from "../../runner/daemon";
+import { brainLimitsFor, DEFAULT_LIMITS, RunnerDaemon, sizedTaskLimit } from "../../runner/daemon";
+import { egressProxyChromeArgs, egressProxyEnv, setEgressProxy } from "../../runner/egress-relay";
 import { RUNNER_VERSION } from "../../runner/errors";
-import { ORG_LOGO_MAX_BYTES, orgLogoPath } from "../../runner/org-logo";
+import type { MachineDevice } from "../../runner/model";
+import { logoDataUrl, ORG_LOGO_MAX_BYTES, orgLogoPath } from "../../runner/org-logo";
 import type { FetchFn } from "../../runner/pairing";
-import { askStandby, standbyAcked } from "../../runner/standby";
+import { PhoneManager } from "../../runner/phones";
+import { askStandby, standbyAcked, standbyAnswer } from "../../runner/standby";
+import { Terminals } from "../../runner/terminal";
 import { removeDirs, tempDir, waitFor } from "./helpers";
 
 const dirs: string[] = [];
@@ -118,6 +129,7 @@ function control(
       // Never this computer's own phones or tools.
       phones: false,
       toolchains: () => undefined,
+      device: async () => ({ model: "" }),
       ...daemon,
     },
   });
@@ -155,6 +167,14 @@ function control(
 const sharedGrant = () => ({ path: expect.stringMatching(/[\\/]shared$/), agents: ["*"] });
 
 const stored = (home: string) => JSON.parse(readFileSync(configPath(home), "utf8")) as Record<string, unknown>;
+
+test("the name the server gives this computer is the one its app shows, and kept", async () => {
+  const { home } = pairedHome({ name: "Rui-MacBook-Pro.local" });
+  const c = control(home);
+  await c.connect();
+  await waitFor(() => stored(home).name === "box");
+  expect(await c.data({ type: "status" })).toMatchObject({ machine: { id: "m1", name: "box" } });
+});
 
 test("checking again publishes the upgraded Codex version on the same connection", async () => {
   const { home } = pairedHome();
@@ -261,8 +281,15 @@ test("paired: status and hello carry pause and access; pause/resume persist, go 
     exec: false,
     paused: { paused: false },
     access: { folders: [sharedGrant()], tools: { claude: false, codex: false, commands: false } },
-    // Protocol 22: how big this computer is.
-    size: { cpus: expect.any(Number), memoryGb: expect.any(Number), diskGb: expect.any(Number) },
+    // Protocol 22: how big this computer is; `TASK_LIMIT_PROTOCOL`: the tasks it runs at once.
+    size: {
+      cpus: expect.any(Number),
+      memoryGb: expect.any(Number),
+      diskGb: expect.any(Number),
+      maxTasks: DEFAULT_LIMITS.maxConcurrentTasks,
+      // The system and its version ("macOS 26.1"), for the computer's page.
+      system: expect.any(String),
+    },
   });
   await waitFor(() => c.events("status").some((e) => e.kind === "status" && e.status.connection === "online"));
   s.frame({ type: "agents", agents: [{ id: AGENT.id, handle: "dev", name: "Dev", look: { color: "amber" } }] });
@@ -287,6 +314,19 @@ test("paired: status and hello carry pause and access; pause/resume persist, go 
   s.frame({ type: "request", id: "q1", op: "list", path: "", depth: 1, agent: AGENT });
   await waitFor(() => s.sent.some((f) => f.id === "q1"));
   expect(s.sent.find((f) => f.id === "q1")).toMatchObject({ ok: false, error: { code: "paused" } });
+
+  // Its task limit from the apps, paused or not: stored, and said back to the server.
+  s.frame({ type: "request", id: "l1", op: "limits.set", maxTasks: 1 });
+  await waitFor(() => s.sent.some((f) => f.id === "l1"));
+  expect(s.sent.find((f) => f.id === "l1")).toMatchObject({ ok: true, data: { maxTasks: 1 } });
+  expect(stored(home).maxConcurrentTasks).toBe(1);
+  expect(s.of("runner.state").at(-1)).toMatchObject({ type: "runner.state", maxTasks: 1 });
+  s.frame({ type: "request", id: "l2", op: "limits.set", maxTasks: 21 });
+  await waitFor(() => s.sent.some((f) => f.id === "l2"));
+  expect(s.sent.find((f) => f.id === "l2")).toMatchObject({ ok: false, error: { code: "bad_request" } });
+  // Changed on the computer (its app): the server hears it too.
+  await c.data({ type: "config.set", patch: { maxConcurrentTasks: 2 } });
+  expect(s.of("runner.state").at(-1)).toMatchObject({ type: "runner.state", maxTasks: 2 });
 
   expect(await c.data({ type: "resume" })).toEqual({ paused: { paused: false } });
   expect(stored(home).paused).toBeUndefined();
@@ -339,6 +379,41 @@ test("hello never waits on the CLIs' looks; what a look finds later reaches the 
   });
 });
 
+test("a Windows computer: hello says its build, and the server hears what holds Codex there where Codex may run", async () => {
+  const windowsRunner = async (codex: boolean, version: string) => {
+    const { home } = pairedHome({ access: { folders: [], tools: { claude: false, codex, commands: false } } });
+    const asked: string[] = [];
+    const c = control(home, {
+      executors: () => ({ codex: { version } }),
+      windows: {
+        build: "10.0.19045",
+        // No MXC there; Codex's own sandbox runs a command.
+        chooseCodexSandbox: (v) => {
+          asked.push(v);
+          const check = async (sandbox: string) => sandbox === "unelevated";
+          return windowsCodexSandbox({ runnerHome: home, version: v, check, wait: true });
+        },
+      },
+    });
+    const s = await c.connect();
+    // Codex as the server last heard it: `hello`, then each `executors.changed`.
+    const told = () =>
+      ([...s.of("hello"), ...s.of("executors.changed")].at(-1)?.executors as Record<string, unknown> | undefined)
+        ?.codex;
+    return { s, asked, told };
+  };
+  const on = await windowsRunner(true, "codex-cli 0.172.0-on");
+  expect(on.s.of("hello")[0]).toMatchObject({ windowsBuild: "10.0.19045" });
+  await waitFor(() => JSON.stringify(on.told()).includes("unelevated"));
+  expect(on.told()).toEqual({ version: "codex-cli 0.172.0-on", sandbox: "unelevated" });
+  expect(on.asked).toEqual(["codex-cli 0.172.0-on"]);
+  // Codex switched off there: its sandbox isn't checked, and nothing is said of it.
+  const off = await windowsRunner(false, "codex-cli 0.172.0-off");
+  expect(off.s.of("hello")[0]).toMatchObject({ windowsBuild: "10.0.19045" });
+  expect(off.told()).toEqual({ version: "codex-cli 0.172.0-off" });
+  expect(off.asked).toEqual([]);
+});
+
 test("Grok Build's models are the ones a signed-in account listed, not the computer's own signed-out list", async () => {
   const { home } = pairedHome();
   const grok = { version: "grok 1.0.70 (3736acbc8658) [stable]", models: [{ id: "grok-4.6" }] };
@@ -352,6 +427,24 @@ test("Grok Build's models are the ones a signed-in account listed, not the compu
   const c = control(home, { executors: undefined, executorRun });
   const s = await c.connect();
   expect(s.of("hello")[0]?.executors).toEqual({ grok: { ...grok, models: [{ id: "grok-4.7" }, { id: "grok-4.6" }] } });
+});
+
+test("Antigravity's models are the ones its signed-in accounts listed: the computer's own `agy models` lists none", async () => {
+  const { home } = pairedHome();
+  // Signed out, the computer's own look finds the CLI and no models.
+  const antigravity = { version: "agy 1.5.12" };
+  writeFileSync(path.join(home, "executors.json"), JSON.stringify({ antigravity }));
+  const account = "0193eeee-0000-7000-8000-0000000000f1";
+  mkdirSync(path.join(home, "accounts", "antigravity", account), { recursive: true });
+  const listed = [
+    { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+    { id: "gemini-4-hydrogen-medium", label: "Gemini 4 Hydrogen (Medium)" },
+  ];
+  writeFileSync(path.join(home, "accounts", "agy-models.json"), JSON.stringify({ [account]: listed }));
+  const executorRun = () => new Promise<never>(() => {});
+  const c = control(home, { executors: undefined, executorRun });
+  const s = await c.connect();
+  expect(s.of("hello")[0]?.executors).toEqual({ antigravity: { ...antigravity, models: listed } });
 });
 
 test("a new install's hello leaves the CLIs out until the first look, then sends what it found", async () => {
@@ -409,8 +502,212 @@ test("a service with no app still looks for the CLIs on a new install, and tells
   await daemon.stop();
 });
 
-test("an operator's standby: the link drops and stays down with the rest running; resume dials at once", async () => {
+test("a borrowing computer's agents reach the server directly at its public address too, not just where it is paired", async () => {
+  const { home } = pairedHome({ server: "http://127.0.0.1:3000" });
+  const c = control(home);
+  await waitFor(() => c.sockets.length === 1);
+  const s = c.sockets[0] as FakeSocket;
+  s.handlers.onOpen();
+  await waitFor(() => s.of("hello").length === 1);
+  const welcome = { type: "welcome", machineId: "m1", name: "box", heartbeatMs: 25_000, egressProxy: true } as const;
+  s.frame({ ...welcome, publicHost: "chat.tailnet.example" });
+  try {
+    await waitFor(() => egressProxyEnv().HTTPS_PROXY !== undefined);
+    const env = egressProxyEnv();
+    expect(env.NO_PROXY?.split(",")).toContain("chat.tailnet.example");
+    expect(env.no_proxy).toBe(env.NO_PROXY as string);
+    expect(egressProxyChromeArgs().find((a) => a.startsWith("--proxy-bypass-list="))).toContain("chat.tailnet.example");
+    // That host alone: its neighbours still go through the proxy, which refuses private addresses.
+    expect(env.NO_PROXY?.split(",")).not.toContain(".tailnet.example");
+  } finally {
+    setEgressProxy(null);
+  }
+});
+
+test("a model read after the hello reaches the server on the same socket, once; the next hello carries it", async () => {
   const { home } = pairedHome();
+  const mini: MachineDevice = { model: "Mac mini", formFactor: "desktop" };
+  let land: (d: MachineDevice) => void = () => {};
+  const c = control(home, { device: () => new Promise((resolve) => (land = resolve)) });
+  const open = async (n: number) => {
+    await waitFor(() => c.sockets.length === n);
+    const s = c.sockets[n - 1] as FakeSocket;
+    s.handlers.onOpen();
+    await waitFor(() => s.of("hello").length === 1);
+    return s;
+  };
+  const welcome = { type: "welcome", machineId: "m1", name: "box", heartbeatMs: 25_000 } as const;
+  const told = (s: FakeSocket) => s.of("runner.state").filter((f) => f.device);
+
+  // It lands between the hello and the welcome: said with the welcome.
+  const first = await open(1);
+  expect(first.of("hello")[0]?.size).not.toHaveProperty("model");
+  land(mini);
+  await Bun.sleep(20);
+  expect(told(first)).toEqual([]);
+  first.frame(welcome);
+  await waitFor(() => told(first).length === 1);
+  expect(told(first)[0]).toEqual({ type: "runner.state", paused: { paused: false }, device: mini });
+
+  // A new link says it in its hello, and nothing after.
+  first.close();
+  const second = await open(2);
+  expect(second.of("hello")[0]?.size).toMatchObject(mini);
+  second.frame(welcome);
+  await Bun.sleep(50);
+  expect(told(second)).toEqual([]);
+  expect(c.sockets).toHaveLength(2);
+});
+
+test("a model that lands with the link up is said then; one that can't be read says nothing", async () => {
+  for (const [device, said] of [
+    [{ model: "ThinkPad X1 Carbon Gen 9", formFactor: "laptop" }, 1],
+    [{ model: "" }, 0],
+  ] as [MachineDevice, number][]) {
+    let land: (d: MachineDevice) => void = () => {};
+    const c = control(pairedHome().home, { device: () => new Promise((resolve) => (land = resolve)) });
+    await waitFor(() => c.sockets.length === 1);
+    const s = c.sockets[0] as FakeSocket;
+    s.handlers.onOpen();
+    await waitFor(() => s.of("hello").length === 1);
+    s.frame({ type: "welcome", machineId: "m1", name: "box", heartbeatMs: 25_000 });
+    await Bun.sleep(20);
+    land(device);
+    await Bun.sleep(50);
+    expect(s.of("runner.state").filter((f) => f.device)).toHaveLength(said);
+    expect(s.closed).toBe(false);
+  }
+});
+
+test("desktops installed while the runner runs: it connects again, the new hello says they're available and on", async () => {
+  const { home } = pairedHome();
+  const sockets: FakeSocket[] = [];
+  const daemon = new RunnerDaemon({
+    home,
+    mode: "start",
+    log: () => {},
+    print: () => {},
+    watch: false,
+    self: SELF,
+    caffeinate: false,
+    screensLookMs: 20,
+    installDesktops: () => true,
+    dial: (_url, handlers) => {
+      const s = new FakeSocket(handlers);
+      sockets.push(s);
+      return s;
+    },
+    fetch: async () => new Response(null, { status: 404 }),
+  });
+  daemon.desktops.info = () => ({ available: false, reason: "Install the agents' desktops", code: "desktop_install" });
+  let installs = 0;
+  daemon.desktops.installMissing = async () => {
+    installs++;
+  };
+  void daemon.runStart();
+  await waitFor(() => sockets.length === 1);
+  const first = sockets[0] as FakeSocket;
+  first.handlers.onOpen();
+  await waitFor(() => first.of("hello").length === 1);
+  first.frame({ type: "welcome", machineId: "m1", name: "box", heartbeatMs: 25_000 });
+  expect(first.of("hello")[0]).toMatchObject({ desktop: { available: false, code: "desktop_install" } });
+  // Nothing changed: the same socket stays.
+  await Bun.sleep(100);
+  expect(sockets).toHaveLength(1);
+  daemon.desktops.info = () => ({ available: true, width: 1280, height: 900 });
+  await waitFor(() => first.closed && sockets.length === 2, 3000);
+  const second = sockets[1] as FakeSocket;
+  second.handlers.onOpen();
+  await waitFor(() => second.of("hello").length === 1);
+  // Out of the box: the runner tried to install them itself, and the desktop switch, never chosen, came on.
+  expect(installs).toBeGreaterThan(0);
+  expect(second.of("hello")[0]).toMatchObject({ desktop: { available: true }, access: { tools: { desktop: true } } });
+  await daemon.stop();
+});
+
+test("a desktop switch the person turned off stays off: the runner neither installs the desktops nor turns it on", async () => {
+  const { home } = pairedHome({
+    access: { folders: [], tools: { claude: false, codex: false, commands: false, desktop: false } },
+  });
+  const sockets: FakeSocket[] = [];
+  const daemon = new RunnerDaemon({
+    home,
+    mode: "start",
+    log: () => {},
+    print: () => {},
+    watch: false,
+    self: SELF,
+    caffeinate: false,
+    installDesktops: () => true,
+    dial: (_url, handlers) => {
+      const s = new FakeSocket(handlers);
+      sockets.push(s);
+      return s;
+    },
+    fetch: async () => new Response(null, { status: 404 }),
+  });
+  let installs = 0;
+  daemon.desktops.installMissing = async () => {
+    installs++;
+  };
+  daemon.desktops.info = () => ({ available: true, width: 1280, height: 900 });
+  void daemon.runStart();
+  await waitFor(() => sockets.length === 1);
+  const first = sockets[0] as FakeSocket;
+  first.handlers.onOpen();
+  await waitFor(() => first.of("hello").length === 1);
+  expect(first.of("hello")[0]).toMatchObject({ access: { tools: { desktop: false } } });
+  expect(installs).toBe(0);
+  await daemon.stop();
+});
+
+test("a computer with no browser installs no desktops by itself, and still turns on the ones someone installs", async () => {
+  const { home } = pairedHome();
+  const sockets: FakeSocket[] = [];
+  const daemon = new RunnerDaemon({
+    home,
+    mode: "start",
+    log: () => {},
+    print: () => {},
+    watch: false,
+    self: SELF,
+    caffeinate: false,
+    screensLookMs: 20,
+    installDesktops: () => false,
+    dial: (_url, handlers) => {
+      const s = new FakeSocket(handlers);
+      sockets.push(s);
+      return s;
+    },
+    fetch: async () => new Response(null, { status: 404 }),
+  });
+  let installs = 0;
+  daemon.desktops.installMissing = async () => {
+    installs++;
+  };
+  daemon.desktops.info = () => ({ available: false, reason: "Install the agents' desktops", code: "desktop_install" });
+  void daemon.runStart();
+  await waitFor(() => sockets.length === 1);
+  const first = sockets[0] as FakeSocket;
+  first.handlers.onOpen();
+  await waitFor(() => first.of("hello").length === 1);
+  first.frame({ type: "welcome", machineId: "m1", name: "box", heartbeatMs: 25_000 });
+  await Bun.sleep(100);
+  expect(installs).toBe(0);
+  daemon.desktops.info = () => ({ available: true, width: 1280, height: 900 });
+  await waitFor(() => first.closed && sockets.length === 2, 3000);
+  const second = sockets[1] as FakeSocket;
+  second.handlers.onOpen();
+  await waitFor(() => second.of("hello").length === 1);
+  expect(second.of("hello")[0]).toMatchObject({ desktop: { available: true }, access: { tools: { desktop: true } } });
+  await daemon.stop();
+});
+
+test("an operator's standby: the link drops and stays down with the rest running; resume dials at once", async () => {
+  const { home } = pairedHome({
+    exec: true,
+    access: { folders: [], tools: { claude: false, codex: false, commands: true } },
+  });
   const sockets: FakeSocket[] = [];
   const daemon = new RunnerDaemon({
     home,
@@ -432,6 +729,16 @@ test("an operator's standby: the link drops and stays down with the rest running
   const s = sockets[0] as FakeSocket;
   s.handlers.onOpen();
   s.frame({ type: "welcome", machineId: "m1", name: "box", heartbeatMs: 25_000 });
+  // Not while a command runs that would outlive the link: a sleep after it would freeze it.
+  s.frame({ type: "request", id: "e1", op: "exec", command: "sleep 30", timeoutSeconds: 60, stream: false, hold: "k" });
+  const early = askStandby(home, 5);
+  await waitFor(() => standbyAcked(home, early.id), 3000);
+  expect(standbyAnswer(home, early.id)?.refused).toBe(
+    "An agent's command is running on this computer: no standby now.",
+  );
+  expect(s.closed).toBe(false);
+  s.frame({ type: "cancel", id: "e1" });
+  await waitFor(() => s.sent.some((f) => f.type === "result" && f.id === "e1"));
   const ask = askStandby(home, 5);
   await waitFor(() => s.closed && standbyAcked(home, ask.id), 3000);
   await Bun.sleep(1500);
@@ -547,6 +854,201 @@ test("jobs and the activity log: each request is a job while it runs and a line 
   await waitFor(() => c.events("activity").some((e) => e.kind === "activity" && e.entry.result === "refused"));
 });
 
+test("the status says what quitting would cut besides the jobs: an agent between two steps, a terminal, a program being installed", async () => {
+  const { home } = pairedHome();
+  let ahead = 0;
+  let installed: () => void = () => {};
+  const c = control(home, {
+    now: () => Date.now() + ahead,
+    cliInstall: { fetch: () => new Promise<void>((done) => (installed = done)) },
+    phones: { env: { PATH: "" }, platform: "linux", home, dirs: [], adbServer: async () => null },
+  });
+  const s = await c.connect();
+  const live = async () => (await c.data<{ live?: true }>({ type: "status" })).live;
+  expect(await live()).toBeUndefined();
+  // Its model runs elsewhere: nothing goes on here while it thinks of the next step.
+  s.frame({ type: "request", id: "l1", op: "list", path: ".", depth: 1, agent: AGENT });
+  await waitFor(() => s.sent.some((f) => f.id === "l1"));
+  expect((await c.data<{ jobs: unknown[] }>({ type: "jobs" })).jobs).toEqual([]);
+  expect(await live()).toBe(true);
+  ahead = 3 * 60_000;
+  expect(await live()).toBeUndefined();
+  await c.data({ type: "cli.install", action: "start", tool: "codex" });
+  expect(await live()).toBe(true);
+  installed();
+  for (let i = 0; i < 100 && (await live()); i++) await Bun.sleep(5);
+  expect(await live()).toBeUndefined();
+  for (const spy of [
+    () => spyOn(Terminals.prototype, "count").mockReturnValue(1),
+    () => spyOn(PhoneManager.prototype, "buildingHelper").mockReturnValue(true),
+    () => spyOn(BrowserManager.prototype, "installingChrome").mockReturnValue(true),
+  ]) {
+    const going = spy();
+    expect(await live()).toBe(true);
+    going.mockRestore();
+    expect(await live()).toBeUndefined();
+  }
+});
+
+test.skipIf(process.platform === "win32")("agents' work goes behind the person's own programs", async () => {
+  const { home } = pairedHome({
+    exec: true,
+    access: { folders: [], tools: { claude: false, codex: false, commands: true } },
+  });
+  const c = control(home);
+  const s = await c.connect();
+  // A process the command starts, once it runs.
+  const command = "sleep 0.2; ps -o nice= -p $$; sh -c 'ps -o nice= -p $$'";
+  s.frame({ type: "request", id: "x1", op: "exec", command, timeoutSeconds: 10, stream: false, agent: AGENT });
+  await waitFor(() => s.sent.some((f) => f.id === "x1"));
+  const { data } = s.sent.find((f) => f.id === "x1") as { data: { stdout: string } };
+  expect(data.stdout.split("\n").filter(Boolean).map(Number)).toEqual([10, 10]);
+  // The runner itself, which keeps the link to the server, stays where it was.
+  expect(os.getPriority()).toBeLessThan(10);
+});
+
+test("run_code's own script stays out of the activity, and its command reads as its language and first line", async () => {
+  const { home } = pairedHome();
+  const c = control(home);
+  const s = await c.connect();
+  const script = { path: ".agentes/run-1.sh", base64: Buffer.from("ls -la").toString("base64") };
+  s.frame({ type: "request", id: "w1", op: "write", ...script, internal: true, agent: AGENT });
+  await waitFor(() => s.sent.some((f) => f.id === "w1"));
+  s.frame({
+    type: "request",
+    id: "x1",
+    op: "exec",
+    command: "bash .agentes/run-1.sh",
+    label: "bash: ls -la",
+    timeoutSeconds: 10,
+    stream: false,
+    agent: AGENT,
+  });
+  await waitFor(() => c.events("activity").length >= 1);
+  const all = await c.data<{ entries: { summary: string; command?: string }[] }>({ type: "activity" });
+  // Commands are off on a new pairing: the one line is the refused command, by its label.
+  expect(all.entries.map((e) => [e.summary.split(" (refused")[0], e.command])).toEqual([
+    ["bash: ls -la", "bash: ls -la"],
+  ]);
+  expect(c.events("job.started").map((e) => e.kind === "job.started" && e.job.id)).toEqual(["x1"]);
+});
+
+test("the desktop also shows Accessibility waits for its local server's host runner", async () => {
+  const { home } = pairedHome({ managedBy: "host" });
+  const fail = 'console.log(JSON.stringify({ok:false,error:{code:"PERM_DENIED",message:"denied"}}))';
+  const c = control(home, { platform: "darwin", appCommand: [process.execPath, "-e", fail, "--"] });
+  const s = await c.connect();
+  s.frame({ type: "request", id: "a1", op: "apps.run", agent: AGENT, command: "snapshot", args: ["--app", "Finder"] });
+  await waitFor(() => s.sent.some((f) => f.id === "a1"));
+  expect(s.sent.find((f) => f.id === "a1")).toMatchObject({ data: { ok: false, error: { code: "PERM_DENIED" } } });
+  const wait = { permission: "accessibility", agentId: AGENT.id, trigger: "agent-desktop snapshot" };
+  expect(await c.data({ type: "status" })).toMatchObject({ permissions: [wait] });
+  expect(s.of("permissions.changed")).toMatchObject([{ permissions: [wait] }]);
+  expect(await c.data({ type: "permission.clear", permission: "accessibility" })).toEqual({ cleared: true });
+  expect(s.of("permissions.changed").at(-1)).toMatchObject({ permissions: [], allowed: ["accessibility"] });
+});
+
+test("a command macOS refused: the reply names the permission, the app and the server hear the wait until it's allowed", async () => {
+  const { home } = pairedHome({
+    exec: true,
+    access: { folders: [], tools: { claude: false, codex: false, commands: true } },
+  });
+  const c = control(home, { platform: "darwin" });
+  const s = await c.connect();
+  expect(s.of("hello")[0]).toMatchObject({ permissions: [] });
+  const command = "echo 'rm: /Applications/X.app: Operation not permitted' >&2; exit 1";
+  s.frame({ type: "request", id: "x1", op: "exec", command, timeoutSeconds: 10, stream: false, agent: AGENT });
+  await waitFor(() => s.of("permissions.changed").length === 1);
+  expect(s.sent.find((f) => f.id === "x1")).toMatchObject({
+    ok: true,
+    data: { exitCode: 1, permission: "app_management" },
+  });
+  const wait = { permission: "app_management", trigger: command, agentId: AGENT.id, since: expect.any(String) };
+  expect(s.of("permissions.changed")[0]).toEqual({ type: "permissions.changed", permissions: [wait] });
+  expect((await c.data<{ permissions: unknown[] }>({ type: "status" })).permissions).toEqual([wait]);
+  // Asked again while it waits: still one wait, nothing told again.
+  s.frame({ type: "request", id: "x2", op: "exec", command, timeoutSeconds: 10, stream: false, agent: AGENT });
+  // Its wait is looked at after the reply, with its activity line: done once that line is there.
+  await waitFor(() => c.events("activity").length >= 2);
+  expect(s.of("permissions.changed")).toHaveLength(1);
+  // The person allowed it in the app's dialog.
+  expect(await c.data({ type: "permission.clear", permission: "app_management" })).toEqual({ cleared: true });
+  await waitFor(() => s.of("permissions.changed").length === 2);
+  expect(s.of("permissions.changed")[1]).toEqual({
+    type: "permissions.changed",
+    permissions: [],
+    allowed: ["app_management"],
+  });
+  expect((await c.request({ type: "permission.clear", permission: "bogus" })).ok).toBe(false);
+});
+
+test("Screen Recording off: the command's screencapture refuses without macOS's prompt, the wait outlives a restart and ends once it is on", async () => {
+  const { home } = pairedHome({
+    exec: true,
+    access: { folders: [], tools: { claude: false, codex: false, commands: true } },
+  });
+  let on = false;
+  const screen = { platform: "darwin", screenAllowed: async () => on, permissionReadEveryMs: 20 };
+  const c = control(home, screen);
+  const s = await c.connect();
+  // A script that goes on after the screenshot and ends well.
+  const command = "screencapture -x shot.png; echo done";
+  s.frame({ type: "request", id: "x1", op: "exec", command, timeoutSeconds: 10, stream: false, agent: AGENT });
+  await waitFor(() => s.of("permissions.changed").length === 1);
+  const reply = s.sent.find((f) => f.id === "x1") as { data: { exitCode: number; stderr: string; permission: string } };
+  expect(reply.data).toMatchObject({ exitCode: 0, permission: "screen" });
+  expect(reply.data.stderr).toContain("could not create image from display");
+  const wait = { permission: "screen", trigger: command, agentId: AGENT.id, since: expect.any(String) };
+  expect(s.of("permissions.changed")[0]).toEqual({ type: "permissions.changed", permissions: [wait] });
+  c.input.end();
+  await c.done;
+
+  // macOS quit and reopened the app: the new runner still knows who waited, and tells the server it is allowed.
+  const again = control(home, screen);
+  const s2 = await again.connect();
+  expect(s2.of("hello")[0]).toMatchObject({ permissions: [wait] });
+  on = true;
+  await waitFor(() => s2.of("permissions.changed").length === 1);
+  expect(s2.of("permissions.changed")[0]).toEqual({
+    type: "permissions.changed",
+    permissions: [],
+    allowed: ["screen"],
+  });
+});
+
+test("Screen Recording on: a capture that fails for another reason starts no wait", async () => {
+  const { home } = pairedHome({
+    exec: true,
+    access: { folders: [], tools: { claude: false, codex: false, commands: true } },
+  });
+  const c = control(home, { platform: "darwin", screenAllowed: async () => true, permissionReadEveryMs: 20 });
+  const s = await c.connect();
+  const command = "echo 'screencapture: could not create image from display' >&2; exit 1";
+  s.frame({ type: "request", id: "x1", op: "exec", command, timeoutSeconds: 10, stream: false, agent: AGENT });
+  await waitFor(() => s.sent.some((f) => f.id === "x1"));
+  const reply = s.sent.find((f) => f.id === "x1") as { data: { exitCode: number; permission?: string } };
+  expect(reply.data.exitCode).toBe(1);
+  expect(reply.data.permission).toBeUndefined();
+  expect(s.of("permissions.changed")).toEqual([]);
+});
+
+test("a command macOS refused under a runner from the terminal: no app there to ask, so no wait", async () => {
+  const { home } = pairedHome({
+    exec: true,
+    managedBy: undefined,
+    access: { folders: [], tools: { claude: false, codex: false, commands: true } },
+  });
+  const c = control(home, { platform: "darwin" });
+  const s = await c.connect();
+  const command = "echo 'rm: /Applications/X.app: Operation not permitted' >&2; exit 1";
+  s.frame({ type: "request", id: "x1", op: "exec", command, timeoutSeconds: 10, stream: false, agent: AGENT });
+  await waitFor(() => s.sent.some((f) => f.id === "x1"));
+  const reply = s.sent.find((f) => f.id === "x1") as { data: Record<string, unknown> };
+  expect(reply.data.exitCode).toBe(1);
+  expect(reply.data.permission).toBeUndefined();
+  expect(s.of("permissions.changed")).toHaveLength(0);
+});
+
 test("access requests: pending until the person answers on the machine; the answer reaches the server", async () => {
   const { home } = pairedHome();
   const folder = tempDir("proj-");
@@ -641,6 +1143,130 @@ test("access requests: pending until the person answers on the machine; the answ
   expect(lines.some((l) => l.includes(`agentes-runner folders allow ${other} --agent dev`))).toBe(true);
 });
 
+test("a Mac without the app asks in a window: one at a time, the answer is the person's, no answer stays pending", async () => {
+  const { home } = pairedHome();
+  const [first, second, third, target, links] = ["one-", "two-", "three-", "real-", "links-"].map((n) =>
+    tempDir(n),
+  ) as [string, string, string, string, string];
+  dirs.push(first, second, third, target, links);
+  const link = path.join(links, "link");
+  symlinkSync(target, link);
+  const shown: { path: string; answer: (a: "granted" | "denied" | null) => void; signal: AbortSignal }[] = [];
+  const c = control(home, {
+    askFolder: (q, signal) => new Promise((answer) => shown.push({ path: q.path, answer, signal })),
+  });
+  const s = await c.connect();
+  s.frame({ type: "agents", agents: [AGENT] });
+  const ask = (n: number, p: string) =>
+    s.frame({
+      type: "request",
+      id: `a${n}`,
+      op: "access.request",
+      requestId: `req-0000000${n}`,
+      path: p,
+      reason: "",
+      agent: AGENT,
+    });
+  const decided = () => s.of("access.decided").map((d) => [d.requestId, d.decision]);
+  const folders = () => ((stored(home).access as { folders: { path: string }[] })?.folders ?? []).map((f) => f.path);
+
+  ask(1, first);
+  ask(2, second);
+  ask(3, second);
+  await waitFor(() => c.events("access.requested").length === 3);
+  expect(shown.map((w) => w.path)).toEqual([realpathSync(first)]);
+  shown[0]?.answer("granted");
+  await waitFor(() => shown.length === 2);
+  expect(folders()).toEqual([realpathSync(first)]);
+
+  // One no answers the same request made again meanwhile.
+  shown[1]?.answer("denied");
+  await waitFor(() => decided().length === 3);
+  expect(decided()).toEqual([
+    ["req-00000001", "granted"],
+    ["req-00000002", "denied"],
+    ["req-00000003", "denied"],
+  ]);
+
+  // The window names the real folder, and a link moved while it is open is not allowed.
+  ask(4, link);
+  await waitFor(() => shown.length === 3);
+  expect(shown[2]?.path).toBe(realpathSync(target));
+  rmSync(link);
+  symlinkSync(second, link);
+  shown[2]?.answer("granted");
+  await Bun.sleep(20);
+  expect(folders()).toEqual([realpathSync(first)]);
+
+  // Closed without an answer: pending. Answered with the command: its window goes.
+  ask(5, third);
+  await waitFor(() => shown.length === 4);
+  await c.data({ type: "access.answer", requestId: "req-00000005", decision: "granted", scope: "agent" });
+  expect(shown[3]?.signal.aborted).toBe(true);
+  shown[3]?.answer(null);
+  expect(decided()).toHaveLength(4);
+});
+
+test("a folder window nobody answered: once for the same request made twice, and again after the runner restarts", async () => {
+  const { home } = pairedHome();
+  const folder = tempDir("wait-");
+  dirs.push(folder);
+  const before: ((a: null) => void)[] = [];
+  const c = control(home, { askFolder: () => new Promise((answer) => before.push(answer)) });
+  const s = await c.connect();
+  s.frame({ type: "agents", agents: [AGENT] });
+  for (const n of [1, 2])
+    s.frame({
+      type: "request",
+      id: `a${n}`,
+      op: "access.request",
+      requestId: `req-0000000${n}`,
+      path: folder,
+      reason: "",
+      agent: AGENT,
+    });
+  await waitFor(() => c.events("access.requested").length === 2);
+  before[0]?.(null);
+  await Bun.sleep(20);
+  expect(before).toHaveLength(1);
+  expect(s.of("access.decided")).toEqual([]);
+  await c.data({ type: "shutdown" });
+
+  let after = 0;
+  const next = control(home, { askFolder: async () => (++after ? "granted" : null) });
+  const s2 = await next.connect();
+  await waitFor(() => s2.of("access.decided").length === 2);
+  expect(after).toBe(1);
+  expect(s2.of("access.decided").map((d) => d.decision)).toEqual(["granted", "granted"]);
+});
+
+test("a folder past the cap can't be allowed from a request: it says why and the request stays pending", async () => {
+  const full = Array.from({ length: 100 }, (_, i) => ({ path: `/allowed/f-${i}`, agents: [AGENT.id] }));
+  const { home } = pairedHome({ access: { folders: full, tools: { claude: false, codex: false, commands: false } } });
+  const folder = tempDir("proj-");
+  dirs.push(folder);
+  const c = control(home);
+  const s = await c.connect();
+  s.frame({ type: "agents", agents: [AGENT] });
+  s.frame({
+    type: "request",
+    id: "a1",
+    op: "access.request",
+    requestId: "req-00000001",
+    path: folder,
+    reason: "run the tests",
+    agent: AGENT,
+  });
+  await waitFor(() => c.events("access.requested").length === 1);
+
+  expect(
+    await c.request({ type: "access.answer", requestId: "req-00000001", decision: "granted", scope: "all" }),
+  ).toMatchObject({ ok: false, error: { code: "bad_request", message: expect.stringContaining("100 folders") } });
+  const pending = await c.data<{ requests: { requestId: string }[] }>({ type: "access.pending" });
+  expect(pending.requests.map((r) => r.requestId)).toEqual(["req-00000001"]);
+  expect(s.of("access.decided")).toEqual([]);
+});
+
 test("a tool turned on from the apps: the switch is written, the server and the app are told, and Undo turns it off", async () => {
   const { home } = pairedHome();
   const lines: string[] = [];
@@ -675,6 +1301,75 @@ test("a tool turned on from the apps: the switch is written, the server and the 
   });
   await waitFor(() => s.sent.some((f) => f.id === "w3"));
   expect(s.sent.find((f) => f.id === "w3")).toMatchObject({ ok: false, error: { code: "bad_request" } });
+});
+
+test("a folder asked for from the apps: the app here is told who asks and for whom, nothing is allowed by it, and an agent's request is shown again", async () => {
+  const { home } = pairedHome();
+  const c = control(home);
+  const s = await c.connect();
+  s.frame({ type: "agents", agents: [AGENT] });
+  s.frame({
+    type: "request",
+    id: "p1",
+    op: "access.pick",
+    by: "u-bia",
+    byName: "Bia Rocha",
+    agentId: AGENT.id,
+    agentName: "Dev",
+  });
+  await waitFor(() => s.sent.some((f) => f.id === "p1"));
+  expect(s.sent.find((f) => f.id === "p1")).toMatchObject({ ok: true, data: { asked: true } });
+  expect(c.events("access.pick")).toEqual([
+    { kind: "access.pick", pick: { byName: "Bia Rocha", agentId: AGENT.id, agentName: "Dev", at: expect.any(String) } },
+  ]);
+  expect((stored(home).access as { folders: unknown[] }).folders).toEqual([]);
+
+  // A request that is gone says so; a pending one is shown again.
+  s.frame({
+    type: "request",
+    id: "p2",
+    op: "access.pick",
+    by: "u-bia",
+    byName: "Bia Rocha",
+    requestId: "req-00000009",
+  });
+  await waitFor(() => s.sent.some((f) => f.id === "p2"));
+  expect(s.sent.find((f) => f.id === "p2")).toMatchObject({ ok: false, error: { code: "not_found" } });
+  const folder = tempDir("proj-");
+  dirs.push(folder);
+  s.frame({
+    type: "request",
+    id: "a1",
+    op: "access.request",
+    requestId: "req-00000001",
+    path: folder,
+    reason: "tests",
+    agent: AGENT,
+  });
+  await waitFor(() => c.events("access.requested").length === 1);
+  s.frame({
+    type: "request",
+    id: "p3",
+    op: "access.pick",
+    by: "u-bia",
+    byName: "Bia Rocha",
+    requestId: "req-00000001",
+  });
+  await waitFor(() => s.sent.some((f) => f.id === "p3"));
+  expect(c.events("access.pick").at(-1)).toMatchObject({ pick: { requestId: "req-00000001" } });
+});
+
+test("a folder asked for from the apps on a runner the app doesn't run: refused with no_app, so the apps show the command", async () => {
+  const { home } = pairedHome({ managedBy: undefined });
+  const c = control(home);
+  const s = await c.connect();
+  s.frame({ type: "request", id: "p1", op: "access.pick", by: "u-bia", byName: "Bia Rocha" });
+  await waitFor(() => s.sent.some((f) => f.id === "p1"));
+  expect(s.sent.find((f) => f.id === "p1")).toMatchObject({
+    ok: false,
+    error: { code: "bad_request", message: expect.stringContaining("no_app") },
+  });
+  expect(c.events("access.pick")).toEqual([]);
 });
 
 test("folders, tools and settings from the app: system folders refused, everything lands in config.json", async () => {
@@ -718,11 +1413,12 @@ test("folders, tools and settings from the app: system folders refused, everythi
 
   expect(await c.data({ type: "config.get" })).toEqual({
     name: "box",
-    maxConcurrentTasks: 3,
+    maxConcurrentTasks: DEFAULT_LIMITS.maxConcurrentTasks,
     taskMaxSeconds: 14400,
     brainIdleMinutes: DEFAULT_LIMITS.brainIdleMinutes,
     brainMaxProcesses: DEFAULT_LIMITS.brainMaxProcesses,
     workspace: expect.any(String),
+    defaultMaxConcurrentTasks: DEFAULT_LIMITS.maxConcurrentTasks,
     managedBy: "desktop",
   });
   expect(await c.data({ type: "config.set", patch: { name: "Notebook", maxConcurrentTasks: 5 } })).toMatchObject({
@@ -738,6 +1434,56 @@ test("folders, tools and settings from the app: system folders refused, everythi
   const diag = await c.data<{ text: string }>({ type: "diagnostics" });
   expect(diag.text).toContain(`agentes runner ${RUNNER_VERSION}`);
   expect(diag.text).not.toContain(TOKEN);
+});
+
+test("the task limit is sized to the memory: one per 1.5 GiB past 4, at least 3, at most 20, whatever the CPUs", () => {
+  for (const cpus of [2, 4, 8]) {
+    const sizes = [4, 8, 12, 16, 32].map((memoryGb) => ({ cpus, memoryGb }));
+    expect(sizes.map(sizedTaskLimit)).toEqual([3, 3, 5, 8, 18]);
+  }
+  // A 12 GB computer reads a little less than 12 GiB.
+  expect(sizedTaskLimit({ memoryGb: 11.5 })).toBe(5);
+  expect(sizedTaskLimit({ memoryGb: 512 })).toBe(20);
+  // A container's limit, not the host's.
+  expect(sizedTaskLimit({ memoryGb: 256, limit: { cpus: 4, memoryGb: 8 } })).toBe(3);
+  expect(DEFAULT_LIMITS.maxConcurrentTasks).toBeGreaterThanOrEqual(3);
+});
+
+test("an idle Claude Code stays warm half an hour off Linux, an hour on it (memory pressure closes it sooner)", () => {
+  expect(brainLimitsFor("darwin")).toEqual({ brainIdleMinutes: 30, brainMaxProcesses: 1 });
+  expect(brainLimitsFor("win32")).toEqual({ brainIdleMinutes: 30, brainMaxProcesses: 1 });
+  expect(brainLimitsFor("linux")).toEqual({ brainIdleMinutes: 60, brainMaxProcesses: 8 });
+});
+
+test("report: facts and the end of the log, with no paths, names, addresses or token", async () => {
+  const { home } = pairedHome();
+  const logFile = path.join(home, "logs", "runner.log");
+  mkdirSync(path.dirname(logFile), { recursive: true });
+  writeFileSync(
+    logFile,
+    [
+      `started in ${home} for Acme`,
+      `connected to https://agentes.test/api/machines/connect as box with ${TOKEN}`,
+      "C:\\Users\\someone\\.agentes-runner\\runner.log from someone@example.com",
+    ].join("\n"),
+  );
+  const c = control(home, { logFile });
+  const parts = await c.data<RunnerReportParts>({ type: "report" });
+  expect(parts).toMatchObject({
+    runner: RUNNER_VERSION,
+    protocol: MACHINE_PROTOCOL_VERSION,
+    managedBy: "desktop",
+    compiled: true,
+    tools: { claude: false, codex: false, commands: false },
+  });
+  const text = JSON.stringify(parts);
+  for (const secret of [home, "Acme", "agentes.test", TOKEN, "someone"]) {
+    expect(text).not.toContain(secret);
+  }
+  expect(parts.logTail).toHaveLength(3);
+  expect(parts.logTail[0]).toContain("[computer]");
+  expect(parts.logTail[1]).toContain("https://[server]/…");
+  expect(parts.logTail[2]).toStartWith("~\\.agentes-runner");
 });
 
 test("device pairing from the app: code, confirmation, a desktop home with safe defaults; unpair forgets the token", async () => {
@@ -975,6 +1721,12 @@ test("an edit of config.json from a terminal reaches the app and the server", as
   expect((await c.data<{ access: { tools: { claude: boolean } } }>({ type: "status" })).access.tools.claude).toBe(true);
 }, 10_000);
 
+test("the org logo's data URL carries the server's light-ink mark from its ETag, as a logo's address does", () => {
+  const logo = { etag: '"a1.png"', contentType: "image/png", base64: "AA==" };
+  expect(logoDataUrl(logo)).toBe("data:image/png;base64,AA==");
+  expect(logoDataUrl({ ...logo, etag: '"a1.png#ink=light"' })).toBe("data:image/png;base64,AA==#ink=light");
+});
+
 test("the org logo: fetched after welcome, cached by ETag, a data URL for the app, gone on 404", async () => {
   const { home } = pairedHome();
   const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
@@ -1084,6 +1836,20 @@ test.if(process.platform !== "win32")(
     const listed = await c.data<{ accounts: { id: string }[] }>({ type: "accounts.list" });
     expect(listed.accounts.map((a) => a.id).sort()).toEqual([existing, begun.loginId].sort());
 
+    // Claude Code waits for the code Claude's page shows: the app hands it over the socket, unsealed.
+    const claude = await c.data<{ loginId: string; url: string }>({ type: "account.begin", kind: "claude_code" });
+    expect(await c.data({ type: "account.code", loginId: claude.loginId, code: "good-code" })).toEqual({ sent: true });
+    let claudeState = "waiting";
+    for (let i = 0; i < 100 && claudeState === "waiting"; i++) {
+      claudeState = (await c.data<{ state: string }>({ type: "account.status", loginId: claude.loginId })).state;
+      if (claudeState === "waiting") await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(claudeState).toBe("done");
+    expect(await c.request({ type: "account.code", loginId: "../x", code: "good-code" })).toMatchObject({
+      ok: false,
+      error: { code: "bad_request" },
+    });
+
     expect(await c.data({ type: "account.remove", kind: "codex", accountId: existing })).toEqual({ removed: true });
     expect(existsSync(dir)).toBe(false);
     expect(await c.request({ type: "account.begin", kind: "vim" })).toMatchObject({
@@ -1143,3 +1909,16 @@ test.if(process.platform !== "win32")(
   },
   20_000,
 );
+
+test("hello says the agentes.chat app runs this runner, and nothing when the terminal installed it", async () => {
+  for (const [over, app] of [
+    [{}, true],
+    [{ managedBy: undefined }, undefined],
+  ] as const) {
+    const c = control(pairedHome(over).home);
+    const s = await c.connect();
+    expect(s.of("hello")[0]?.app).toBe(app);
+    c.input.end();
+    expect(await c.done).toBe(0);
+  }
+});

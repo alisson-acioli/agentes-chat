@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { eq, schema } from "@agenteschat/db";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -9,18 +9,23 @@ import {
   connectionHeaders,
   connectionView,
   connectorGrantValidator,
+  createAgent,
   createApiKeyConnection,
   createConnectorToolSource,
+  createOrganization,
   createToolGateway,
   decideApproval,
   drainOutbox,
   ForbiddenError,
   fillTitle,
+  getAgentAccess,
+  isAllowed,
   listApprovals,
   listMessages,
   MisconfiguredError,
   postPersonMessage,
   revokeConnection,
+  setAgentAccess,
   setAgentScopes,
   startOAuth,
   TokenRefused,
@@ -495,6 +500,109 @@ describe("OAuth (state + PKCE)", () => {
     return { http, seen, setChallenge: (c: string) => (challenge = c) };
   }
 
+  test("a team sign-in's return still needs its person to manage connectors", async () => {
+    f = await setup();
+    const ana = await addMember(f.db, f.org.id, "admin", "ana");
+    const token = tokenEndpoint();
+    const deps = depsOf(f, {
+      http: token.http,
+      oauthApps: { linear: { clientId: "lin-client", clientSecret: "lin-secret" } },
+    });
+    const { authorizeUrl, state } = await startOAuth(deps, ana.id, f.org.id, "linear");
+    token.setChallenge(new URL(authorizeUrl).searchParams.get("code_challenge") ?? "");
+    await f.db.delete(schema.organizationMemberRoles).where(eq(schema.organizationMemberRoles.userId, ana.id));
+    await expect(completeOAuth(deps, { id: ana.id }, { state, code: "good-code" })).rejects.toBeInstanceOf(
+      ForbiddenError,
+    );
+  });
+
+  test("a first connection goes to the agents picked before it alone; connecting again keeps who has it", async () => {
+    f = await setup();
+    const agentOf = (orgId: string) =>
+      createAgent(
+        f.db,
+        f.owner.id,
+        orgId,
+        { name: "Bia", handle: "bia", instructions: "Review the brief.", role: "Editor" },
+        { model: f.agent.model },
+      );
+    const bia = await agentOf(f.org.id);
+    const { organization: other } = await createOrganization(f.db, f.owner.id, { name: "Other" });
+    const theirs = await agentOf(other.id);
+    const token = tokenEndpoint();
+    const deps = depsOf(f, { http: token.http });
+    const holders = async (connectionId: string) =>
+      (await f.db.select().from(schema.agentScopes).where(eq(schema.agentScopes.connectionId, connectionId))).map(
+        (s) => s.agentId,
+      );
+    const signIn = async (initialAgentIds: string[]) => {
+      const { authorizeUrl, state } = await startOAuth(deps, f.owner.id, f.org.id, "github", { initialAgentIds });
+      expect(authorizeUrl).not.toContain(bia.id);
+      token.setChallenge(new URL(authorizeUrl).searchParams.get("code_challenge") ?? "");
+      return (await completeOAuth(deps, { id: f.owner.id }, { state, code: "good-code" })).connection;
+    };
+    // Another workspace's agent gets nothing.
+    expect(await holders((await signIn([bia.id, theirs.id])).id)).toEqual([bia.id]);
+    expect(await holders((await signIn([f.agent.id])).id)).toEqual([bia.id]);
+    // With a key, for nobody yet.
+    const sentry = await createApiKeyConnection(deps, f.owner.id, f.org.id, {
+      connector: "sentry",
+      apiKey: "example-key",
+      initialAgentIds: [],
+    });
+    expect(await holders(sentry.id)).toEqual([]);
+  });
+
+  test("an agent that holds every tool is left out too: what it had is granted by name, a picked one keeps it whole", async () => {
+    f = await setup();
+    const deps = depsOf(f);
+    const connect = (connector: string, input: { personal?: boolean; initialAgentIds?: string[] }) =>
+      createApiKeyConnection(deps, f.owner.id, f.org.id, { connector, apiKey: "example-key", ...input });
+    const github = await connect("github", {});
+    const all = { all: true, connectors: {}, scopes: [], tools: { allow: [], deny: [] } };
+    await setAgentAccess(f.db, f.owner.id, f.org.id, f.agent.id, all);
+    const tree = () => getAgentAccess(f.db, f.owner.id, f.org.id, f.agent.id);
+    const before = await tree();
+
+    // Picked, or a connection "every tool" never covers: nothing about it changes.
+    const linear = await connect("linear", { initialAgentIds: [f.agent.id] });
+    await connect("sentry", { personal: true, initialAgentIds: [] });
+    expect((await tree()).all).toBe(true);
+
+    const sentry = await connect("sentry", { initialAgentIds: [] });
+    const after = await tree();
+    expect(after.all).toBe(false);
+    const branch = after.connectors.find((c) => c.connectionId === sentry.id);
+    expect([branch?.state, ...(branch?.scopes ?? []).flatMap((s) => s.tools.map((x) => x.state))]).toEqual(
+      expect.not.arrayContaining(["granted", "inherited"]),
+    );
+    const stateOf = (id: string) => after.connectors.find((c) => c.connectionId === id)?.state;
+    expect([stateOf(github.id), stateOf(linear.id)]).toEqual(["granted", "granted"]);
+    // The built-in tools it could use, and no more.
+    const usable = (t: typeof before) =>
+      t.builtins.flatMap((b) => b.tools.filter((x) => isAllowed(x.state)).map((x) => x.name));
+    expect(usable(after)).toEqual(usable(before));
+    const audited = await f.db
+      .select({ details: schema.auditLog.details })
+      .from(schema.auditLog)
+      .where(eq(schema.auditLog.action, "agent.access_changed"));
+    expect(audited.map((a) => a.details)).toContainEqual({ connectionId: sentry.id, label: "Sentry", level: "none" });
+  });
+
+  test("a sign-in started as personal ends as its person's own connection", async () => {
+    f = await setup();
+    const walter = await addMember(f.db, f.org.id, "member", "walter");
+    const token = tokenEndpoint();
+    const deps = depsOf(f, {
+      http: token.http,
+      oauthApps: { linear: { clientId: "lin-client", clientSecret: "lin-secret" } },
+    });
+    const { authorizeUrl, state } = await startOAuth(deps, walter.id, f.org.id, "linear", { personal: true });
+    token.setChallenge(new URL(authorizeUrl).searchParams.get("code_challenge") ?? "");
+    const { connection } = await completeOAuth(deps, { id: walter.id }, { state, code: "good-code" });
+    expect(connection).toMatchObject({ connector: "linear", ownerUserId: walter.id });
+  });
+
   test("start → callback stores sealed tokens; state is single use, per person, and expires", async () => {
     f = await setup();
     const token = tokenEndpoint();
@@ -723,5 +831,266 @@ describe("a sign-in that stops working", () => {
     });
     expect(fresh.status).toBe("active");
     expect((await source.tools(ctxOf(f))).length).toBeGreaterThan(0);
+  });
+});
+
+describe("listing a server's tools", () => {
+  afterEach(() => setSystemTime());
+  const ctxOf = (fx: Fixture) => ({
+    db: fx.db,
+    orgId: fx.org.id,
+    agentId: fx.agent.id,
+    runId: crypto.randomUUID(),
+    channelId: fx.general.id,
+    threadRootId: crypto.randomUUID(),
+    triggerMessageId: crypto.randomUUID(),
+  });
+  const github = (fx: Fixture) =>
+    createApiKeyConnection(depsOf(fx), fx.owner.id, fx.org.id, { connector: "github", apiKey: "ghp_FAKE_123456" });
+
+  test("past its half hour the last list comes at once, and one refresh runs behind it", async () => {
+    f = await setup();
+    const options: { issueWrite?: boolean } = {};
+    const mcp = fakeGithubMcp(options);
+    let hold: Promise<void> | null = null;
+    const connect: typeof mcp.connect = async (c, headers) => {
+      await hold;
+      return mcp.connect(c, headers);
+    };
+    await github(f);
+    const source = createConnectorToolSource({ ...depsOf(f), connect });
+    const listed = (await source.tools(ctxOf(f))).map((t) => t.name);
+    expect(mcp.sessions).toHaveLength(1);
+
+    setSystemTime(new Date(Date.now() + 34 * 60_000));
+    let release = () => {};
+    hold = new Promise((resolve) => {
+      release = resolve;
+    });
+    // The server hangs: both claims still get the old list, and only one listing is asked for.
+    expect((await source.tools(ctxOf(f))).map((t) => t.name)).toEqual(listed);
+    expect((await source.tools(ctxOf(f))).map((t) => t.name)).toEqual(listed);
+    // The server now has one more tool: the refreshed list shows once the refresh wrote it.
+    options.issueWrite = true;
+    hold = null;
+    release();
+    let names = listed;
+    for (let i = 0; i < 200 && names.length === listed.length; i++) {
+      await Bun.sleep(5);
+      names = (await source.tools(ctxOf(f))).map((t) => t.name);
+    }
+    expect(names).toContain("github_issue_write");
+    // The refreshed list is fresh: no further listing.
+    expect(mcp.sessions).toHaveLength(2);
+  });
+
+  test("a failed refresh keeps the last list", async () => {
+    f = await setup();
+    const mcp = fakeGithubMcp();
+    let down = false;
+    let failures = 0;
+    const connect: typeof mcp.connect = async (c, headers) => {
+      if (down) {
+        failures++;
+        throw new Error("connect ETIMEDOUT");
+      }
+      return mcp.connect(c, headers);
+    };
+    await github(f);
+    const source = createConnectorToolSource({ ...depsOf(f), connect });
+    const listed = (await source.tools(ctxOf(f))).map((t) => t.name);
+    expect(listed.length).toBeGreaterThan(0);
+
+    down = true;
+    setSystemTime(new Date(Date.now() + 6 * 60_000));
+    expect((await source.tools(ctxOf(f))).map((t) => t.name)).toEqual(listed);
+    await Bun.sleep(50);
+    expect(failures).toBe(1);
+    // The failure counts as a try: no new one inside the minute, and the list stays.
+    expect((await source.tools(ctxOf(f))).map((t) => t.name)).toEqual(listed);
+    expect(failures).toBe(1);
+  });
+
+  test("a list idle for over ten minutes is served while it refreshes; once that refresh fails, the server is down", async () => {
+    f = await setup();
+    const mcp = fakeGithubMcp();
+    let down = false;
+    let tries = 0;
+    const connect: typeof mcp.connect = async (c, headers) => {
+      tries++;
+      if (down) throw new Error("connect ECONNREFUSED");
+      return mcp.connect(c, headers);
+    };
+    await github(f);
+    const source = createConnectorToolSource({ ...depsOf(f), connect });
+    const listed = (await source.tools(ctxOf(f))).map((t) => t.name);
+    expect(listed.length).toBeGreaterThan(0);
+
+    down = true;
+    setSystemTime(new Date(Date.now() + 601_000));
+    // Before, a conversation back after ten quiet minutes waited for the server here.
+    expect((await source.tools(ctxOf(f))).map((t) => t.name)).toEqual(listed);
+    await Bun.sleep(50);
+    const after = tries;
+    expect(await source.tools(ctxOf(f))).toEqual([]);
+    // Down is kept for the minute: no claim waits on the server again meanwhile.
+    expect(await source.tools(ctxOf(f))).toEqual([]);
+    expect(tries).toBe(after);
+  });
+
+  test("a restart starts from the pinned tools when the server is slow; only a first listing ever waits for it", async () => {
+    f = await setup();
+    const mcp = fakeGithubMcp();
+    let hold: Promise<void> | null = null;
+    let tries = 0;
+    const connect: typeof mcp.connect = async (c, headers) => {
+      tries++;
+      await hold;
+      return mcp.connect(c, headers);
+    };
+    await github(f);
+    const listed = (await createConnectorToolSource({ ...depsOf(f), connect }).tools(ctxOf(f))).map((t) => t.name);
+    expect(listed.length).toBeGreaterThan(0);
+    // A new process (a deploy), and the server slow to answer: the turn waits half a second, not for the server.
+    let release = () => {};
+    hold = new Promise((resolve) => {
+      release = resolve;
+    });
+    const restarted = createConnectorToolSource({ ...depsOf(f), connect });
+    const started = performance.now();
+    // Pins keep no listing order: the pinned version comes sorted by name.
+    expect((await restarted.tools(ctxOf(f))).map((t) => t.name)).toEqual([...listed].sort());
+    expect(performance.now() - started).toBeLessThan(1500);
+    release();
+    await Bun.sleep(20);
+    // One listing behind it, and its list is what the next claim reads.
+    expect(tries).toBe(2);
+    expect((await restarted.tools(ctxOf(f))).map((t) => t.name)).toEqual(listed);
+    expect(tries).toBe(2);
+  });
+
+  test("a failed listing is kept for a minute, then asked again", async () => {
+    f = await setup();
+    const mcp = fakeGithubMcp();
+    let down = true;
+    let tries = 0;
+    const connect: typeof mcp.connect = async (c, headers) => {
+      tries++;
+      if (down) throw new Error("connect ECONNREFUSED");
+      return mcp.connect(c, headers);
+    };
+    await github(f);
+    const source = createConnectorToolSource({ ...depsOf(f), connect });
+    expect(await source.tools(ctxOf(f))).toEqual([]);
+    down = false;
+    expect(await source.tools(ctxOf(f))).toEqual([]);
+    expect(tries).toBe(1);
+
+    setSystemTime(new Date(Date.now() + 61_000));
+    expect((await source.tools(ctxOf(f))).length).toBeGreaterThan(0);
+    expect(tries).toBe(2);
+  });
+
+  test.each([
+    ["never listed here", false],
+    ["listed here before", true],
+  ])(
+    "a server that is down and hangs, %s, holds one claim for 3 seconds: its tools come back once it answers",
+    async (_, worked) => {
+      f = await setup();
+      const mcp = fakeGithubMcp();
+      let hold: Promise<void> | null = null;
+      let down = !worked;
+      const connect: typeof mcp.connect = async (c, headers) => {
+        await hold;
+        if (down) throw new Error("connect ETIMEDOUT");
+        return mcp.connect(c, headers);
+      };
+      await github(f);
+      const source = createConnectorToolSource({ ...depsOf(f), connect });
+      expect((await source.tools(ctxOf(f))).length > 0).toBe(worked);
+      if (worked) {
+        // One refresh that failed soon after: the last list is kept, until it is too old to serve.
+        down = true;
+        setSystemTime(new Date(Date.now() + 6 * 60_000));
+        await source.tools(ctxOf(f));
+        await Bun.sleep(20);
+      }
+
+      setSystemTime(new Date(Date.now() + 11 * 60_000));
+      let release = () => {};
+      hold = new Promise((resolve) => {
+        release = resolve;
+      });
+      const waited = async () => {
+        const started = performance.now();
+        expect(await source.tools(ctxOf(f))).toEqual([]);
+        return performance.now() - started;
+      };
+      expect(await waited()).toBeLessThan(4000);
+      expect(await waited()).toBeLessThan(500);
+      down = false;
+      release();
+      await Bun.sleep(50);
+      expect((await source.tools(ctxOf(f))).length).toBeGreaterThan(0);
+    },
+    10_000,
+  );
+
+  test("a server that failed once and answers again, slower than half a second, has its tools", async () => {
+    f = await setup();
+    const mcp = fakeGithubMcp();
+    let down = true;
+    const connect: typeof mcp.connect = async (c, headers) => {
+      if (down) throw new Error("connect ETIMEDOUT");
+      await Bun.sleep(800);
+      return mcp.connect(c, headers);
+    };
+    await github(f);
+    const source = createConnectorToolSource({ ...depsOf(f), connect });
+    expect(await source.tools(ctxOf(f))).toEqual([]);
+    down = false;
+    setSystemTime(new Date(Date.now() + 61_000));
+    expect((await source.tools(ctxOf(f))).length).toBeGreaterThan(0);
+  });
+
+  test("a change to the connection lists again at once", async () => {
+    f = await setup();
+    const mcp = fakeGithubMcp();
+    const c = await github(f);
+    const source = createConnectorToolSource({ ...depsOf(f), connect: mcp.connect });
+    await source.tools(ctxOf(f));
+    await source.tools(ctxOf(f));
+    expect(mcp.sessions).toHaveLength(1);
+    await f.db
+      .update(schema.connectorConnections)
+      .set({ updatedAt: new Date(c.updatedAt.getTime() + 1000) })
+      .where(eq(schema.connectorConnections.id, c.id));
+    await source.tools(ctxOf(f));
+    expect(mcp.sessions).toHaveLength(2);
+  });
+
+  test("connections list at the same time: a slow server doesn't hold the others", async () => {
+    f = await setup();
+    const mcp = fakeGithubMcp();
+    await github(f);
+    await createApiKeyConnection(depsOf(f), f.owner.id, f.org.id, { connector: "linear", apiKey: "lin_api_FAKE_1234" });
+    const started: string[] = [];
+    let bothStarted = () => {};
+    const both = new Promise<void>((resolve) => {
+      bothStarted = resolve;
+    });
+    const connect: typeof mcp.connect = async (c, headers) => {
+      started.push(c.serverUrl);
+      if (started.length === 2) bothStarted();
+      // Listed one after the other, the first would wait here alone and give up.
+      const together = await Promise.race([both.then(() => true), Bun.sleep(1000).then(() => false)]);
+      if (!together) throw new Error("listed one at a time");
+      return mcp.connect(c, headers);
+    };
+    const source = createConnectorToolSource({ ...depsOf(f), connect });
+    const names = (await source.tools(ctxOf(f))).map((t) => t.name);
+    expect(started).toHaveLength(2);
+    expect(names).toContain("github_pull_request_read");
   });
 });

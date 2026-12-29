@@ -1,85 +1,69 @@
-import { type Issue, useIssueColumns, useIssueProjects, useIssues } from "@agenteschat/client";
-import { dueLabel } from "@agenteschat/client/lib/format";
-import { liveProjectFilter, NO_PROJECT, projectFilterRows } from "@agenteschat/client/lib/issue-projects";
-import { assigneeNames } from "@agenteschat/client/lib/issues";
-import { useHeaderHeight } from "expo-router/react-navigation";
-import { Fragment, type ReactNode, useMemo, useRef, useState } from "react";
+import {
+  type Issue,
+  type IssueStatus,
+  type UnreadTask,
+  useIdleTaskCount,
+  useIssueColumns,
+  useIssueProjects,
+  useIssues,
+  useUnreadTasks,
+} from "@agenteschat/client";
+import { agentGrammar } from "@agenteschat/client/lib/grammar";
+import { liveProjectFilter, NO_PROJECT } from "@agenteschat/client/lib/issue-projects";
+import { unreadElsewhere } from "@agenteschat/client/lib/issues";
+import { rightHandOf } from "@agenteschat/client/lib/right-hand";
+import { isPersonal } from "@agenteschat/client/lib/workspace-mode";
+import { Fragment, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import {
-  Platform,
-  RefreshControl,
-  ScrollView,
-  type ScrollViewInstance,
-  StyleSheet,
-  useWindowDimensions,
-  View,
-} from "react-native";
-import Animated, { FadeIn, FadeOut, LayoutAnimationConfig, LinearTransition } from "react-native-reanimated";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
+import type { KeyboardAwareScrollViewRef } from "react-native-keyboard-controller";
+import { readCached, writeCached } from "@/lib/storage";
 import { useOrg } from "@/providers/org";
-import {
-  Button,
-  Filters,
-  Icon,
-  IconButton,
-  ListRow,
-  SCREEN_X,
-  SearchField,
-  SectionHeader,
-  Segmented,
-  SkeletonList,
-  Text,
-  textLineOf,
-  useFontScale,
-  useReducedMotion,
-} from "@/ui";
-import { mediaRowAxis } from "@/ui/media-row";
-import { router } from "@/ui/navigation";
+import { DOCK, Dock, IconButton, PageChip, Refreshing, type RowMenuItem, SectionHeader, SkeletonList } from "@/ui";
+import { RoomyPage } from "@/ui/RoomyPage";
+import { LIST_FIRST } from "../chats/logic";
 import { mayCreate } from "../new/logic";
-import { Face } from "../shared/Face";
-import { FirstUse } from "../shared/FirstUse";
-import { useColors, useDirectory, useMeId, useOrgId, usePullRefresh } from "../shared/hooks";
-import { PushedLargeTitle } from "../shared/PushedLargeTitle";
-import { ActionList, FocusLive, PushedHeader } from "../shared/parts";
-import { SheetHostProvider, useSheet } from "../shared/SheetHost";
-import { type BoardColumn, issueBoard, taskListSections } from "./logic";
-import {
-  AssigneeFace,
-  BoardCard,
-  ColumnHeader,
-  ProjectDot,
-  ProjectName,
-  PropChip,
-  StateWords,
-  TaskTitle,
-  useCardState,
-  useColumnLabel,
-} from "./parts";
+import { useWriting } from "../new/useWriting";
+import { useAskGlass } from "../shared/AskGlass";
+import { FirstUse, LoadFailed, NoMatch, NoneHere, NoResults } from "../shared/FirstUse";
+import { useDirectory, useGrowingList, useMeId, useOrgId, usePullRefresh } from "../shared/hooks";
+import { PaperScreen } from "../shared/PaperScreen";
+import { PlaceFilters } from "../shared/PlaceFilters";
+import { useSearchDock } from "../shared/SearchDock";
+import { SheetHostProvider } from "../shared/SheetHost";
+import { useSayToAgent } from "../shared/useSayToAgent";
+import { issueBoard, passesFilter, type TaskFilter, type TaskGroup, taskGroups, taskTitleText } from "./logic";
+import { ProjectDot } from "./parts";
+import { StateMark } from "./StateMark";
+import { type BoardPager, TaskBoard } from "./TaskBoard";
+import { TaskRow, UnreadTaskRow } from "./TaskRow";
+import { useTaskPicks } from "./useTaskPicks";
 
-/** Cards and rows whose agent moves (a long list stays light). */
-const LIVE_CARDS = 8;
-const COLUMN_GAP = 12;
-/** How much of the next column shows at the edge. */
-const PEEK = 41;
-/** The list's leading column: the check sits where a row's face would. */
-const CHECK_BOX = 52;
+/** Rows whose agent moves (a long list stays light). */
+const LIVE_ROWS = 8;
+const FILTERS: readonly TaskFilter[] = ["team", "mine", "done"];
 
 type TaskView = "list" | "board";
+/** What the words over the list keep: `idle`, the open tasks nobody touched for a month. */
+type Shown = TaskFilter | "idle";
+/** How the person last looked at their tasks, on this phone. */
+const VIEW = "tasks-view";
 
 /**
- * Tasks, pushed from Você, in two views on one segmented control under the title. Lista (the default): the large
- * title and the search of the system, then one list by state, "Para você" first; each row the check in the face's
- * column of 52, the title, who has it (an agent alive while it works) and its state or due date in words; done is the
- * green check. Quadro: the stages side by side, swiped one at a time with the next one showing at the edge, the tabs
- * on top with their counts; custom board columns show as headers, each of A fazer's with "+" for a task in it. "+" in
- * the bar opens "Nova tarefa"; columns are edited on the web only. Switching views is a choice made often: it doesn't
- * animate beyond the control's own slide. Once the workspace has projects, a chip under the views picks one (or the
- * tasks with none): both views then show only its tasks, which the server filters, and a new task starts in it.
+ * Tasks, from the menu (ADR 0339): one page with the words over it that say which ones it shows (everyone's, mine, the
+ * ones nobody touched for a month while there are any, the ones done), then the tasks by state, each as a conversation
+ * is in Conversas: who has it, how it stands in a sentence, when it is for. Its glass asks the right hand for something
+ * without leaving the page, holds the search, which looks in every task, and is where a new one is written.
+ *
+ * The menu at the words' end turns the list into the board, whose stages take the words' place and are swiped one at a
+ * time, and picks a project: the page then shows that project's tasks alone (or those with none), which the server
+ * filters, says so under its title, and a new task starts in it. The board's columns are edited on the web.
  */
 export function IssuesScreen() {
   return (
     <SheetHostProvider>
-      <Tasks />
+      <RoomyPage>
+        <Tasks />
+      </RoomyPage>
     </SheetHostProvider>
   );
 }
@@ -87,397 +71,301 @@ export function IssuesScreen() {
 function Tasks() {
   const { t } = useTranslation();
   const orgId = useOrgId();
-  const sheet = useSheet();
-  const issues = useIssues(orgId);
-  const projects = useIssueProjects(orgId).data?.projects ?? [];
-  const [view, setView] = useState<TaskView>("list");
+  const { org } = useOrg();
+  const meId = useMeId();
+  const [view, setView] = useState<TaskView>(() => (readCached(VIEW) === "board" ? "board" : "list"));
+  const [filter, setFilter] = useState<Shown>("team");
+  const [stage, setStage] = useState<IssueStatus>("todo");
   // "": every task. A project's id, or `none`.
-  const [filter, setFilter] = useState("");
+  const [picked, setPicked] = useState("");
+  const all = useIssues(orgId);
+  const projects = useIssueProjects(orgId).data?.projects ?? [];
   // A project deleted while it was picked: every task again.
-  const shown = liveProjectFilter(projects, filter);
+  const shown = liveProjectFilter(projects, picked);
   const project = projects.find((p) => p.id === shown);
-  const openNew = () =>
-    project && !project.archived
-      ? router.push({ pathname: "/issues/new", params: { project: project.id } })
-      : router.push("/issues/new");
-  const pickProject = () => {
-    const row = (key: string, label: string, leading: ReactNode, hint?: string) => ({
-      key: key || "all",
-      label,
-      leading,
-      ...(hint ? { hint } : {}),
-      ...(key === shown ? { trailing: <Icon name="check" size={18} /> } : {}),
-      onPress: () => {
-        sheet.close();
-        setFilter(key);
-      },
-    });
-    sheet.open(
-      <ActionList
-        items={[
-          row("", t("issues.projects.all"), <Icon name="issue" size={20} />),
-          ...projectFilterRows(projects).map((p) =>
-            p
-              ? row(
-                  p.id,
-                  p.name,
-                  <ProjectDot color={p.color} />,
-                  p.archived ? t("issues.projects.archivedMark") : undefined,
-                )
-              : row(NO_PROJECT, t("issues.projects.none"), <ProjectDot />),
-          ),
-        ]}
-      />,
+  const issues = useIssues(orgId, "", shown);
+  // Counted and picked by the server, which knows the ones past what the list reads.
+  const idle = useIdleTaskCount(orgId, shown);
+  // With none left everyone's are back, or the next one to become idle would narrow the list with nobody asking.
+  if (filter === "idle" && idle.data === 0) setFilter("team");
+  const listed = useIssues(orgId, "", shown, { idle: view === "list" && filter === "idle" });
+  const columns = useIssueColumns(orgId);
+  const { list: unreadList, byTask: unread } = useUnreadByTask();
+  const pull = usePullRefresh(() =>
+    Promise.all([
+      all.refetch(),
+      columns.refetch(),
+      idle.refetch(),
+      ...(shown ? [issues.refetch()] : []),
+      ...(filter === "idle" ? [listed.refetch()] : []),
+    ]),
+  );
+  const pager = useRef<BoardPager>(null);
+
+  const page = useRef<KeyboardAwareScrollViewRef>(null);
+  const search = useSearchDock(t("mobile.issues.search"), () => page.current?.scrollTo({ y: 0 }));
+  const query = search.q.trim().toLowerCase();
+  // A search looks in every task as a list, over whichever view is on.
+  const list = view === "list" || query !== "";
+  const groups = useMemo(() => {
+    if (!list) return [];
+    if (!query) return taskGroups(listed.data ?? [], filter === "idle" ? "team" : filter, meId);
+    const found = (issues.data ?? []).filter((i) =>
+      `${taskTitleText(i.title)} #${i.number}`.toLowerCase().includes(query),
     );
+    return taskGroups(found, "all", meId);
+  }, [issues.data, listed.data, list, query, filter, meId]);
+  const board = useMemo(() => issueBoard(issues.data ?? [], columns.data ?? []), [issues.data, columns.data]);
+  const mine = useMemo(() => (issues.data ?? []).filter((i) => passesFilter(i, "mine", meId)).length, [issues, meId]);
+  // A screenful of rows as the list slides in, and as many more each time its end comes near.
+  const held = list
+    ? groups.reduce((n, g) => n + g.items.length, 0)
+    : Math.max(0, ...board.map((b) => b.groups.reduce((n, g) => n + g.items.length, 0)));
+  const of = `${view}|${filter}|${shown}|${query}`;
+  const { rows, more } = useGrowingList(of, LIST_FIRST);
+
+  const { pickFilter } = useTaskPicks();
+  const pickProject = () => void pickFilter(shown, setPicked);
+  const see = (next: TaskView) => {
+    setView(next);
+    writeCached(VIEW, next);
   };
-  const mayNew = mayCreate(useOrg().org, "task");
-  const empty = issues.isSuccess && (issues.data ?? []).length === 0;
-  const right = mayNew ? <IconButton icon="plus" label={t("mobile.issues.new")} onPress={openNew} /> : undefined;
-  const views = (
-    <View style={styles.views}>
-      <Segmented
-        wide
-        items={[
-          { key: "list", label: t("mobile.issues.viewList") },
-          { key: "board", label: t("mobile.issues.viewBoard") },
-        ]}
-        value={view}
-        onChange={(k) => setView(k as TaskView)}
-      />
-      {projects.length > 0 ? (
-        <View style={styles.project}>
-          <PropChip
-            label={t("issues.projects.label")}
-            value={project?.name ?? t(shown === NO_PROJECT ? "issues.projects.none" : "issues.projects.all")}
-            {...(shown ? { leading: <ProjectDot color={project?.color} /> } : { icon: "issue" as const })}
+  // Nothing at all in the workspace (whatever the filter): its first use, with nothing to look for either.
+  const empty = all.isSuccess && (all.data ?? []).length === 0;
+  const failed = all.isError && !all.data;
+
+  const hand = rightHandOf(useDirectory().agents);
+  const say = useSayToAgent();
+  const ask = useAskGlass({
+    agent: hand,
+    hint: hand && isPersonal(org) ? t("issues.askButton", agentGrammar(hand.name)) : t("mobile.issues.ask"),
+    keep: `ask:tasks:${orgId}`,
+    send: (words) => say(hand?.id ?? "", words),
+  });
+  const mayNew = mayCreate(org, "task");
+  const writing = useWriting({
+    onWrite: () => {
+      search.close();
+      ask?.close();
+    },
+  });
+  const openNew = () => writing.write("task", project && !project.archived ? { projectId: project.id } : {});
+  const finds = empty || failed ? null : search.shape;
+  const glass =
+    writing.shape ??
+    (search.on || !ask
+      ? finds
+      : (ask.shape ??
+        ask.rest(
+          finds ? <IconButton soft icon="search" label={t("mobile.issues.search")} onPress={search.open} /> : null,
+        )));
+
+  // The word picked stays while another project's count is read.
+  const words: readonly Shown[] = idle.data || filter === "idle" ? ["team", "mine", "idle", "done"] : FILTERS;
+  const items: RowMenuItem[] = [
+    {
+      icon: "list",
+      label: t("mobile.issues.viewList"),
+      checked: view === "list",
+      section: "view",
+      onPress: () => see("list"),
+    },
+    {
+      icon: "grid",
+      label: t("mobile.issues.viewBoard"),
+      checked: view === "board",
+      section: "view",
+      onPress: () => see("board"),
+    },
+    ...(projects.length > 0
+      ? [
+          {
+            icon: "filter" as const,
+            label: t("issues.projects.label"),
+            sub: project?.name ?? t(shown === NO_PROJECT ? "issues.projects.none" : "issues.projects.all"),
+            section: "project",
+            onPress: pickProject,
+          },
+        ]
+      : []),
+  ];
+  return (
+    <PaperScreen
+      title={t("mobile.issues.title")}
+      chips={
+        shown ? (
+          <PageChip
+            leading={<ProjectDot color={project?.color} />}
+            label={project?.name ?? t("issues.projects.none")}
             onPress={pickProject}
           />
-        </View>
-      ) : null}
-    </View>
-  );
-  if (view === "board" && !empty) return <Board right={right} views={views} mayNew={mayNew} project={shown} />;
-  return <TaskList right={right} views={views} empty={empty} mayNew={mayNew} onNew={openNew} project={shown} />;
-}
-
-/** Lista: the search, the views, then the sections ("Para você", Em andamento, Em revisão, A fazer, Feitas hoje). */
-function TaskList({
-  right,
-  views,
-  empty,
-  mayNew,
-  onNew,
-  project,
-}: {
-  right: ReactNode;
-  views: ReactNode;
-  empty: boolean;
-  mayNew: boolean;
-  onNew: () => void;
-  /** The project filter: "" for every task. */
-  project: string;
-}) {
-  const { t } = useTranslation();
-  const orgId = useOrgId();
-  const meId = useMeId();
-  const issues = useIssues(orgId, "", project);
-  const pull = usePullRefresh(issues.refetch);
-  const [q, setQ] = useState("");
-  const query = q.trim().toLowerCase();
-  const sections = useMemo(() => {
-    const all = issues.data ?? [];
-    const shown = query ? all.filter((i) => `${i.title} #${i.number}`.toLowerCase().includes(query)) : all;
-    return taskListSections(shown, meId);
-  }, [issues.data, query, meId]);
-  let row = 0;
-  return (
-    <PushedLargeTitle
-      title={t("mobile.issues.title")}
-      {...(right ? { right } : {})}
-      refreshControl={<RefreshControl refreshing={pull.refreshing} onRefresh={pull.onRefresh} />}
+        ) : null
+      }
+      {...(mayNew ? { actions: [{ icon: "plus", sf: "plus", label: t("mobile.issues.new"), onPress: openNew }] } : {})}
+      pull={pull}
+      scroll={page}
+      {...(held > rows ? { grows: { of: `${of}|${rows}`, more } } : {})}
+      dock={<Dock shape={glass} />}
+      dockHeight={glass ? DOCK.height : 0}
     >
-      {issues.isLoading ? (
+      {all.isLoading ? (
         // Loading: the rows' own shape, never a spinner.
-        <SkeletonList rows={4} />
-      ) : issues.isError && !issues.data ? (
-        <View style={styles.center}>
-          <Text tone="muted" style={styles.centerText}>
-            {t("mobile.issues.loadFailed")}
-          </Text>
-          <Button
-            variant="secondary"
-            size="sm"
-            label={t("mobile.common.retry")}
-            onPress={() => void issues.refetch()}
-          />
-        </View>
+        <SkeletonList rows={6} />
+      ) : failed ? (
+        <LoadFailed error={all.error} onRetry={() => void all.refetch()} size="page" />
       ) : empty ? (
-        <FirstUse place="tasks" acts={mayNew} label={t("mobile.issues.new")} onPress={onNew} />
+        <FirstUse place="tasks" acts={mayNew} label={t("mobile.issues.new")} onPress={openNew} />
       ) : (
         <>
-          <View style={styles.search}>
-            <SearchField
-              value={q}
-              onChangeText={setQ}
-              placeholder={t("mobile.issues.search")}
-              accessibilityLabel={t("mobile.issues.search")}
-              returnKeyType="search"
+          {query ? null : (
+            <PlaceFilters<Shown | IssueStatus>
+              label={t("mobile.issues.filters")}
+              items={
+                view === "board"
+                  ? board.map((b) => ({ key: b.stage, label: t(`mobile.issues.section.${b.stage}`), count: b.count }))
+                  : words.map((key) => ({
+                      key,
+                      label:
+                        key === "idle"
+                          ? t("issues.idle.count", { count: idle.data ?? listed.data?.length ?? 0 })
+                          : t(`mobile.issues.show.${key === "team" && isPersonal(org) ? "all" : key}`),
+                      count: key === "mine" ? mine : 0,
+                    }))
+              }
+              value={view === "board" ? stage : filter}
+              onChange={(key) => (view === "board" ? pager.current?.go(key as IssueStatus) : setFilter(key as Shown))}
+              menu={{ icon: "more", label: t("common.more"), items }}
             />
-          </View>
-          {views}
-          {sections.length === 0 ? (
-            <Text variant="subhead" tone="faint" style={styles.none}>
-              {query ? t("mobile.issues.noMatch") : t("mobile.issues.columnEmpty")}
-            </Text>
-          ) : null}
-          <FocusLive>
-            {sections.map((s) => (
-              <Fragment key={s.key}>
-                <SectionHeader title={t(`mobile.issues.list.${s.key}`)} count={s.items.length} />
-                {s.items.map((i, n) => {
-                  row += 1;
-                  return (
-                    <TaskRow key={i.id} issue={i} divider={n > 0} live={row <= LIVE_CARDS} project={project === ""} />
-                  );
-                })}
-              </Fragment>
-            ))}
-          </FocusLive>
+          )}
+          {/* A project just picked loads under the words, which stay where they are. */}
+          {listed.isLoading ? (
+            <SkeletonList rows={6} />
+          ) : listed.isError && !listed.data ? (
+            <LoadFailed error={listed.error} onRetry={() => void listed.refetch()} size="panel" />
+          ) : (
+            <Refreshing busy={listed.isPlaceholderData} label={t("common.loading")}>
+              {/* A search leaves tasks out on purpose, and so do the words that aren't everyone's. */}
+              {query || (view === "list" && filter !== "team") ? null : (
+                <UnreadElsewhere
+                  unread={unreadList}
+                  shown={list ? groups.flatMap((g) => g.items) : (issues.data ?? [])}
+                  all={all.data ?? []}
+                />
+              )}
+              {!list ? (
+                <TaskBoard
+                  ref={pager}
+                  board={board}
+                  rows={rows}
+                  mayNew={mayNew}
+                  project={shown}
+                  unread={unread}
+                  onStage={setStage}
+                />
+              ) : groups.length > 0 ? (
+                <TaskGroups groups={groups} rows={rows} project={shown === ""} unread={unread} />
+              ) : query ? (
+                <NoMatch q={search.q} onClear={search.clear} />
+              ) : shown ? (
+                <NoResults
+                  icon="filter"
+                  title={t("issues.noResults")}
+                  label={t("filters.clearAll")}
+                  onPress={() => setPicked("")}
+                />
+              ) : (
+                <NoneHere title={t("mobile.issues.columnEmpty")} />
+              )}
+            </Refreshing>
+          )}
         </>
       )}
-    </PushedLargeTitle>
+    </PaperScreen>
+  );
+}
+
+/** Each task's unread replies and mentions of me (ADR 0145), read once for a whole view, never by each card or row. */
+function useUnreadByTask() {
+  const list = useUnreadTasks(useOrgId()).data;
+  const byTask = useMemo(() => {
+    const map = new Map<string, UnreadTask>();
+    for (const u of list ?? []) if (!map.has(u.issueId)) map.set(u.issueId, u);
+    return map;
+  }, [list]);
+  return { list, byTask };
+}
+
+/** The tasks by state, under each state's mark and name: `rows` of them for now. */
+function TaskGroups({
+  groups,
+  rows,
+  project,
+  unread,
+}: {
+  groups: TaskGroup[];
+  rows: number;
+  project: boolean;
+  unread: ReadonlyMap<string, UnreadTask>;
+}) {
+  const { t } = useTranslation();
+  let row = 0;
+  return groups.map((g) =>
+    row >= rows ? null : (
+      <Fragment key={g.key}>
+        <SectionHeader
+          title={t(g.key === "canceled" ? "mobile.issues.section.canceled" : `mobile.issues.list.${g.key}`)}
+          count={g.items.length}
+          mark={<StateMark status={g.status} />}
+        />
+        {g.items.map((i) => {
+          row += 1;
+          const counts = unread.get(i.id);
+          return row > rows ? null : (
+            <TaskRow
+              key={i.id}
+              issue={i}
+              live={row <= LIVE_ROWS}
+              project={project}
+              unread={counts?.unread ?? 0}
+              mentions={counts?.mentions ?? 0}
+            />
+          );
+        })}
+      </Fragment>
+    ),
   );
 }
 
 /**
- * A task in the list: the check (green once done, faint before), its title whole, then who has it (the agent's face,
- * moving while it works) and its one state in the board card's words ("Pergunta algo" in the attention color), else
- * its due date in words. A long name wraps beside its face, and a state that doesn't fit goes under it, whole.
+ * The tasks the menu's count stands for that the page doesn't show (another project's, one that is done or canceled),
+ * first, so the count always leads to them.
  */
-function TaskRow({
-  issue: i,
-  divider,
-  live,
-  project,
+function UnreadElsewhere({
+  unread,
+  shown,
+  all,
 }: {
-  issue: Issue;
-  divider: boolean;
-  live: boolean;
-  /** Its project after who has it. A project's own list leaves it out. */
-  project: boolean;
-}) {
-  const { t, i18n } = useTranslation();
-  const c = useColors();
-  const dir = useDirectory();
-  const { state, words } = useCardState(i);
-  const done = i.status === "done";
-  const running = state?.kind === "running";
-  const who =
-    i.assignees.length > 0
-      ? assigneeNames(
-          t,
-          i.assignees.map((a) => dir.nameOf(a)),
-        )
-      : t("mobile.issues.nobody");
-  const due = i.dueDate && !done ? dueLabel(t, i18n.language, i.dueDate) : null;
-  const axis = mediaRowAxis(16, textLineOf("subhead", useFontScale()));
-  return (
-    <ListRow
-      divider={divider}
-      leading={
-        <View style={styles.check}>
-          <Icon name={done ? "checkc" : "circle"} size={24} color={done ? c.ok : c.faint} />
-        </View>
-      }
-      title={<TaskTitle title={i.title} variant="title" />}
-      sub={
-        <View style={styles.subLine}>
-          <View style={styles.person}>
-            {i.assignees.length > 1 ? (
-              <View style={{ marginTop: axis.face }}>
-                <AssigneeFace issue={i} size={20} live={live} ring={c.bg} />
-              </View>
-            ) : i.assignees[0] ? (
-              <View style={{ marginTop: axis.face }}>
-                <Face who={i.assignees[0]} size={16} live={live} mode={running ? "run" : "idle"} />
-              </View>
-            ) : null}
-            <Text variant="subhead" tone="muted" style={[styles.shrink, { paddingTop: axis.words }]}>
-              {who}
-              {!state && due ? ` · ${due}` : ""}
-            </Text>
-          </View>
-          {project && i.project ? <ProjectName project={i.project} /> : null}
-          {state && words ? <StateWords issue={i} state={state} words={words} /> : null}
-        </View>
-      }
-      accessibilityLabel={[i.title, who, project ? i.project?.name : null, words ?? due].filter(Boolean).join(", ")}
-      onPress={() => router.push(`/issues/${i.number}`)}
-    />
-  );
-}
-
-/** Quadro: the stages side by side, as before, under the title and the views. */
-function Board({
-  right,
-  views,
-  mayNew,
-  project,
-}: {
-  right: ReactNode;
-  views: ReactNode;
-  mayNew: boolean;
-  project: string;
+  unread: UnreadTask[] | undefined;
+  shown: readonly Issue[];
+  all: readonly Issue[];
 }) {
   const { t } = useTranslation();
-  const c = useColors();
-  const orgId = useOrgId();
-  const headerHeight = useHeaderHeight();
-  const { width } = useWindowDimensions();
-  const issues = useIssues(orgId, "", project);
-  const columns = useIssueColumns(orgId);
-  const pull = usePullRefresh(issues.refetch);
-  const pager = useRef<ScrollViewInstance>(null);
-  const [tab, setTab] = useState(0);
-  // A tab tapped: where the pager is going, so the columns it passes on the way don't light up.
-  const going = useRef<number | null>(null);
-  const board = useMemo(() => issueBoard(issues.data ?? [], columns.data ?? []), [issues.data, columns.data]);
-  const columnWidth = width - PEEK - SCREEN_X;
-  const step = columnWidth + COLUMN_GAP;
-  const columnAt = (x: number) => Math.max(0, Math.min(board.length - 1, Math.round(x / step)));
-  const onPagerScroll = (x: number) => {
-    const at = columnAt(x);
-    if (going.current === null) setTab(at);
-    else if (at === going.current && Math.abs(x - at * step) < 1) going.current = null;
-  };
-  const go = (index: number) => {
-    going.current = index === tab ? null : index;
-    setTab(index);
-    pager.current?.scrollTo({ x: index * step, animated: true });
-  };
+  const tasks = unreadElsewhere(
+    unread,
+    shown.map((i) => i.id),
+  );
+  if (tasks.length === 0) return null;
   return (
-    <View style={[styles.screen, { backgroundColor: c.bg, paddingTop: Platform.OS === "ios" ? headerHeight : 0 }]}>
-      <PushedHeader solid={false} {...(right ? { right } : {})} />
-      <Text variant="display" accessibilityRole="header" numberOfLines={1} style={styles.title}>
-        {t("mobile.issues.title")}
-      </Text>
-      {views}
-      <Filters
-        items={board.map((b) => ({
-          key: b.stage,
-          label: t(`mobile.issues.section.${b.stage}`),
-          count: b.count,
-        }))}
-        value={board[tab]?.stage ?? ""}
-        onChange={(k) => go(board.findIndex((b) => b.stage === k))}
-      />
-      <FocusLive>
-        <ScrollView
-          ref={pager}
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          snapToInterval={step}
-          decelerationRate="fast"
-          disableIntervalMomentum
-          contentContainerStyle={styles.pager}
-          scrollEventThrottle={32}
-          onScrollBeginDrag={() => {
-            going.current = null;
-          }}
-          onScroll={(e) => onPagerScroll(e.nativeEvent.contentOffset.x)}
-        >
-          {board.map((b) => (
-            <Column key={b.stage} column={b} width={columnWidth} pull={pull} mayNew={mayNew} project={project} />
-          ))}
-        </ScrollView>
-      </FocusLive>
-    </View>
+    <>
+      <SectionHeader title={t("mobile.issues.unreadElsewhere")} count={tasks.length} />
+      {tasks.map((u) => {
+        const task = all.find((i) => i.id === u.issueId);
+        return task ? (
+          <TaskRow key={u.issueId} issue={task} live={false} project unread={u.unread} mentions={u.mentions} />
+        ) : (
+          <UnreadTaskRow key={u.issueId} task={u} />
+        );
+      })}
+    </>
   );
 }
-
-function Column({
-  column: b,
-  width,
-  pull,
-  mayNew,
-  project,
-}: {
-  column: BoardColumn;
-  width: number;
-  pull: ReturnType<typeof usePullRefresh>;
-  mayNew: boolean;
-  project: string;
-}) {
-  const { t } = useTranslation();
-  const c = useColors();
-  const insets = useSafeAreaInsets();
-  const columnLabel = useColumnLabel();
-  // A task that moves to another stage while the person watches leaves this column and fades into its new one;
-  // the rest slide into place. The cards there when the board loads don't each fade.
-  const reduced = useReducedMotion();
-  const fade = reduced ? {} : { entering: FadeIn.duration(160), exiting: FadeOut.duration(120) };
-  const layout = reduced ? undefined : LinearTransition.duration(220);
-  const newIn = (column: string) => () =>
-    router.push({
-      pathname: "/issues/new",
-      params: { column, ...(project && project !== NO_PROJECT ? { project } : {}) },
-    });
-  let card = 0;
-  return (
-    <ScrollView
-      style={[styles.column, { width, backgroundColor: c.sunken }]}
-      contentContainerStyle={[styles.columnBody, { paddingBottom: insets.bottom + 24 }]}
-      showsVerticalScrollIndicator={false}
-      refreshControl={<RefreshControl refreshing={pull.refreshing} onRefresh={pull.onRefresh} />}
-    >
-      <LayoutAnimationConfig skipEntering>
-        {b.groups.length === 0 ? (
-          <Animated.View {...fade}>
-            <Text variant="subhead" tone="faint" style={styles.none}>
-              {t("mobile.issues.columnEmpty")}
-            </Text>
-          </Animated.View>
-        ) : null}
-        {b.groups.map((g) => (
-          <Fragment key={g.key}>
-            {b.showColumns && g.column ? (
-              <ColumnHeader
-                label={columnLabel(g.column)}
-                count={g.items.length}
-                {...(mayNew && g.column.stage === "todo" ? { onNew: newIn(g.column.id) } : {})}
-              />
-            ) : null}
-            {g.items.map((i) => {
-              card += 1;
-              return (
-                <Animated.View key={i.id} {...fade} layout={layout}>
-                  <BoardCard issue={i} live={card <= LIVE_CARDS} project={project === ""} />
-                </Animated.View>
-              );
-            })}
-          </Fragment>
-        ))}
-      </LayoutAnimationConfig>
-    </ScrollView>
-  );
-}
-
-const styles = StyleSheet.create({
-  screen: { flex: 1 },
-  title: { paddingHorizontal: SCREEN_X, paddingTop: 4 },
-  center: { alignItems: "center", gap: 12, paddingVertical: 48, paddingHorizontal: 24 },
-  centerText: { textAlign: "center" },
-  search: { paddingHorizontal: SCREEN_X, paddingBottom: 8 },
-  views: { paddingHorizontal: SCREEN_X, paddingTop: 8, paddingBottom: 8, gap: 8 },
-  project: { flexDirection: "row" },
-  check: { width: CHECK_BOX, height: CHECK_BOX, alignItems: "center", justifyContent: "center" },
-  // Who has it with the date, then the state, wrapping between them, never the face alone on a line.
-  subLine: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 8, rowGap: 2, minWidth: 0 },
-  person: { flexDirection: "row", alignItems: "flex-start", gap: 4, flexShrink: 1 },
-  shrink: { flexShrink: 1, minWidth: 0 },
-  // Edge to edge: the columns slide under the screen's sides, the first one on the title's line.
-  pager: { paddingLeft: SCREEN_X, paddingRight: PEEK - COLUMN_GAP, paddingTop: 8, gap: COLUMN_GAP },
-  column: { borderTopLeftRadius: 20, borderTopRightRadius: 20 },
-  columnBody: { padding: 10, gap: 10 },
-  none: { padding: 16, textAlign: "center" },
-});

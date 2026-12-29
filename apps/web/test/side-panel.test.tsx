@@ -80,10 +80,10 @@ test("a thread floats over a scrim: everything behind it is out of reach, the to
   expect(side.closest("[inert]")).toBeNull();
   await act(async () => services.toasts.show("Salvo"));
   expect((document.querySelector(".ac-toasts") as HTMLElement).closest("[inert]")).toBeNull();
-  // Its own page is one click away.
-  expect(within(side).getByRole("button", { name: "Abrir em tela cheia" })).toBeTruthy();
+  // No page of its own: wherever its link is followed, it opens right here.
+  expect(within(side).queryByRole("button", { name: "Abrir em tela cheia" })).toBeNull();
 
-  await click(within(side).getByRole("button", { name: "Fechar a thread" }));
+  await click(within(side).getByRole("button", { name: "Fechar painel" }));
   await settle(3);
   expect(thread()).toBeNull();
   expect(document.querySelector(".thread-panel__scrim")).toBeNull();
@@ -130,12 +130,7 @@ test("over the agent's page with unsaved edits, a click on the scrim or leaving 
   expect(router.state.location.search).toEqual({ agent: ADA_ID });
   expect(document.querySelectorAll(".thread-panel")).toHaveLength(1);
   expect(document.querySelectorAll(".thread-panel__scrim")).toHaveLength(1);
-  // Configurações is in the tabs' More menu (Radix opens it on pointer down).
-  await act(async () =>
-    fireEvent.pointerDown(within(side).getByRole("button", { name: /^Mais$/ }), { button: 0, ctrlKey: false }),
-  );
-  await settle(2);
-  await click(within(screen().getByRole("menu", { name: "Mais" })).getByRole("menuitem", { name: /^Configurações/ }));
+  await act(async () => fireEvent.mouseDown(within(side).getByRole("tab", { name: /^Configurações/ }), { button: 0 }));
   await settle(4);
   await click(within(within(side).getByRole("group", { name: "Cor" })).getByRole("button", { name: "Rosa" }));
   await click(side.previousElementSibling as HTMLElement);

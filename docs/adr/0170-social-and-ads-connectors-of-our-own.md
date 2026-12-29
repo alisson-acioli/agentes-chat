@@ -1,6 +1,8 @@
 # 0170. Social and ads connectors of our own: X, TikTok, Threads, Meta Ads and Telegram
 
-- Status: Proposed
+- Status: Accepted (built: Telegram, X, Threads, Meta Ads, and TikTok's reads and drafts; TikTok's Direct Post and its
+  card wait for TikTok's audit). Amended 2026-12-25 by ADR 0338: §4's links also serve Instagram's posts through
+  Composio, and may keep to one version of the file
 - Date: 2026-11-10
 - Extends: ADR 0016 (connectors: the workspace connects once, our scope catalog, agent grants), ADR 0107 (Composio only
   on its own OAuth app), ADR 0156 (tools of ours beside a catalog connector), ADR 0015 (Tool Gateway and approvals),
@@ -12,7 +14,7 @@
   variables), `apps/server/src/engine.ts` (the source), `apps/server/src/routes/social.ts` (Telegram's updates, Meta's
   deauthorize and data deletion, the media link), `apps/server/src/workers.ts` (token sweep, Telegram polling), a
   migration (`telegram_updates`), the apps' copy and icons (web `ConnectFlow.tsx`, `ConnectorCatalog.tsx`, phone
-  `ConnectSheet.tsx`, `ConnectionScreen.tsx`), SELF_HOSTING.md, `docs/social-apps-checklist.md`
+  `ConnectForm.tsx`, `connect.tsx`, `ConnectionScreen.tsx`), SELF_HOSTING.md, `docs/social-apps-checklist.md`
 
 ## Context
 
@@ -199,12 +201,13 @@ WhatsApp connect through Composio's own apps, in another change.
 4. **Tools and what asks.** Product rule: ordinary writes, publishing included, run on their own for an agent that has
    the write scope; what destroys or grants access asks a person, and money too. Grants work as for any connection
    (every agent gets `connector:*` on a first connection; levels per agent on its page). "Aprovar sempre" is offered on
-   deletes and moderation, never on spend or access. A routine's writes keep ADR 0053's rule (its creator's own
+   deletes and moderation, never on spend or access. *Amended 2026-12-25:* on every tool that asks, since ADR 0173 §11,
+   from its card and from the agent's page; the "every time" below is what asks until someone does. A routine's writes keep ADR 0053's rule (its creator's own
    actions). Reads end in `.read`, so the run policy reads them as reads.
 
    | Service | Scope (`id:`) | Tools | Asks |
    | --- | --- | --- | --- |
-   | Telegram | `messages.read` | `list_chats`, `read_messages`, `get_chat` | no |
+   | Telegram | `messages.read` | `list_chats`, `read_messages`, `get_chat`, `download_file` | no |
    | | `messages.write` | `send_message`, `send_file` (from the Drive), `edit_message`, `pin_message` | no |
    | | | `delete_message`, `ban_member` | yes, "Aprovar sempre" offered |
    | | | `create_invite_link` (lets people in) | yes, every time |
@@ -252,7 +255,13 @@ WhatsApp connect through Composio's own apps, in another change.
    days), so `list_chats` follows `my_chat_member` (added, removed, made admin) and `read_messages` reads a chat's last
    ones. A message in a private chat with the bot, or one in a group that mentions or answers it, fires the routines
    whose trigger is that bot (ADR 0053 events, dedupe `telegram:{connectionId}:{update_id}`), so an agent can answer
-   people on Telegram through a routine its creator set up.
+   people on Telegram through a routine its creator set up. A routine hears only a bot its agent may read (the bot's
+   `read_messages`), and a person's own bot only when the routine is theirs, checked when it is saved and again as each
+   message arrives (`hearsTelegramBot`, the rule ADR 0130 §4 has for connector events). With no bot connected it is
+   saved and hears nothing. A routine that hears no bot says so on its page and in the list (`trigger.lacks`: no `bot`,
+   or its agent's `access`). It hears its creator's own bot, also one connected later, so only its creator puts it on
+   Telegram or changes where it reports, by an edit or an Undo: anyone else takes it over first, and it then hears that
+   bot no more. The web's "When" offers it as a choice of its own, always, and connects a bot from there.
 6. **Errors and limits, in words, with one way out.** One `call` per service maps the vendor's answer to the tool
    result the agent reads (`isError`, `data.code`), as `composioFailure` does, and the agent's reply carries it to the
    person:
@@ -263,7 +272,10 @@ WhatsApp connect through Composio's own apps, in another change.
      `spam_risk_too_many_posts` and 5 pending drafts): "X takes no more posts from @acme until 14:32 UTC. Nothing was
      posted." Never retried in a loop; the agent can come back then (`follow_up`).
    - `connector.capped`: the workspace's month for X is used (`CONNECTOR_X_CALLS_PER_MONTH`, counted and announced
-     once to its connector admins as Composio's calls are), or X's own usage cap for the server's app.
+     once to its connector admins as Composio's calls are), its money for the month is (`connectorUsdPerMonth`, ADR
+     0079 §4: each tool's most price checked before it runs, its real price from X's answer counted after, by
+     `X_PRICES`: US$ 0.015 a post, 0.20 one with a link, 0.005 a post read, 0.010 a user read or a delete), or X's own
+     usage cap for the server's app.
    - `connector.refused`: a vendor rule or a review not passed yet (a reply X doesn't allow, a permission Meta hasn't
      approved, TikTok's private-only posts before its audit): the vendor's words as untrusted text, and for the server's
      owner what to do (the checklist's step).
@@ -327,3 +339,50 @@ WhatsApp connect through Composio's own apps, in another change.
   moved to Enterprise by X, which `CONNECTOR_X_CALLS_PER_MONTH` doesn't change. The way out then is a workspace's own X
   app, sealed per workspace as the server's GitHub App is per server, which this ADR doesn't build.
 - One account per service per workspace until agencies ask for more.
+
+## Addendum (2026-12-01): the files people send the bot reach the agent
+
+Before this, a message with a photo, a document or a voice message reached the agent as `[photo]` or `[file name]`
+and nothing more: `ingestTelegramUpdates` kept the marker and dropped the file. A person who sent the bot a receipt
+got an agent that knew a picture came and couldn't look at it.
+
+- **What is kept.** `telegram_updates` gains `file_id`, `file_name`, `file_type` and `file_size` (migration
+  `0558_telegram_update_files`). `fileOf` reads them from the message: a photo's largest size, else its document,
+  video, audio, voice or video message; a name is made from the message's id where Telegram gives none
+  (`photo-20.jpg`). Stickers aren't kept. Only the bot's own token downloads a `file_id`, so storing it beside the
+  message gives nobody else a way to the file. Audio and video messages, which read as nothing before, now read as
+  `[audio name]` and `[video message]`.
+- **What the agent sees.** `read_messages` adds `file` (name, type, size) to a message that has one, and a
+  `telegram.message` routine's event adds the same `file`. Telegram's id never reaches the model.
+- **`download_file`** (`messages.read`, external, nothing asked: it reads what was already sent to the bot) takes the
+  chat and the message, calls `getFile` and fetches `https://api.telegram.org/file/bot…/{file_path}`. Telegram lets a
+  bot download up to 20 MB: past that, the tool says so before asking Telegram anything, and a download that grows past
+  it stops. The file is kept as an email's attachment is (`mail/tools.ts`): a file of the run (`byProduct`),
+  untrusted, through a new `NativeCall.keep` that `connectors/native/index.ts` gives a service file, so the service
+  still imports no engine module. The answer carries the file's text (cut at 20,000 characters) or its pictures for a
+  model brain, as `read_artifact` reads it.
+- **Before this change.** Files sent before it have no `file_id`: the tool says the file wasn't kept and to ask for it
+  again.
+
+## Addendum (2026-12-15): Microsoft Clarity on its Data Export API
+
+Clarity publishes two ways in: an MCP server that runs on a person's computer (`@microsoft/clarity-mcp-server`, which
+signs in through a browser to a loopback address and keeps the sign-in in the system's keychain, so it can't sign in
+from this server) and the Data Export API, one `GET` with a project's token. Composio's Clarity toolkit is that same
+read behind a key, which `ComposioWay.auth` refuses. Clarity is a connector of ours on the Data Export API
+(`connectors/native/clarity.ts`, catalog `clarity`, category `data`):
+
+- **The key.** The token a project admin makes in Clarity's Settings › Data Export, pasted like Telegram's and sealed
+  like every connection's secret. It reads one project, so the connection is that project; the label says which when
+  someone renames it.
+- **One tool**, `live_insights` (scope `insights.read`): the last 1 to 3 days, by up to three of Clarity's nine
+  dimensions, its answer as Clarity gives it (at most 1,000 rows) and read as outside data. No recordings or heatmaps:
+  the API has none.
+- **Ten calls a day.** Clarity counts 10 calls a day per project across every tool holding one of its tokens, and
+  answers 429 past them. So connecting never calls Clarity (`account` checks the token's shape and expiry and names no
+  account, which `NativeService.account` now allows by answering null), the same question within the hour is answered
+  from the last read (in the process, by connection, days and dimensions), the tool's description tells the agent to
+  ask everything in one call, and a 429 is `connector.rate_limited` in words. A token Clarity refuses (401, 403) marks
+  the connection to reconnect, as for the others.
+- One project per workspace, and one per person as a personal connection, as for every connector here, until the
+  several accounts of step 4 above.

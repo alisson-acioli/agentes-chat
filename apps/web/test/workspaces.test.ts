@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { CLOUD_SERVER } from "@agenteschat/client/lib/server";
-import { serverLabel, workspaceGroups } from "@/lib/workspaces";
+import { addWays, serverLabel, workspaceGroups } from "@/lib/workspaces";
 
 const OWN = "https://agentes.exemplo.com.br";
 
@@ -9,7 +9,7 @@ test("this server's workspaces first with their unread counts, then every other 
     here: CLOUD_SERVER,
     orgs: [
       { id: "acme", name: "Acme", logo: "/api/app/org-logos/acme/a.png" },
-      { id: "norte", name: "Estúdio Norte" },
+      { id: "norte", name: "Estúdio Norte", accent: "#f97316" },
     ],
     currentOrgId: "acme",
     unread: [
@@ -32,7 +32,7 @@ test("this server's workspaces first with their unread counts, then every other 
   expect(groups[2]?.rows).toEqual([]);
   expect(groups[0]?.rows).toEqual([
     { id: "acme", name: "Acme", logo: "/api/app/org-logos/acme/a.png", unread: 2, current: true },
-    { id: "norte", name: "Estúdio Norte", logo: null, unread: 3, current: false },
+    { id: "norte", name: "Estúdio Norte", logo: null, accent: "#f97316", unread: 3, current: false },
   ]);
   expect(groups[1]?.rows).toEqual([{ id: "oficina", name: "Oficina", logo: null, unread: 1, current: false }]);
 });
@@ -130,4 +130,21 @@ test("another server's accounts, as the desktop app read them: one group each, n
     [OWN, "u1", true, ["oficina"]],
     [OWN, "u2", true, ["atelie"]],
   ]);
+});
+
+test("Add workspace: create one where the person may, another server only in the desktop app, another account always", () => {
+  const groups = (desktop: boolean) =>
+    workspaceGroups({
+      here: CLOUD_SERVER,
+      orgs: [{ id: "acme", name: "Acme" }],
+      currentOrgId: "acme",
+      unread: null,
+      desktop,
+      others: [],
+    });
+  expect(addWays(undefined, groups(false))).toEqual(["create", "account"]);
+  expect(addWays(true, groups(true))).toEqual(["create", "server", "account"]);
+  // On agentes.chat Cloud while sign-up is by invitation (ADR 0078): nothing to create there, the rest stays.
+  expect(addWays(false, groups(false))).toEqual(["account"]);
+  expect(addWays(false, groups(true))).toEqual(["server", "account"]);
 });

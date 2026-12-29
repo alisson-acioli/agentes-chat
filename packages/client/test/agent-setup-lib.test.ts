@@ -17,7 +17,7 @@ import {
 const t = ((key: string, o?: Record<string, unknown>) =>
   o && Object.keys(o).length ? `${key} ${JSON.stringify(o)}` : key) as unknown as TFunction;
 const W = "agentPage.work.brain.copy";
-const A = "missions.commandApproval";
+const A = "approvalsLevel";
 
 describe("Usar em outros agentes", () => {
   const results: AgentSetupResult[] = [
@@ -73,12 +73,12 @@ describe("Usar em outros agentes", () => {
     expect(sortedResults(withAutonomy).map((r) => r.agentId)).toEqual(["e", "c", "f", "b", "a"]);
     expect(takers(withAutonomy)).toEqual(["f", "e", "c"]);
     const line = (r: AgentSetupResult) => setupResultLine(t, r, { now: "Automático" });
-    const change = (from: string, to: string) => `${W}.autonomy {"from":"${A}.${from}","to":"${A}.${to}"}`;
+    const change = (from: string, to: string) => `${W}.autonomy {"from":"${A}.${from}.title","to":"${A}.${to}.title"}`;
     expect(line({ agentId: "e", status: "same", autonomy: { from: "always", to: "never" } })).toBe(
       `${W}.same · ${change("always", "never")}`,
     );
     expect(line({ agentId: "c", status: "applied", autonomy: { from: "low_risk_auto", to: "never" } })).toBe(
-      `${W}.now {"brain":"Automático"} · ${change("low_risk_auto", "never")}`,
+      `${W}.now {"brain":"Automático"} · ${change("risky", "never")}`,
     );
     expect(line({ agentId: "f", status: "skipped", ...onPc, autonomy: { from: "always", to: "never" } })).toBe(
       `${W}.reasons.other_computer {"computer":"PC"} · ${change("always", "never")}`,
@@ -107,6 +107,7 @@ describe("Usar em outros agentes", () => {
   });
 
   test("on the phone the setup is the agent's saved one, on a computer only", () => {
+    // An older server still sends the removed switch: it is not carried into the setup.
     const view = {
       brain: "claude_code",
       model: "opus",
@@ -125,11 +126,11 @@ describe("Usar em outros agentes", () => {
       model: "opus",
       effort: "high",
       contextTokens: 400_000,
-      fallback: false,
       onlyOwner: true,
     });
     expect(setupOfBrain({ ...view, brain: "model" })).toBeNull();
     expect(setupOfBrain({ ...view, computer: null })).toBeNull();
+    expect(setupOfBrain({ ...view, contextTokens: 120_000 })?.contextTokens).toBeNull();
     // Its Autonomia goes with it.
     expect(setupOfBrain({ ...view, autonomy: "never" })).toMatchObject({ autonomy: "never" });
   });
@@ -142,10 +143,18 @@ describe("a new agent starts with the last setup", () => {
     key: null,
     contextTokens: null,
     computer: { machineId: "m1", name: "MacBook" },
-    account: { id: "acc", label: "Claude", provider: null, mine: true, free: true },
+    account: {
+      id: "acc",
+      label: "Claude",
+      named: false,
+      email: "ana@acme.com",
+      plan: "max",
+      provider: null,
+      mine: true,
+      free: true,
+    },
     ownSignIn: false,
     effort: "high",
-    fallback: true,
   };
 
   const mine = { ownerIsMe: true, usable: new Set(["claude-opus-5-5"]), keys: [{ id: "k" }] };
@@ -171,14 +180,23 @@ describe("a new agent starts with the last setup", () => {
       brain: "claude_code",
       machineId: "m1",
       computer: "MacBook",
-      account: { id: "acc", label: "Claude" },
+      account: {
+        id: "acc",
+        kind: "claude_code",
+        label: "Claude",
+        named: false,
+        email: "ana@acme.com",
+        plan: "max",
+        mine: true,
+        keyHint: null,
+        provider: null,
+      },
       input: {
         brain: "claude_code",
         account: "acc",
         model: "opus",
         effort: "high",
         contextTokens: null,
-        fallback: true,
       },
     });
     expect(newAgentStart(plan, { ...mine, ownerIsMe: false })).toBeNull();
@@ -220,7 +238,17 @@ describe("a new agent starts with the last setup", () => {
       brain: "claude_code" as const,
       machineId: "m1",
       computer: "MacBook",
-      account: { id: "acc", label: "GLM Coding" },
+      account: {
+        id: "acc",
+        kind: "claude_code" as const,
+        label: "GLM Coding",
+        named: false,
+        email: null,
+        plan: null,
+        mine: true,
+        keyHint: null,
+        provider: "zai",
+      },
       input: { brain: "claude_code" as const, model: "sonnet", effort: "medium" as const },
     };
     // The model by the plan that pays for it, never the program it runs in.
@@ -228,7 +256,7 @@ describe("a new agent starts with the last setup", () => {
     expect(say(glm, "zai")).toBe(glmLine);
     expect(say(glm)).toBe('brain.line.claude {"model":"sonnet","plan":"aiAccounts.connect.claude_code"}');
     // Then its Autonomia.
-    const autonomy = (a: string) => `${A}.changed {"value":"${A}.${a}"}`;
+    const autonomy = (a: string) => `missions.commandApproval.changed {"value":"${A}.${a}.title"}`;
     expect(say({ brain: "model", model: "claude-opus-5-5", key: null, contextTokens: null, autonomy: "never" })).toBe(
       `Claude Opus 5.5 · ${autonomy("never")}`,
     );

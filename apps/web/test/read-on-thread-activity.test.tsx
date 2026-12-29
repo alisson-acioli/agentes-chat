@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { setupDom } from "@agenteschat/ui/testing/dom";
 
 setupDom();
@@ -6,14 +6,17 @@ setupDom();
 import {
   ApiError,
   applyUnreadEvent,
+  keys,
   steerStore,
   useMarkChannelRead,
   useMarkThreadRead,
   useThreadActivity,
 } from "@agenteschat/client";
+import { setWindowSeen, watchSight } from "@agenteschat/ui";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { AppProviders } from "@/app/providers";
+import { followWindowSeen } from "@/lib/desktop";
 import { createFakeApi, ENG_ID, GENERAL_ID, ORG_ID, seedState } from "./fake-api";
 import { makeServices, renderApp, settle } from "./render";
 
@@ -32,9 +35,9 @@ function retryAtOnce(services: ReturnType<typeof makeServices>) {
 }
 
 describe("the open conversation reads itself again on a thread's reply", () => {
-  const open = async () => {
+  const open = async (search = "") => {
     const state = seedState();
-    const r = await renderApp(`/org/${ORG_ID}/c/${ENG_ID}`, { api: createFakeApi(state) });
+    const r = await renderApp(`/org/${ORG_ID}/c/${ENG_ID}${search}`, { api: createFakeApi(state) });
     await settle(5);
     const socket = r.sockets.last();
     await act(async () => socket.open());
@@ -46,7 +49,8 @@ describe("the open conversation reads itself again on a thread's reply", () => {
     };
     const reads = (channelId = ENG_ID) =>
       state.calls.filter((c) => c.method === "dms.markRead" && c.args[1] === channelId).length;
-    return { mine, reads };
+    const threadReads = () => state.calls.filter((c) => c.method === "reads.markThreadRead").length;
+    return { mine, reads, threadReads };
   };
   const visibility = (value: "hidden" | "visible") =>
     act(async () => {
@@ -82,6 +86,39 @@ describe("the open conversation reads itself again on a thread's reply", () => {
     await visibility("visible");
     await settle(3);
     expect(reads()).toBeGreaterThan(before);
+  });
+
+  test("in the Windows app, whose page says visible in a hidden window, nothing is marked until it can be seen", async () => {
+    const page = window as { __agentesDesktop?: object; __agentesSeen?: (seen: boolean) => void };
+    const focus = spyOn(document, "hasFocus").mockReturnValue(false);
+    page.__agentesDesktop = { platform: "windows", seen: true };
+    followWindowSeen();
+    const stop = watchSight();
+    try {
+      // Started at login: the messages load before the app says anything of the window.
+      const { mine, reads, threadReads } = await open("?thread=m-1");
+      expect(document.visibilityState).toBe("visible");
+      await mine({ type: "channel.activity", channelId: ENG_ID, threadId: THREAD_ID });
+      expect([reads(), threadReads()]).toEqual([0, 0]);
+      await act(async () => page.__agentesSeen?.(true));
+      await settle(3);
+      expect(reads()).toBeGreaterThan(0);
+      expect(threadReads()).toBeGreaterThan(0);
+      // Closed to the tray, and opened again.
+      await act(async () => page.__agentesSeen?.(false));
+      const before = reads();
+      await mine({ type: "channel.activity", channelId: ENG_ID, threadId: THREAD_ID });
+      expect(reads()).toBe(before);
+      await act(async () => page.__agentesSeen?.(true));
+      await settle(3);
+      expect(reads()).toBeGreaterThan(before);
+    } finally {
+      stop();
+      setWindowSeen(true);
+      delete page.__agentesDesktop;
+      delete page.__agentesSeen;
+      focus.mockRestore();
+    }
   });
 });
 
@@ -156,8 +193,15 @@ describe("a read that didn't reach the server", () => {
     const hooks = renderHook(() => ({ channel: useMarkChannelRead(ORG_ID), thread: useMarkThreadRead(ORG_ID) }), {
       wrapper: ({ children }: { children: ReactNode }) => <AppProviders services={services}>{children}</AppProviders>,
     });
-    return { sent, hooks };
+    return { sent, hooks, qc: services.queryClient };
   };
+  /** The lists a channel's read touches, cached: whether each was set to be read again. */
+  const lists = [keys.channels(ORG_ID), keys.dms(ORG_ID), keys.unreadThreads(ORG_ID)];
+  const seedLists = (qc: ReturnType<typeof makeServices>["queryClient"]) => {
+    for (const key of lists) qc.setQueryData(key, key === lists[2] ? { count: 0, waiting: 0 } : []);
+  };
+  const readAgain = (qc: ReturnType<typeof makeServices>["queryClient"]) =>
+    lists.map((key) => qc.getQueryState(key)?.isInvalidated === true);
   const offline = () => new TypeError("Failed to fetch");
 
   test("is sent again, for a channel and for a thread", async () => {
@@ -184,10 +228,21 @@ describe("a read that didn't reach the server", () => {
     expect(sent.channel).toBe(4);
   });
 
+  test("one that reached it reads no list again: its own `channel.read` sets the rows, and threads keep their unread", async () => {
+    const { hooks, qc } = marking(() => null);
+    seedLists(qc);
+    act(() => hooks.result.current.channel.mutate(ENG_ID));
+    await waitFor(() => expect(hooks.result.current.channel.isSuccess).toBe(true));
+    expect(readAgain(qc)).toEqual([false, false, false]);
+  });
+
   test("a refusal is final: nothing is sent again", async () => {
-    const { sent, hooks } = marking(() => new ApiError(403, "forbidden", "Not a member"));
+    const { sent, hooks, qc } = marking(() => new ApiError(403, "forbidden", "Not a member"));
+    seedLists(qc);
     act(() => hooks.result.current.channel.mutate(ENG_ID));
     await waitFor(() => expect(hooks.result.current.channel.isError).toBe(true));
+    // The rows were cleared ahead of the answer: the lists read again for the truth.
+    expect(readAgain(qc)).toEqual([true, true, false]);
     act(() => hooks.result.current.thread.mutate(THREAD_ID));
     await waitFor(() => expect(hooks.result.current.thread.isError).toBe(true));
     await settle(3);

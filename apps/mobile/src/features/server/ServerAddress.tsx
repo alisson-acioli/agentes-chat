@@ -1,8 +1,10 @@
 import { checkServer, normalizeServer, serverHost } from "@agenteschat/client/lib/server";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { View } from "react-native";
 import { API_URL } from "@/config";
-import { connectToServer, problemText } from "@/features/server";
+import { Quiet } from "@/features/auth/sign-in-parts";
+import { addressProblem, connectToServer, problemText } from "@/features/server";
 import { ALLOW_HTTP, serverUrl } from "@/lib/server";
 import { AuthField } from "@/ui/auth/AuthField";
 import { AuthLink } from "@/ui/auth/AuthLink";
@@ -15,12 +17,22 @@ import { Text } from "@/ui/Text";
 import { useToast } from "@/ui/Toast";
 
 /**
- * "Onde fica o seu agentes.chat?": the team's own server (self-hosted, usually on Tailscale), by address with the
- * URL keyboard open and its return key as the action, or by the QR code the web app shows. The server is checked
- * before anything changes. `onDone` leaves it (back on the sign-in, or closing the sheet it was opened in); `scan`
- * off where the camera's screen can't be pushed (over the waiting splash).
+ * "Onde fica o seu agentes.chat?": the team's own server (self-hosted, usually on Tailscale), by address (the URL
+ * keyboard once the field is tapped, never on its own as the screen opens, its return key as the action), or by the
+ * QR code the web app shows. The server is checked before anything changes. `onDone` leaves it once the server changed
+ * (back to the sign-in under it, or closing the window it was opened in). Pushed, the system's back leaves it; opened
+ * over the waiting splash, where nothing can be pushed, it is a window of its own: no camera (`scan` off), and Cancel
+ * closes it (`onCancel`).
  */
-export function ServerAddress({ onDone, scan = true }: { onDone: () => void; scan?: boolean }) {
+export function ServerAddress({
+  onDone,
+  onCancel,
+  scan = true,
+}: {
+  onDone: () => void;
+  onCancel?: () => void;
+  scan?: boolean;
+}) {
   const { t } = useTranslation();
   const toast = useToast();
   const custom = serverUrl() !== API_URL;
@@ -38,14 +50,17 @@ export function ServerAddress({ onDone, scan = true }: { onDone: () => void; sca
   const submit = async () => {
     if (busy || !address.trim()) return;
     const server = normalizeServer(address, { allowHttp: ALLOW_HTTP });
-    if (!server) return setError(t("mobile.auth.server.invalid"));
+    if (!server) {
+      const refused = addressProblem(address);
+      return setError(t(refused.text, { host: refused.host }));
+    }
     setBusy(true);
     setError(null);
     const check = await checkServer(server);
     if (check.ok) return switchTo(check.server);
     haptics.warning();
     const host = serverHost(check.server);
-    setError(t(problemText(check.problem, check.server), { host }));
+    setError(t(problemText(check.problem, check.server, true), { host }));
     setBusy(false);
   };
 
@@ -53,7 +68,6 @@ export function ServerAddress({ onDone, scan = true }: { onDone: () => void; sca
     <AuthScaffold
       title={t("mobile.auth.server.title")}
       subtitle={t("mobile.auth.server.subtitle")}
-      onBack={() => onDone()}
       agentMode={busy ? "run" : "idle"}
       footer={
         custom && !busy ? (
@@ -81,7 +95,6 @@ export function ServerAddress({ onDone, scan = true }: { onDone: () => void; sca
           enablesReturnKeyAutomatically
           onSubmitEditing={() => void submit()}
           accessibilityLabel={t("mobile.auth.server.label")}
-          autoFocus
         />
       </Locked>
       {error ? (
@@ -89,23 +102,27 @@ export function ServerAddress({ onDone, scan = true }: { onDone: () => void; sca
           {error}
         </Text>
       ) : null}
-      <Button
-        variant="primary"
-        wide
-        label={busy ? t("mobile.auth.server.checking") : t("mobile.auth.server.use")}
-        loading={busy}
-        disabled={!address.trim()}
-        onPress={() => void submit()}
-      />
-      {scan ? (
+      {/* The two buttons 8 apart, as the kit's plated buttons are; the form's 16 is above them. */}
+      <View style={{ gap: 8 }}>
         <Button
-          variant="secondary"
+          variant="primary"
           wide
-          label={t("mobile.auth.server.scan")}
-          disabled={busy}
-          onPress={() => router.push("/scan")}
+          label={busy ? t("mobile.auth.server.checking") : t("mobile.auth.server.use")}
+          loading={busy}
+          disabled={!address.trim()}
+          onPress={() => void submit()}
         />
-      ) : null}
+        {scan ? (
+          <Button
+            variant="secondary"
+            wide
+            label={t("mobile.auth.server.scan")}
+            disabled={busy}
+            onPress={() => router.push("/scan")}
+          />
+        ) : null}
+      </View>
+      {onCancel && !busy ? <Quiet label={t("mobile.common.cancel")} onPress={onCancel} /> : null}
     </AuthScaffold>
   );
 }

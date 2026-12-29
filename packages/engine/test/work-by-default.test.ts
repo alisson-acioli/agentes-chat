@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { ASK_AGAIN } from "@agenteschat/adapters";
 import { eq, schema } from "@agenteschat/db";
 import type { ModelRequest } from "@agenteschat/providers";
 import { systemText } from "@agenteschat/providers";
@@ -12,8 +13,10 @@ import {
   createSetupToolSource,
   createToolGateway,
   drainOutbox,
+  enqueue,
   grantScopes,
   insertMessage,
+  type JobHandlers,
   NEW_AGENT_DEFAULTS,
   postPersonMessage,
   REFUSALS,
@@ -22,6 +25,7 @@ import {
   type RunAuthority,
   replyPolicyFor,
   runAuthorityById,
+  stopError,
   type ToolContext,
   type ToolSource,
   taskNotice,
@@ -60,9 +64,12 @@ async function runOn(id: string, options: { background?: boolean } = {}) {
   return run;
 }
 
-/** Ana asks @dev in #general: a run she is behind. */
-const anaAsks = async (body = "@dev faz o deploy de staging") =>
-  runOn(
+/**
+ * Ana asks @dev in #general: a run she is behind, whose turn is over by the time what it set going comes back (at work,
+ * it would take that in instead of a run of its own).
+ */
+const anaAsks = async (body = "@dev faz o deploy de staging") => {
+  const run = await runOn(
     (
       await insertMessage(f.db, {
         orgId: f.org.id,
@@ -72,6 +79,12 @@ const anaAsks = async (body = "@dev faz o deploy de staging") =>
       })
     ).id,
   );
+  await f.db
+    .update(schema.agentRuns)
+    .set({ status: "done", finishedAt: new Date() })
+    .where(eq(schema.agentRuns.id, run.id));
+  return run;
+};
 
 /** A line @dev wrote on its own (a reminder, an offline notice): nobody is behind what it wakes. */
 const agentLine = (body: string) =>
@@ -166,7 +179,7 @@ describe("work that comes back goes on for the person behind it", () => {
         };
       },
     });
-    await createAgent(
+    const infra = await createAgent(
       f.db,
       f.owner.id,
       f.org.id,
@@ -179,9 +192,27 @@ describe("work that comes back goes on for the person behind it", () => {
       },
       { model: "claude-sonnet-5-5" },
     );
+    // Infra's run waits until its note is no handed work (as one that never reached the person): only then does what
+    // came of it wake @dev (`reportHandOffs`).
+    const held: JobHandlers = {
+      ...f.handlers,
+      "agent_run.execute": async (job, ctx) => {
+        const [run] = await f.db
+          .select({ agentId: schema.agentRuns.agentId })
+          .from(schema.agentRuns)
+          .where(eq(schema.agentRuns.id, String(job.payload.runId)));
+        if (run?.agentId === infra.id) return;
+        await f.handlers["agent_run.execute"]?.(job, ctx);
+      },
+    };
     await postPersonMessage({ db: f.db, pubsub: f.pubsub }, f.owner.id, f.org.id, f.general.id, {
       body: "@dev avisa o infra que o deploy terminou",
     });
+    await drainOutbox(f.db, held);
+    await f.db.update(schema.agentRuns).set({ workId: null }).where(eq(schema.agentRuns.agentId, infra.id));
+    await f.db.delete(schema.agentWorks).where(eq(schema.agentWorks.agentId, infra.id));
+    for (const run of await f.db.select().from(schema.agentRuns).where(eq(schema.agentRuns.agentId, infra.id)))
+      await enqueue(f.db, { orgId: f.org.id, kind: "agent_run.execute", payload: { runId: run.id } });
     await drainOutbox(f.db, f.handlers);
     // What came of the note, back in @dev's conversation (a note's reply, or the answer kind a note may come back as).
     const reply = (await f.db.select().from(schema.messages)).find((m) =>
@@ -389,7 +420,7 @@ describe("work that comes back goes on for the person behind it", () => {
 
   test("Continuar keeps the person who wrote into the stopped run behind the work", async () => {
     f = await setup();
-    // A run its own line started, that Ana wrote into while it worked, ended at its step limit.
+    // A run its own line started, that Ana wrote into while it worked, stopped by her.
     const own = await agentLine("Lembrete: revisar o PR #12.");
     const [stopped] = await f.db
       .insert(schema.agentRuns)
@@ -401,7 +432,8 @@ describe("work that comes back goes on for the person behind it", () => {
         triggerMessageId: own.id,
         trigger: "mention",
         hop: 1,
-        status: "done",
+        status: "canceled",
+        error: stopError({ type: "person", id: f.owner.id }),
         transcript: {
           system: [{ text: "You are Dev." }],
           messages: [{ role: "assistant", content: [{ type: "text", text: "Revisei metade do PR." }] }],
@@ -419,7 +451,7 @@ describe("work that comes back goes on for the person behind it", () => {
       threadId: own.id,
       author: { type: "agent", agentId: f.agent.id, runId: stopped.id, hop: 1 },
       body: "Revisei metade do PR.",
-      meta: { stepLimit: {} },
+      meta: { canceled: { byUserId: f.owner.id } },
     });
     await f.db.update(schema.agentRuns).set({ replyMessageId: reply.id }).where(eq(schema.agentRuns.id, stopped.id));
     expect((await howItWorks(stopped.id)).behind).toEqual({ kind: "person", personId: f.owner.id });
@@ -473,7 +505,7 @@ describe("with nobody behind it, a run works as the agent itself", () => {
     await f.db.update(schema.agents).set({ ownerUserId: bia.id }).where(eq(schema.agents.id, f.agent.id));
     await grantScopes(f.db, f.org.id, f.agent.id, [{ connectionId: null, scope: "sandbox:run" }]);
     const ran: Record<string, unknown>[] = [];
-    // Like run_code: a call that says why asks a person first.
+    // Like run_code: the computer holds a push to main for a person, and the call's why is the card's reason.
     const computer: ToolSource = {
       name: "computer",
       tools: async () => [
@@ -488,8 +520,12 @@ describe("with nobody behind it, a run works as the agent itself", () => {
           },
           scope: "sandbox:run",
           whyAsks: true,
-          execute: async (input) => {
+          execute: async (input, c) => {
             ran.push(input);
+            if (String(input.code).includes("git push") && !c.approved) {
+              const content = `Not run: This push goes to the default branch main: a person approves it first. ${ASK_AGAIN}`;
+              return { content, isError: true, data: { code: "command.approval_needed" } };
+            }
             return { content: "ran" };
           },
         },
@@ -514,7 +550,7 @@ describe("with nobody behind it, a run works as the agent itself", () => {
     if (asked.type !== "approval") throw new Error(`expected an approval, got ${JSON.stringify(asked)}`);
     expect(asked.approval).toMatchObject({ ownerUserId: bia.id, origin: { kind: "unattended" }, why });
     expect(await approverIds(f.db, asked.approval)).toContain(bia.id);
-    expect(ran).toEqual([{ code: "bun test" }]);
+    expect(ran).toEqual([{ code: "bun test" }, { code: "git push origin main", why }]);
   });
 });
 

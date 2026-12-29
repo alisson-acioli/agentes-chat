@@ -1,23 +1,27 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { and, eq, inArray, schema } from "@agenteschat/db";
 import { runMigration } from "@agenteschat/db/testing";
 import {
   addChannelMember,
+  agentGroupViews,
   applyImport,
   createAgent,
+  createAgentGroup,
   createChannel,
   createOrganization,
+  deleteAgentGroup,
   deleteSkill,
   ForbiddenError,
   type ImportInput,
   type ImportPlan,
   insertMessage,
   type MigrationBundle,
+  setAgentAudience,
   setAgentSkills,
   updateMyProfile,
   ValidationError,
 } from "../src";
-import { addMember as addPerson, addUser, everyoneWithout, type Fixture, setup } from "./fixtures";
+import { addMember as addPerson, addUser, everyoneWithout, type Fixture, SECRET, setup } from "./fixtures";
 
 let f: Fixture;
 afterEach(async () => {
@@ -90,7 +94,12 @@ function bundle(over: Partial<MigrationBundle> = {}): MigrationBundle {
   };
 }
 
-const deps = () => ({ db: f.db, blobs: f.artifactDeps.blobs, pubsub: f.pubsub });
+const deps = () => ({
+  db: f.db,
+  blobs: f.artifactDeps.blobs,
+  pubsub: f.pubsub,
+  hooks: { publicUrl: "https://agentes.test", secret: SECRET },
+});
 const run = (input: Partial<ImportInput> & { bundle: MigrationBundle }, actor = f.owner.id) =>
   applyImport(deps(), actor, f.org.id, { dryRun: false, ...input }, { model: DEFAULT_MODEL });
 const byKey = <T extends { kind: string; key: string }>(items: T[]) =>
@@ -419,6 +428,41 @@ describe("planning and applying an import", () => {
     expect(once?.rule).toMatchObject({ freq: "daily", count: 1, start: day, times: ["10:00"] });
   });
 
+  test("a routine another app started by a webhook gets an address of its own; one on a pull request waits for GitHub", async () => {
+    f = await setup();
+    const routine = (key: string, trigger: MigrationBundle["routines"][number]["trigger"]) => ({
+      key,
+      name: key,
+      agent: "scout",
+      prompt: `Faça ${key}.`,
+      channel: null,
+      trigger,
+    });
+    const plan = await run({
+      bundle: bundle({ routines: [routine("hook", { webhook: true }), routine("pr", { event: "github.pr_opened" })] }),
+    });
+    const items = byKey(plan.items);
+    const row = async (key: string) =>
+      (
+        await f.db
+          .select()
+          .from(schema.routines)
+          .where(eq(schema.routines.id, items.get(`routine:${key}`)?.targetId ?? ""))
+      )[0];
+    expect(items.get("routine:hook")?.action).toBe("create");
+    expect(items.get("routine:pr")?.action).toBe("create");
+    const hook = await row("hook");
+    expect(hook).toMatchObject({ triggerType: "event", event: "webhook.received" });
+    // A new address: the other app's never comes.
+    expect(
+      await f.db
+        .select()
+        .from(schema.routineHooks)
+        .where(eq(schema.routineHooks.routineId, hook?.id ?? "")),
+    ).toHaveLength(1);
+    expect(await row("pr")).toMatchObject({ triggerType: "event", event: "github.pr_opened" });
+  });
+
   test("routines past the agent's active limit still arrive, paused, with a note saying why", async () => {
     f = await setup();
     const routines = Array.from({ length: 22 }, (_, i) => ({
@@ -470,6 +514,274 @@ describe("planning and applying an import", () => {
     expect(await counts()).toEqual(before);
     const chunk = await run({ bundle: big, pick: notes.slice(0, 50).map((n) => `note:${n.key}`) });
     expect(chunk.items.every((i) => i.action === "create")).toBe(true);
+  });
+});
+
+describe("how much an imported agent asks", () => {
+  type Agent = MigrationBundle["agents"][number];
+  const asking = (scout: Agent["approvals"], closer: Agent["approvals"]) => {
+    const b = bundle();
+    (b.agents[0] as Agent).approvals = scout;
+    (b.agents[1] as Agent).approvals = closer;
+    return b;
+  };
+  const levels = async (plan: ImportPlan) => {
+    const ids = plan.items.filter((i) => i.kind === "agent").map((i) => i.targetId ?? "");
+    const rows = await f.db
+      .select({ id: schema.agents.id, level: schema.agents.approvalsLevel, own: schema.agents.approvalsLevelOwn })
+      .from(schema.agents)
+      .where(inArray(schema.agents.id, ids));
+    return ids.map((id) => rows.find((r) => r.id === id)).map((r) => [r?.level, r?.own]);
+  };
+
+  test("who manages agents brings the source's level, never-ask included, on create only", async () => {
+    f = await setup();
+    const plan = await run({ bundle: asking("never", "always") });
+    expect(plan.items.filter((i) => i.kind === "agent").map((i) => i.approvals)).toEqual(["never", "always"]);
+    expect(await levels(plan)).toEqual([
+      ["never", true],
+      ["always", true],
+    ]);
+    // Out of the hash, like the model: another level at the source is no change, and an update never touches it.
+    const again = await run({ bundle: asking("always", "never"), dryRun: true });
+    expect(again.items.filter((i) => i.kind === "agent").map((i) => [i.action, i.approvals])).toEqual([
+      ["unchanged", undefined],
+      ["unchanged", undefined],
+    ]);
+    const changed = asking("always", "never");
+    (changed.agents[0] as Agent).instructions = "Ache leads e qualifique.";
+    const update = await run({ bundle: changed });
+    expect(byKey(update.items).get("agent:scout")?.action).toBe("update");
+    expect((await levels(update))[0]).toEqual(["never", true]);
+  });
+
+  test("a member's file may make an agent ask more, never less: never-ask follows the workspace", async () => {
+    f = await setup();
+    const member = await addPerson(f.db, f.org.id, "member");
+    const dry = await run({ bundle: asking("never", "always"), dryRun: true }, member.id);
+    expect(dry.items.filter((i) => i.kind === "agent").map((i) => i.approvals)).toEqual([undefined, "always"]);
+    const plan = await run({ bundle: asking("never", "always") }, member.id);
+    const [scout, closer] = await levels(plan);
+    expect(scout?.[1]).toBe(false);
+    expect(scout?.[0]).not.toBe("never");
+    expect(closer).toEqual(["always", true]);
+    // Set in the agent's own insert, so its creation's audit says it too.
+    const closerId = byKey(plan.items).get("agent:closer")?.targetId ?? "";
+    const [made] = await f.db
+      .select({ details: schema.auditLog.details })
+      .from(schema.auditLog)
+      .where(and(eq(schema.auditLog.action, "agent.created"), eq(schema.auditLog.targetId, closerId)));
+    expect(made?.details).toMatchObject({ approvalsLevel: "always" });
+  });
+});
+
+test("imported agents answer only who imports them; importing again leaves who talks to them as people set it", async () => {
+  f = await setup();
+  const plan = await run({ bundle: bundle() });
+  const scout = byKey(plan.items).get("agent:scout")?.targetId ?? "";
+  const audience = async () => {
+    const [row] = await f.db.select().from(schema.agents).where(eq(schema.agents.id, scout));
+    return [row?.audienceMode, row?.consultable, row?.ownerUserId];
+  };
+  expect(await audience()).toEqual(["owner", false, f.owner.id]);
+  await setAgentAudience(f.db, f.owner.id, f.org.id, scout, { mode: "everyone", userIds: [] });
+  const changed = bundle();
+  if (changed.agents[0]) changed.agents[0].instructions = "Ache leads e qualifique.";
+  expect(byKey((await run({ bundle: changed })).items).get("agent:scout")?.action).toBe("update");
+  expect((await audience())[0]).toBe("everyone");
+});
+
+describe("the department an agent had", () => {
+  type Agent = MigrationBundle["agents"][number];
+  const inDepartments = (scout: string, closer: string) => {
+    const b = bundle();
+    (b.agents[0] as Agent).department = scout;
+    (b.agents[1] as Agent).department = closer;
+    return b;
+  };
+  const planned = (plan: ImportPlan) => plan.items.filter((i) => i.kind === "agent").map((i) => i.department);
+  const agentId = (plan: ImportPlan, key: string) => byKey(plan.items).get(`agent:${key}`)?.targetId ?? "";
+  const groups = async () => (await agentGroupViews(f.db, f.org.id)).map((g) => [g.name, g.agentIds]);
+
+  test("the workspace's own of that name, whatever its case; else one made with every agent that names it", async () => {
+    f = await setup();
+    await createAgentGroup({ db: f.db }, f.owner.id, f.org.id, { name: "Vendas", agentIds: [f.agent.id] });
+    const dry = await run({ bundle: inDepartments(" vendas ", "Suporte"), dryRun: true });
+    expect(planned(dry)).toEqual(["Vendas", "Suporte"]);
+    expect(await groups()).toEqual([["Vendas", [f.agent.id]]]);
+    const plan = await run({ bundle: inDepartments(" vendas ", "Suporte") });
+    expect(await groups()).toEqual([
+      ["Vendas", [f.agent.id, agentId(plan, "scout")]],
+      ["Suporte", [agentId(plan, "closer")]],
+    ]);
+  });
+
+  test("two agents of a new one land in it together, however each writes it", async () => {
+    f = await setup();
+    const plan = await run({ bundle: inDepartments("Suporte", "SUPORTE") });
+    expect(planned(plan)).toEqual(["Suporte", "Suporte"]);
+    expect(await groups()).toEqual([["Suporte", [agentId(plan, "scout"), agentId(plan, "closer")]]]);
+  });
+
+  test("a name cut in the middle of an emoji is still one department for every agent that names it", async () => {
+    f = await setup();
+    const name = `${"x".repeat(79)}🚀 e mais`;
+    const plan = await run({ bundle: inDepartments(name, name) });
+    expect(planned(plan)).toEqual(["x".repeat(79), "x".repeat(79)]);
+    expect(await groups()).toEqual([["x".repeat(79), [agentId(plan, "scout"), agentId(plan, "closer")]]]);
+  });
+
+  /** Runs `change` right after the import read the departments to put its first agent in one, before it does. */
+  const afterItReads = (change: () => Promise<unknown>) => {
+    const select = f.db.select.bind(f.db);
+    let done: Promise<unknown> | undefined;
+    const spy = spyOn(f.db, "select").mockImplementation(((fields?: Record<string, unknown>) => {
+      const query = fields ? select(fields as never) : select();
+      if (done || !fields || Object.keys(fields).join() !== "id,name") return query;
+      const from = query.from.bind(query);
+      query.from = ((table: never) => {
+        const read = from(table);
+        if ((table as unknown) !== schema.agentGroups) return read;
+        const where = read.where.bind(read);
+        read.where = ((filter: never) =>
+          where(filter).then(async (rows) => {
+            done ??= change();
+            await done;
+            return rows;
+          })) as never;
+        return read;
+      }) as never;
+      return query;
+    }) as typeof f.db.select);
+    return { changed: () => done !== undefined, restore: () => spy.mockRestore() };
+  };
+  const scoutHas = async (plan: ImportPlan) => {
+    const id = agentId(plan, "scout");
+    const [agent] = await f.db
+      .select({ appearance: schema.agents.appearance, groupId: schema.agents.groupId })
+      .from(schema.agents)
+      .where(eq(schema.agents.id, id));
+    const on = await f.db
+      .select({ skillId: schema.agentSkills.skillId })
+      .from(schema.agentSkills)
+      .where(and(eq(schema.agentSkills.agentId, id), eq(schema.agentSkills.enabled, true)));
+    return { color: agent?.appearance?.color, groupId: agent?.groupId, skills: on.map((s) => s.skillId) };
+  };
+
+  test("deleted while the import runs: the agent still comes whole, in none", async () => {
+    f = await setup();
+    const [sales] = await createAgentGroup({ db: f.db }, f.owner.id, f.org.id, { name: "Vendas" });
+    const { changed, restore } = afterItReads(() =>
+      deleteAgentGroup({ db: f.db }, f.owner.id, f.org.id, sales?.id ?? ""),
+    );
+    const b = bundle();
+    (b.agents[0] as Agent).department = "Vendas";
+    const plan = await run({ bundle: b });
+    restore();
+    expect(changed()).toBe(true);
+    expect(byKey(plan.items).get("agent:scout")?.action).toBe("create");
+    expect(planned(plan)).toEqual([undefined, undefined]);
+    expect(await groups()).toEqual([]);
+    const skill = byKey(plan.items).get("skill:weekly")?.targetId;
+    expect(await scoutHas(plan)).toEqual({ color: "rose", groupId: null, skills: [skill as string] });
+  });
+
+  test("who stops managing agents while the import runs: the agent still comes whole, in none", async () => {
+    f = await setup();
+    const admin = await addPerson(f.db, f.org.id, "admin");
+    await createAgentGroup({ db: f.db }, f.owner.id, f.org.id, { name: "Vendas" });
+    const { changed, restore } = afterItReads(() =>
+      f.db
+        .delete(schema.organizationMemberRoles)
+        .where(
+          and(eq(schema.organizationMemberRoles.orgId, f.org.id), eq(schema.organizationMemberRoles.userId, admin.id)),
+        ),
+    );
+    const plan = await run({ bundle: inDepartments("Vendas", "Vendas") }, admin.id);
+    restore();
+    expect(changed()).toBe(true);
+    expect(plan.items.filter((i) => i.kind === "agent").map((i) => i.action)).toEqual(["create", "create"]);
+    expect(planned(plan)).toEqual([undefined, undefined]);
+    expect(await groups()).toEqual([["Vendas", []]]);
+    expect(await scoutHas(plan)).toMatchObject({ color: "rose", groupId: null });
+  });
+
+  test("only when the agent is made: another one at the source is no change, and an update leaves it", async () => {
+    f = await setup();
+    const first = await run({ bundle: bundle() });
+    expect(planned(first)).toEqual([undefined, undefined]);
+    const again = await run({ bundle: inDepartments("Suporte", "Suporte"), dryRun: true });
+    expect(again.items.filter((i) => i.kind === "agent").map((i) => i.action)).toEqual(["unchanged", "unchanged"]);
+    const changed = inDepartments("Suporte", "Suporte");
+    (changed.agents[0] as Agent).instructions = "Ache leads e qualifique.";
+    const update = await run({ bundle: changed });
+    expect(byKey(update.items).get("agent:scout")?.action).toBe("update");
+    expect(planned(update)).toEqual([undefined, undefined]);
+    expect(await groups()).toEqual([]);
+  });
+
+  test("room for one more only: the first new one of the import takes it", async () => {
+    f = await setup();
+    await f.db
+      .insert(schema.agentGroups)
+      .values(Array.from({ length: 49 }, (_, i) => ({ orgId: f.org.id, name: `Setor ${i}`, position: i })));
+    expect(planned(await run({ bundle: inDepartments("Suporte", "Vendas") }))).toEqual(["Suporte", undefined]);
+    expect((await groups()).filter(([, ids]) => ids?.length)).toHaveLength(1);
+  });
+
+  test("who makes agents without managing them brings none", async () => {
+    f = await setup();
+    const member = await addPerson(f.db, f.org.id, "member");
+    const plan = await run({ bundle: inDepartments("Suporte", "Vendas") }, member.id);
+    expect(plan.items.filter((i) => i.kind === "agent").map((i) => i.action)).toEqual(["create", "create"]);
+    expect(planned(plan)).toEqual([undefined, undefined]);
+    expect(await groups()).toEqual([]);
+  });
+
+  test("two here with one name, or a name that looks like a key: none; a long name is cut", async () => {
+    f = await setup();
+    await f.db.insert(schema.agentGroups).values([
+      { orgId: f.org.id, name: "Suporte", position: 0 },
+      { orgId: f.org.id, name: "suporte", position: 1 },
+    ]);
+    const dry = (scout: string, closer: string) => run({ bundle: inDepartments(scout, closer), dryRun: true });
+    expect(planned(await dry("Suporte", "x".repeat(200)))).toEqual([undefined, "x".repeat(80)]);
+    expect(planned(await dry("sk-ant-fake-key-for-tests-0000", "  "))).toEqual([undefined, undefined]);
+  });
+
+  test("cut short after its agents, it has already put them there", async () => {
+    f = await setup();
+    const select = f.db.select.bind(f.db);
+    let cut = true;
+    // What turns the imported skills on for their agents: the first read after every item.
+    const spy = spyOn(f.db, "select").mockImplementation(((fields?: Record<string, unknown>) => {
+      if (cut && fields && Object.keys(fields).join() === "agentId,skillId") {
+        cut = false;
+        throw new Error("connection lost");
+      }
+      return fields ? select(fields as never) : select();
+    }) as typeof f.db.select);
+    await expect(run({ bundle: inDepartments("Suporte", "Suporte") })).rejects.toThrow("connection lost");
+    const again = await run({ bundle: inDepartments("Suporte", "Suporte") });
+    spy.mockRestore();
+    expect(cut).toBe(false);
+    expect(again.items.filter((i) => i.kind === "agent").map((i) => i.action)).toEqual(["unchanged", "unchanged"]);
+    expect(await groups()).toEqual([["Suporte", [agentId(again, "scout"), agentId(again, "closer")]]]);
+  });
+
+  test("a workspace with no room for one more still gets the agents, in none, and the plan says so before", async () => {
+    f = await setup();
+    await f.db
+      .insert(schema.agentGroups)
+      .values(Array.from({ length: 50 }, (_, i) => ({ orgId: f.org.id, name: `Setor ${i}`, position: i })));
+    expect(planned(await run({ bundle: inDepartments("Suporte", "Setor 7"), dryRun: true }))).toEqual([
+      undefined,
+      "Setor 7",
+    ]);
+    const plan = await run({ bundle: inDepartments("Suporte", "Setor 7") });
+    expect(plan.items.filter((i) => i.kind === "agent").map((i) => i.action)).toEqual(["create", "create"]);
+    expect(planned(plan)).toEqual([undefined, "Setor 7"]);
+    expect((await groups()).filter(([, ids]) => ids?.length)).toEqual([["Setor 7", [agentId(plan, "closer")]]]);
   });
 });
 

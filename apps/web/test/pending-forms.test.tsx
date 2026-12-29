@@ -59,14 +59,14 @@ describe("a form whose action is on its way", () => {
     expect(off(field)).toBe(false);
   });
 
-  test("a dialog: its fields are off, Cancelar and × stay, and a failure gives them back", async () => {
+  test("a dialog: its fields and Cancelar are off, × stays, and a failure gives them back", async () => {
     const api = createFakeApi(seedState());
     const call = held<never>();
     api.chat.createChannel = () => call.answer;
     await renderApp(`/org/${ORG_ID}/c/${GENERAL_ID}`, { api });
     await settle(8);
     const nav = screen().getByRole("navigation", { name: "Navegação do workspace" });
-    const plus = within(nav).getByRole("button", { name: "Novo canal ou categoria" });
+    const plus = within(nav).getByRole("button", { name: "Novo canal" });
     await act(async () => {
       fireEvent.keyDown(plus, { key: "Enter" });
       fireEvent.keyUp(plus, { key: "Enter" });
@@ -80,7 +80,7 @@ describe("a form whose action is on its way", () => {
     await act(async () => fireEvent.submit(name.closest("form") as HTMLFormElement));
     expect(off(name)).toBe(true);
     expect(name.value).toBe("lancamento");
-    expect(off(dialog.getByRole("button", { name: "Cancelar" }))).toBe(false);
+    expect(off(dialog.getByRole("button", { name: "Cancelar" }))).toBe(true);
     expect(off(dialog.getByRole("button", { name: "Fechar" }))).toBe(false);
     await call.fail(new Error("no"));
     await settle(3);

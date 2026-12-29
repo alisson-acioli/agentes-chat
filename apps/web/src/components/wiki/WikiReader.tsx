@@ -8,6 +8,7 @@ import { type AudienceChoice, EVERYONE } from "@agenteschat/client/lib/who-sees"
 import { isImportedPage, leafTitle, wikiImportOf } from "@agenteschat/client/lib/wiki";
 import {
   Avatar,
+  AvatarStack,
   Button,
   Chip,
   Dialog,
@@ -16,16 +17,18 @@ import {
   Diff,
   diffLines,
   EmptyState,
+  HintLine,
   Icon,
-  Kbd,
   Locked,
-  Menu,
+  MoreMenu,
   modKey,
   Popover,
+  scrollMotion,
+  useAutoGrow,
 } from "@agenteschat/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useApi } from "@/api/context";
 import { renderIdRef } from "@/chat/IdRef";
@@ -37,7 +40,7 @@ import { ErrorState, LoadingList, LoadingPage } from "@/components/Loading";
 import { useOrg } from "@/components/org-context";
 import { WhoSeesButton, WhoSeesDialog } from "@/components/WhoSees";
 import { WikiEditor } from "@/components/WikiEditor";
-import { useWikiLinkRenderer } from "@/components/WikiLinks";
+import { renderWikiLink } from "@/components/WikiLinks";
 import { readComposerDraft, writeComposerDraft } from "@/hooks/useComposerDraft";
 import { useDirectory } from "@/hooks/useDirectory";
 import { useRightHandLook } from "@/hooks/useRightHandLook";
@@ -114,7 +117,7 @@ export function useNoteText() {
 function Embed({ id, name, block }: { id: string; name: string; block: boolean }) {
   const { t } = useTranslation();
   const { org } = useOrg();
-  const image = /\.(png|jpe?g|gif|webp)$/i.test(name);
+  const image = /\.(png|jpe?g|gif|webp|avif|bmp)$/i.test(name);
   const type = image ? `image/${name.split(".").pop()?.toLowerCase().replace("jpg", "jpeg")}` : "";
   const preview = usePreviewUrl(id, 1, type, image);
   const card = (
@@ -148,14 +151,13 @@ function Embed({ id, name, block }: { id: string; name: string; block: boolean }
 /** `![[…]]`: attachments imported to the Drive; another note embedded shows as its link. */
 function useEmbedRenderer(attachments: Record<string, string> | undefined): EmbedRenderer {
   const { t } = useTranslation();
-  const wikiLink = useWikiLinkRenderer();
   return (target, key, block) => {
     const name = leafTitle(target);
     const id =
       attachments?.[target] ??
       Object.entries(attachments ?? {}).find(([k]) => leafTitle(k).toLowerCase() === name.toLowerCase())?.[1];
     if (id) return <Embed key={key} id={id} name={name} block={block} />;
-    if (!isAttachmentName(target)) return wikiLink(target, name, key);
+    if (!isAttachmentName(target)) return renderWikiLink(target, name, key);
     return (
       <span key={key} className="wiki-embed wiki-embed--missing" title={t("wiki.embedMissing")}>
         <span className="wiki-embed__thumb">
@@ -205,7 +207,7 @@ export function PageOutline({ items }: { items: { level: number; text: string; i
             const el = document.getElementById(h.id);
             if (!el) return;
             e.preventDefault();
-            el.scrollIntoView({ behavior: "smooth", block: "start" });
+            el.scrollIntoView({ behavior: scrollMotion(), block: "start" });
             setCurrent(h.id);
           }}
         >
@@ -255,7 +257,7 @@ function UsesRows({ page }: { page: WikiPageData }) {
   const max = reads?.agents[0]?.count ?? 1;
   const last = reads?.last;
   const lastAgent = last ? dir.agentById.get(last.agentId) : undefined;
-  if (!reads || reads.total === 0) return <p className="wiki-about__empty">{t("wiki.uses.none")}</p>;
+  if (!reads || reads.total === 0) return null;
   return (
     <>
       {reads.agents.slice(0, 5).map((r) => (
@@ -314,12 +316,7 @@ function PageMeta({
       : access.limited
         ? t("wiki.restrictedHint")
         : t("wiki.access.everyoneHint");
-  const accessInner = (
-    <>
-      <Icon name={access.limited ? "eye" : "audienceEveryone"} size={14} />
-      {access.label}
-    </>
-  );
+  const accessIcon = access.limited ? "lock" : "audienceEveryone";
   return (
     <div className="wiki-meta">
       <AuthorLine a={page.updatedBy} />
@@ -331,21 +328,24 @@ function PageMeta({
       >
         {t("wiki.editedWhen", { when: relativeTime(t, i18n.language, page.updatedAt) })}
       </button>
-      <span className="wiki-meta__dot" aria-hidden="true" />
+      {/* Who sees it, in words, why behind its ⓘ; whoever may change it opens Quem vê from it. */}
       {chooseAudience ? (
         <button
           type="button"
-          className="wiki-chip wiki-chip--line"
-          data-limited={access.limited || undefined}
+          className="wiki-meta__when wiki-meta__access"
           title={accessTitle}
           aria-label={t("wiki.access.label", { who: access.label })}
           onClick={onAudience}
         >
-          {accessInner}
+          <Icon name={accessIcon} size={16} />
+          <span>{access.label}</span>
         </button>
       ) : (
-        <span className="wiki-chip wiki-chip--line" data-limited={access.limited || undefined} title={accessTitle}>
-          {accessInner}
+        <span className="wiki-meta__access">
+          <Icon name={accessIcon} size={16} />
+          <HintLine name={t("common.about", { label: access.label })} hint={accessTitle}>
+            {access.label}
+          </HintLine>
         </span>
       )}
       {reads && reads.total > 0 && (
@@ -355,7 +355,7 @@ function PageMeta({
           className="wiki-uses-pop"
           trigger={
             <button type="button" className="wiki-chip wiki-chip--line" title={t("wiki.uses.title")}>
-              <span className="wiki-chip__crew">
+              <AvatarStack className="wiki-chip__crew">
                 {reads.agents.slice(0, 3).map((r) => (
                   <AgentAvatar
                     key={r.agentId}
@@ -364,7 +364,7 @@ function PageMeta({
                     size="xs"
                   />
                 ))}
-              </span>
+              </AvatarStack>
               {t("wiki.uses.week", { count: reads.total })}
             </button>
           }
@@ -418,8 +418,7 @@ function Backlinks({ page }: { page: WikiPageData }) {
   const { t } = useTranslation();
   const { org } = useOrg();
   const dir = useDirectory(org.id);
-  if (page.backlinks.length === 0)
-    return <p className="wiki-about__empty">{t("wiki.noBacklinksHint", { title: page.title })}</p>;
+  if (page.backlinks.length === 0) return null;
   return (
     <div className="wiki-refs">
       {page.backlinks.map((b) => {
@@ -482,64 +481,32 @@ function Backlinks({ page }: { page: WikiPageData }) {
   );
 }
 
-function ShortHistory({ page, onOpen }: { page: WikiPageData; onOpen: () => void }) {
-  const { t, i18n } = useTranslation();
-  const { org } = useOrg();
-  const history = useWikiHistory(org.id, page.slug, true);
-  const names = useNames();
-  const note = useNoteText();
-  const versions = (history.data ?? []).slice(0, 3);
-  return (
-    <>
-      {history.isLoading && <LoadingList count={2} />}
-      <div className="wiki-hist">
-        {versions.map((v) => {
-          const { name, behalf } = names(v.author);
-          return (
-            <button key={v.version} type="button" className="wiki-hist__item" onClick={onOpen}>
-              <AuthorAvatar a={v.author} />
-              <span>
-                <b>{name}</b>
-                {behalf ? ` ${t("wiki.atRequestOf")} ${behalf}` : ""}
-                {note(v) ? ` · ${note(v)}` : ""}
-                <small>
-                  v{v.version} · {relativeTime(t, i18n.language, v.at)}
-                </small>
-              </span>
-            </button>
-          );
-        })}
-      </div>
-      {page.version > 3 && (
-        <Button variant="link" className="wiki-about__more" onClick={onOpen}>
-          {t("wiki.allVersions", { count: page.version })}
-        </Button>
-      )}
-    </>
-  );
-}
-
-/** "Sobre a página", after the text: the agents that use it, where it is mentioned, its history and authors. */
-function PageAbout({ page, onHistory }: { page: WikiPageData; onHistory: () => void }) {
+/**
+ * "Sobre a página", after the text: the agents that use it and where it is mentioned, each only when there is some.
+ * Its history opens from "editou" under the title and from the page's menu.
+ */
+function PageAbout({ page }: { page: WikiPageData }) {
   const { t } = useTranslation();
-  const authorLabel = useAuthorLabel();
+  const used = (page.reads?.total ?? 0) > 0;
+  const mentioned = page.backlinks.length > 0;
+  if (!used && !mentioned) return null;
   return (
     <section className="wiki-about" aria-label={t("wiki.aside")}>
-      <section className="wiki-about__block" aria-label={t("wiki.uses.title")}>
-        <span className="wiki-label">{t("wiki.uses.title")}</span>
-        <UsesRows page={page} />
-      </section>
-      <section className="wiki-about__block" aria-label={t("wiki.backlinks")}>
-        <span className="wiki-label">
-          {t("wiki.backlinks")} <span className="wiki-label__n ac-num">{page.backlinks.length}</span>
-        </span>
-        <Backlinks page={page} />
-      </section>
-      <section className="wiki-about__block" aria-label={t("wiki.history")}>
-        <span className="wiki-label">{t("wiki.history")}</span>
-        <ShortHistory page={page} onOpen={onHistory} />
-        <p className="wiki-about__note">{page.authors.map((a) => authorLabel(a)).join(" · ")}</p>
-      </section>
+      {used && (
+        <section className="wiki-about__block" aria-label={t("wiki.uses.title")}>
+          <span className="wiki-label">{t("wiki.uses.title")}</span>
+          <UsesRows page={page} />
+        </section>
+      )}
+      {mentioned && (
+        <section className="wiki-about__block" aria-label={t("wiki.backlinks")}>
+          <span className="wiki-label">
+            {t("wiki.backlinks")}
+            <span className="wiki-label__n ac-num"> {page.backlinks.length}</span>
+          </span>
+          <Backlinks page={page} />
+        </section>
+      )}
     </section>
   );
 }
@@ -558,13 +525,7 @@ function TitleField({
 }) {
   const { t } = useTranslation();
   const ref = useRef<HTMLTextAreaElement>(null);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: grows with the text
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${el.scrollHeight}px`;
-  }, [value]);
+  useAutoGrow(ref, value);
   useEffect(() => {
     if (autoFocus) ref.current?.focus();
   }, [autoFocus]);
@@ -641,7 +602,6 @@ export function WikiReader({
   const navigate = useNavigate();
   const page = useWikiPage(org.id, slug ?? null);
   const action = useWikiAction(org.id);
-  const wikiLink = useWikiLinkRenderer();
   const isNew = !slug;
   const p = page.data;
   const savedKey = `wiki:${p?.id ?? "new"}`;
@@ -812,7 +772,7 @@ export function WikiReader({
     if (page.error instanceof ApiError && page.error.code === "wiki.no_access") {
       return (
         <div className="wiki-doc">
-          <EmptyState icon="lock" title={t("wiki.noAccessTitle")}>
+          <EmptyState icon="lock" size="page" title={t("wiki.noAccessTitle")}>
             {t("wiki.noAccessText")}
           </EmptyState>
         </div>
@@ -941,7 +901,11 @@ export function WikiReader({
     actions = (
       <>
         {(dirty || recovered) && (
-          <span className="wiki-top__status" aria-live="polite">
+          <span
+            className="wiki-top__status"
+            aria-live="polite"
+            title={recovered ? t("wiki.draftRecovered") : t("wiki.draftKept")}
+          >
             <Icon name="check" size={14} />
             <span className="wiki-top__status-text">{recovered ? t("wiki.draftRecovered") : t("wiki.draftKept")}</span>
           </span>
@@ -965,9 +929,14 @@ export function WikiReader({
         >
           {t("common.cancel")}
         </Button>
-        <Button variant="primary" loading={action.isPending} disabled={action.isPending} onClick={() => void save()}>
+        <Button
+          variant="primary"
+          kbd={[modKey(), "S"]}
+          loading={action.isPending}
+          disabled={action.isPending}
+          onClick={() => void save()}
+        >
           {t("common.save")}
-          <Kbd>{`${modKey()} S`}</Kbd>
         </Button>
       </>
     );
@@ -977,15 +946,11 @@ export function WikiReader({
         {writes && (
           <Button icon="edit" onClick={startEdit}>
             {t("wiki.edit")}
-            <Kbd>E</Kbd>
           </Button>
         )}
-        <Menu
-          label={t("wiki.more")}
-          trigger={<Button iconOnly icon="more" aria-label={t("wiki.more")} title={t("wiki.more")} />}
-        >
+        <MoreMenu label={t("wiki.more")}>
           <MenuEntries entries={pageEntries(p)} />
-        </Menu>
+        </MoreMenu>
       </>
     );
   }
@@ -1004,11 +969,14 @@ export function WikiReader({
             <Link to="/org/$orgId/wiki" params={{ orgId: org.id }}>
               {t("wiki.title")}
             </Link>
-            {crumbs.map((c, i) => (
-              <span key={crumbs.slice(0, i + 1).join("/")}>
-                <span aria-hidden="true">/</span> {c}
-              </span>
-            ))}
+            {/* While editing, the folder is the picker's under the title, and the bar stays one line: the editor's
+                toolbar sticks right under it. */}
+            {!editing &&
+              crumbs.map((c, i) => (
+                <span key={crumbs.slice(0, i + 1).join("/")}>
+                  <span aria-hidden="true">/</span> {c}
+                </span>
+              ))}
           </div>
           <div className="wiki-top__acts">{actions}</div>
         </div>
@@ -1052,7 +1020,6 @@ export function WikiReader({
                 autoFocus
               />
             )}
-            {mode === "visual" && <p className="wiki-hintline small muted">{t("wiki.rich.hint", { key: modKey() })}</p>}
           </Locked>
         ) : (
           p && (
@@ -1069,12 +1036,19 @@ export function WikiReader({
               />
               <div className="wiki-page__body wiki-prose">
                 {p.body.trim() ? (
-                  <Markdown source={p.body} wikiLink={wikiLink} embed={embed} idRef={renderIdRef} title={p.title} />
+                  <Markdown
+                    source={p.body}
+                    wikiLink={renderWikiLink}
+                    embed={embed}
+                    idRef={renderIdRef}
+                    title={p.title}
+                    autoDrawDiagrams
+                  />
                 ) : (
                   <p className="muted">{t("wiki.emptyPage")}</p>
                 )}
               </div>
-              <PageAbout page={p} onHistory={() => setHistoryOpen(true)} />
+              <PageAbout page={p} />
             </>
           )
         )}
@@ -1121,7 +1095,7 @@ export function WikiReader({
           title={t("wiki.deleteTitle", { title: p.title })}
           description={t("wiki.deleteText")}
           closeLabel={t("common.close")}
-          width={440}
+          size="sm"
         >
           <DialogFooter>
             <Button disabled={deleting} onClick={() => setConfirmDelete(false)}>
@@ -1189,7 +1163,6 @@ function ConflictDialog({
       title={t("wiki.conflictTitle")}
       description={t("wiki.conflictText", { who: authorLabel(theirs.updatedBy) })}
       closeLabel={t("common.close")}
-      width={760}
     >
       <DialogBody>
         <Diff
@@ -1218,13 +1191,21 @@ function HistoryDialog({ page, open, onClose }: { page: WikiPageData; open: bool
   const names = useNames();
   const note = useNoteText();
   const [diff, setDiff] = useState<{ version: number; before: string; after: string } | null>(null);
+  const [failed, setFailed] = useState<{ version: number; error: unknown } | null>(null);
   useEffect(() => {
-    if (!open) setDiff(null);
+    if (open) return;
+    setDiff(null);
+    setFailed(null);
   }, [open]);
   const show = async (version: number) => {
-    const after = await api.wiki.version(org.id, page.slug, version);
-    const before = version > 1 ? await api.wiki.version(org.id, page.slug, version - 1) : { body: "" };
-    setDiff({ version, before: before.body, after: after.body });
+    setFailed(null);
+    try {
+      const after = await api.wiki.version(org.id, page.slug, version);
+      const before = version > 1 ? await api.wiki.version(org.id, page.slug, version - 1) : { body: "" };
+      setDiff({ version, before: before.body, after: after.body });
+    } catch (error) {
+      setFailed({ version, error });
+    }
   };
   return (
     <Dialog
@@ -1233,12 +1214,17 @@ function HistoryDialog({ page, open, onClose }: { page: WikiPageData; open: bool
       title={t("wiki.historyTitle", { title: page.title })}
       description={t("wiki.historyText")}
       closeLabel={t("common.close")}
-      width={900}
+      size="lg"
     >
       <DialogBody>
         <div className="wiki-history">
           <ol className="wiki-history__list">
             {history.isLoading && <LoadingList count={3} />}
+            {history.isError && !history.data && (
+              <li>
+                <ErrorState error={history.error} onRetry={() => void history.refetch()} />
+              </li>
+            )}
             {(history.data ?? []).map((v) => {
               const { name, behalf } = names(v.author);
               return (
@@ -1262,7 +1248,9 @@ function HistoryDialog({ page, open, onClose }: { page: WikiPageData; open: bool
             })}
           </ol>
           <div className="wiki-history__diff">
-            {diff ? (
+            {failed ? (
+              <ErrorState error={failed.error} onRetry={() => void show(failed.version)} />
+            ) : diff ? (
               <Diff
                 lines={diffLines(diff.before.split("\n"), diff.after.split("\n"))}
                 addedLabel={t("wiki.added")}

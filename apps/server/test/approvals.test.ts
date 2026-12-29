@@ -35,7 +35,10 @@ beforeEach(async () => {
         toolUses: [
           {
             name: "github_merge_pr",
-            input: { pr: 42, why: "CI passed and the review is done: merging ships the fix today." },
+            input: {
+              pr: last.includes("43") ? 43 : 42,
+              why: "CI passed and the review is done: merging ships the fix today.",
+            },
           },
         ],
       };
@@ -73,6 +76,46 @@ test("approvals API: list, approve (resumes the run), and decisions are final", 
   expect((await owner(`/api/app/organizations/${orgId}/approvals/${id}/refuse`, { json: {} })).status).toBe(409);
   const one = (await (await owner(`/api/app/organizations/${orgId}/approvals/${id}`)).json()) as { status: string };
   expect(one.status).toBe("approved");
+});
+
+test("approvals API: one that holds something from inside is approved by itself, by who says they read it", async () => {
+  const owner = browser(t);
+  await signUp(owner, "owner@example.com");
+  const { orgId, channelId, agentId } = await seedOrg(owner);
+  await grantScopes(t.db, orgId, agentId, [{ connectionId: null, scope: "github:pr.merge" }]);
+  await owner(`/api/app/organizations/${orgId}/channels/${channelId}/messages`, { json: { body: "@dev merge 42" } });
+  await t.drain();
+  await t.db.update(schema.approvals).set({ origin: { kind: "unattended", stranger: true, inside: true } });
+  const api = async (path: string, json?: Record<string, unknown>) => {
+    const response = await owner(`/api/app/organizations/${orgId}/approvals${path}`, json && { json });
+    return { status: response.status, body: await response.json() };
+  };
+  const { body: list } = await api("?status=pending");
+  const [card] = (list as { approvals: { id: string }[] }).approvals;
+  expect(card).toMatchObject({ readFirst: true, learns: false, origin: null });
+  const id = card?.id ?? "";
+  expect(await api(`/${id}/approve`, {})).toMatchObject({
+    status: 409,
+    body: { error: { code: "approval.read_first" } },
+  });
+  expect(await api("/decide", { ids: [id], decision: "approve" })).toMatchObject({
+    status: 200,
+    body: { approvals: [], skipped: [id] },
+  });
+  // An email with files also takes that they were named, which an app older than them never says.
+  const [asked] = await t.db.select().from(schema.approvals);
+  const email = { tool: "mail_own_send", params: { file_ids: [crypto.randomUUID()] } };
+  await t.db.update(schema.approvals).set(email);
+  expect(await api(`/${id}/approve`, { read: true })).toMatchObject({ status: 409 });
+  await t.db.update(schema.approvals).set({ origin: null });
+  expect(await api("/decide", { ids: [id], decision: "approve" })).toMatchObject({ body: { skipped: [id] } });
+  await t.db.update(schema.approvals).set({ origin: asked?.origin, tool: asked?.tool, params: asked?.params });
+  expect(await api(`/${id}/approve`, { read: true, files: true })).toMatchObject({
+    status: 200,
+    body: { status: "approved" },
+  });
+  await t.drain();
+  expect(merged).toEqual([{ pr: 42 }]);
 });
 
 test("approvals API: an action approved ahead is on its routine and withdrawn with cancel before its time", async () => {
@@ -266,4 +309,36 @@ test("approvals API: the right hand approves for me, within what I set (ADR 0139
   expect(await set.json()).toMatchObject({ enabled: true, newAgents: false, guidance: "Nada duplicado." });
   const undo = `/api/app/organizations/${orgId}/right-hand-decisions/${crypto.randomUUID()}/undo`;
   expect((await ana(undo, { json: {} })).status).toBe(404);
+});
+
+test("approvals API: 'Rodar este agora' runs an approved action waiting behind another conversation's request", async () => {
+  const owner = browser(t);
+  await signUp(owner, "owner@example.com");
+  const { orgId, channelId, agentId } = await seedOrg(owner);
+  await grantScopes(t.db, orgId, agentId, [{ connectionId: null, scope: "github:pr.merge" }]);
+  const post = (body: string) =>
+    owner(`/api/app/organizations/${orgId}/channels/${channelId}/messages`, { json: { body } });
+  await post("@dev merge 42");
+  await t.drain();
+  await post("@dev merge 43");
+  await t.drain();
+  type View = { id: string; messageId: string; afterIds: string[]; canRunNow: boolean; status: string };
+  const listed = async () =>
+    ((await (await owner(`/api/app/organizations/${orgId}/approvals`)).json()) as { approvals: View[] }).approvals;
+  const [later, first] = await listed();
+  if (!first || !later) throw new Error("two requests expected");
+  // Two conversations, two cards; the later one was asked after the first.
+  expect(later.messageId).not.toBe(first.messageId);
+  expect(later.afterIds).toEqual([first.id]);
+  await owner(`/api/app/organizations/${orgId}/approvals/${later.id}/approve`, { json: {} });
+  await t.drain();
+  expect(merged).toHaveLength(0);
+  expect((await listed()).find((a) => a.id === later.id)?.canRunNow).toBe(true);
+  const res = await owner(`/api/app/organizations/${orgId}/approvals/${later.id}/run-now`, { json: {} });
+  expect(res.status).toBe(200);
+  await t.drain();
+  expect(merged).toHaveLength(1);
+  const again = await owner(`/api/app/organizations/${orgId}/approvals/${later.id}/run-now`, { json: {} });
+  expect(again.status).toBe(409);
+  expect(await again.json()).toMatchObject({ error: { code: "approval.not_waiting" } });
 });

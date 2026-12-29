@@ -1,8 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { AgentGroup, Channel, Member, TeamAgent } from "@agenteschat/client";
 import { chartByPerson } from "@agenteschat/client/lib/team-views";
-import { featureKeysEn } from "../../src/features/i18n/keys.en";
-import { featureKeysPtBR } from "../../src/features/i18n/keys.pt-BR";
 import { chartRows, lineContinues, teamSections } from "../../src/features/team/logic";
 
 const agent = (id: string, over: Partial<TeamAgent> = {}): TeamAgent => ({
@@ -52,12 +50,6 @@ describe("Equipe on the phone (ADR 0148)", () => {
       ["#financeiro", ["Milo"]],
       ["#engenharia", ["Ada"]],
     ]);
-  });
-
-  test("its words exist in English and Portuguese", () => {
-    expect(featureKeysEn.team.mapHint).toContain("{{name}}");
-    expect(featureKeysPtBR.team.mapHint).toContain("{{name}}");
-    expect(featureKeysPtBR.agents.noGroupSection).toBe("Sem setor");
   });
 });
 

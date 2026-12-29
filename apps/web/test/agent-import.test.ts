@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { MigrationBundle } from "@agenteschat/client";
-import { cronOf, everyMinutes, sha256, splitNote } from "@agenteschat/client/lib/import/shared";
+import { cronOf, everyMinutes, holdsKey, sha256, splitNote } from "@agenteschat/client/lib/import/shared";
+import { en } from "@agenteschat/i18n/en";
 import {
   detectSource,
   EXPORT_PROMPT,
@@ -14,6 +15,8 @@ import {
   interpolateEnv,
   parseImport,
   parsePackage,
+  type SayKey,
+  type SayValues,
   scrubSecrets,
   uniqueHandle,
 } from "@/lib/import";
@@ -87,6 +90,8 @@ describe("OpenMausBot", () => {
       ["scout", "Scout", "scout", "Prospect researcher", null, ["pricing-policy", "research-brief"]],
       ["writer", "Quill", "writer", "Outreach writer", null, []],
     ]);
+    // A package is one team: its name is each agent's department.
+    expect(b.agents.map((a) => a.department)).toEqual(["Sales desk", "Sales desk", "Sales desk"]);
     // The soul, then its playbook, then the team's shared instructions.
     expect(b.agents[0]?.instructions).toBe(
       [
@@ -126,6 +131,7 @@ describe("OpenMausBot", () => {
         prompt: "Summarize new leads from yesterday with one line each.",
         channel: null,
         trigger: { cron: "0 9 * * 1,2,3,4,5", timezone: null },
+        paused: true,
       },
       {
         key: "weekly-review",
@@ -134,7 +140,14 @@ describe("OpenMausBot", () => {
         prompt: "Review the pipeline together and agree the week's priorities.",
         channel: "desk",
         trigger: { cron: "0 10 * * 1", timezone: "UTC" },
+        paused: true,
       },
+    ]);
+    // A package is anyone's file: "ask" makes its agent always ask, "auto" leaves it to the workspace.
+    expect(b.agents.map((a) => [a.key, a.approvals])).toEqual([
+      ["lead", undefined],
+      ["scout", undefined],
+      ["writer", "always"],
     ]);
     expect(b.notes).toEqual([
       {
@@ -203,6 +216,7 @@ describe("OpenMausBot", () => {
       ["room-lead", "Room Lead", "room-lead", "Launch rehearsal lead", "claude-sonnet-5-5", ["launch-report"]],
       ["priya", "Priya", "priya", "Skeptical procurement manager", null, []],
     ]);
+    expect(b.agents.map((a) => a.department)).toEqual(["Launch Room", "Launch Room"]);
     expect(b.agents[0]?.instructions).toBe(
       "You run launch rehearsals. Invite each visitor in turn, collect their objections, and close with a list of fixes.\n\n" +
         "## Launch Room\n\nRehearse every launch before it goes live, and keep a written log of what was found.",
@@ -224,6 +238,100 @@ describe("OpenMausBot", () => {
       { kind: "secret", label: "claude baseUrl", agents: [] },
     ]);
     expect(left(b, "model")).toEqual(["openai/gpt-imaginary-1"]);
+  });
+
+  test("the team file: its routines come paused, and one with no bot or schedule we can say stays behind", () => {
+    const team = [
+      "version: 1",
+      "bots:",
+      "  - name: Room Lead",
+      "routines:",
+      "  - name: Weekly triage",
+      "    bot: room lead",
+      "    schedule: { type: cron, expression: '45 8 * * 3', timeZone: Europe/Madrid }",
+      "    prompt: { file: prompts/triage.md }",
+      "    enabled: true",
+      "    sameConversation: true",
+      "    timeoutMinutes: 30",
+      "  - name: Orphan",
+      "    bot: Nobody",
+      "    schedule: { type: cron, expression: '0 9 * * *', timeZone: UTC }",
+      "    prompt: Say hello.",
+      "  - name: Broken",
+      "    bot: Room Lead",
+      "    schedule: { type: cron, expression: soon, timeZone: UTC }",
+      "    prompt: Say hello.",
+      "",
+    ].join("\n");
+    const files = [
+      { name: "openmausbot/team.yaml", text: team },
+      { name: "openmausbot/prompts/triage.md", text: "Sort the new requests.\n" },
+    ];
+    expect(detectSource(files)).toBe("openmausbot");
+    const b = parseImport(files);
+    expect(b.routines).toEqual([
+      {
+        key: "weekly-triage",
+        name: "Weekly triage",
+        agent: "room-lead",
+        prompt: "Sort the new requests.",
+        channel: null,
+        trigger: { cron: "45 8 * * 3", timezone: "Europe/Madrid" },
+        paused: true,
+      },
+    ]);
+    expect(left(b, "routine")).toEqual(["Orphan (Nobody)", "Broken (Room Lead)"]);
+  });
+
+  test("the team file: approval modes, the working folder and the MCP servers the runner listed by name", () => {
+    const team = [
+      "version: 1",
+      "defaults:",
+      "  approval: edits",
+      "bots:",
+      "  - name: Ada",
+      "    approval: full",
+      "    cwd: /work/room",
+      "  - name: Theo",
+      "    approval: ask",
+      "    tools: { allow: ['mcp:notes:read_note', 'native:read'] }",
+      "  - name: Lia",
+      "    tools: { deny: ['mcp:notes:*'] }",
+      "",
+    ].join("\n");
+    const servers = {
+      servers: [
+        { name: "notes", env: ["NOTES_TOKEN"] },
+        { name: "crm", url: "https://mcp.example.com" },
+        { name: "socket", remote: true },
+      ],
+    };
+    const b = parseImport([
+      { name: "openmausbot/team.yaml", text: team },
+      { name: "openmausbot/mcp-servers.json", text: JSON.stringify(servers) },
+    ]);
+    expect(b.source.files).toEqual(["openmausbot/team.yaml", "openmausbot/mcp-servers.json"]);
+    // "full" (never asks) comes only from the person's own team file; "edits" and "auto" follow the workspace.
+    expect(b.agents.map((a) => [a.key, a.approvals])).toEqual([
+      ["ada", "never"],
+      ["theo", "always"],
+      ["lia", undefined],
+    ]);
+    // Theo's selection offers only notes; Lia's leaves notes out; Ada has none, so every server.
+    expect(b.todo).toEqual([
+      { kind: "computer", label: "/work/room", agents: ["ada"] },
+      { kind: "computer", label: "notes (NOTES_TOKEN)", agents: ["ada", "theo"] },
+      { kind: "connection", label: "crm", agents: ["ada", "lia"], url: "https://mcp.example.com" },
+    ]);
+    // One at an address it can't connect to is still named, among the connections that don't come.
+    expect(left(b, "connection")).toEqual(["socket"]);
+
+    // A team file dropped by hand has no list: the servers its selections name, to set up on the computer.
+    const alone = parseImport([{ name: "team.yaml", text: team }]);
+    expect(alone.todo).toEqual([
+      { kind: "computer", label: "/work/room", agents: ["ada"] },
+      { kind: "computer", label: "notes", agents: ["ada", "theo"] },
+    ]);
   });
 
   test("the Grok Bot reply to the export prompt, fenced or bare", () => {
@@ -262,7 +370,9 @@ describe("OpenMausBot", () => {
       expect(b.skills[0]?.markdown).toBe(
         "---\nname: port-delays\ndescription: Find port delays.\n---\n\nCheck the port authority pages first.\n",
       );
-      expect(b.routines.map((r) => r.trigger)).toEqual([{ cron: "0 7 * * *", timezone: "Asia/Singapore" }]);
+      expect(b.routines.map((r) => [r.trigger, r.paused])).toEqual([
+        [{ cron: "0 7 * * *", timezone: "Asia/Singapore" }, true],
+      ]);
       expect(left(b, "routine")).toEqual(["On new mail · when a customs email arrives"]);
       expect(left(b, "skill")).toEqual(["untold"]);
       expect(b.todo).toEqual([{ kind: "app", label: "Gmail", agents: ["harbor"] }]);
@@ -518,6 +628,286 @@ describe("OpenBot.run", () => {
     const newer = JSON.stringify({ ...transfer, version: 2 });
     expect(code(() => parseImport([{ name: "openbot-transfer.json", text: newer }]))).toBe("newerVersion");
   });
+
+  test("everything comes: webhook routines, workflows as routines or skills, answers handed on", () => {
+    // The request's words, as the web app writes them in English.
+    const say = (key: SayKey, values: SayValues) =>
+      en.onboarding.import.say[key].replace(/\{\{(\w+)\}\}/g, (_, k: string) => values[k as keyof SayValues] ?? "");
+    const agent = (key: string, name: string, more: object = {}) => ({
+      key,
+      name,
+      title: "",
+      description: `${name} helps.`,
+      avatarSeed: key,
+      avatarHue: null,
+      avatar: null,
+      provider: "claude",
+      model: "claude-sonnet-5-5",
+      reasoningEffort: "medium",
+      notifications: true,
+      skills: [],
+      files: null,
+      routines: [],
+      memories: [],
+      ...more,
+    });
+    const node = (id: string, kind: string, fields: object, schedule?: object) => ({
+      id,
+      kind,
+      at: { x: 0, y: 0 },
+      fields,
+      ...(schedule ? { schedule } : {}),
+    });
+    const edge = (from: string, to: string, branch?: string) => ({
+      id: `${from}-${to}`,
+      from,
+      to,
+      type: "text",
+      ...(branch ? { branch } : {}),
+    });
+    const graph = (nodes: object[], edges: object[]) => ({ nodes, edges, strokes: [] });
+    const transfer = {
+      format: "openbot-instance-transfer",
+      version: 1,
+      source: { appVersion: "0.30.0", exportedAt: "2026-11-16T12:00:00Z" },
+      agents: [
+        agent("scout", "Scout", {
+          routines: [
+            {
+              key: "r-sweep",
+              name: "Morning sweep",
+              instruction: "Check prices.",
+              active: true,
+              timezone: "UTC",
+              schedule: { kind: "weekdays", time: "08:15" },
+            },
+          ],
+          webhookRoutines: [
+            { key: "r-hook", name: "Lead in", instruction: "Qualify the lead.", active: true, timezone: "UTC" },
+          ],
+        }),
+        agent("otto", "Otto"),
+        agent("nina", "Nina"),
+      ],
+      channels: [{ key: "launch", name: "Launch", members: ["scout", "otto"], lead: "scout" }],
+      settings: {
+        mcpServers: [],
+        customProviders: [],
+        customAgents: [],
+        sidebarSections: [],
+        routineFlows: [
+          { routineKey: "r-sweep", fromAgentKey: "scout", toAgentKey: "otto", instruction: "Write the offer." },
+        ],
+        workflows: [
+          {
+            title: "Weekly prices",
+            graph: graph(
+              [
+                node(
+                  "t",
+                  "trigger",
+                  { trigger: "schedule", timezone: "UTC" },
+                  { kind: "weekly", weekday: 1, time: "09:00" },
+                ),
+                node("a", "agent", { agentId: "scout", task: "Research prices" }),
+                node("c", "condition", { rule: "Did any price move more than 5%?" }),
+                node("b", "agent", { agentId: "otto", task: "Write a new offer" }),
+                node("p", "approval", { question: "Post it?" }),
+                node("o", "output", { target: "chat-channel", channelId: "launch" }),
+                node("n", "output", { target: "notify" }),
+                node("x", "note", { text: "Only drawn" }),
+              ],
+              [
+                edge("t", "a"),
+                edge("a", "c"),
+                edge("c", "b", "yes"),
+                edge("b", "p"),
+                edge("p", "o"),
+                edge("c", "n", "no"),
+              ],
+            ),
+          },
+          {
+            title: "New PR",
+            graph: graph(
+              [
+                node("t", "trigger", {
+                  trigger: "github",
+                  event: "pr.opened",
+                  repositories: "example/web",
+                  repository: "example/web",
+                }),
+                node("a", "agent", { agentId: "nina", task: "Review the pull request" }),
+                node("o", "output", { target: "github", action: "comment" }),
+              ],
+              [edge("t", "a"), edge("a", "o")],
+            ),
+          },
+          {
+            title: "Daily digest",
+            graph: graph(
+              [
+                node("t", "trigger", { trigger: "manual" }),
+                node("l", "llm", { prompt: "Summarize the day" }),
+                node("o", "output", { target: "notify" }),
+              ],
+              [edge("t", "l"), edge("l", "o")],
+            ),
+          },
+          {
+            title: "Slack bridge",
+            graph: graph(
+              [
+                node("t", "trigger", { trigger: "slack", connectionId: "", event: "message" }),
+                node("a", "agent", { agentId: "nina", task: "Answer the question" }),
+                node("o", "output", { target: "slack", connectionId: "trigger", action: "post" }),
+              ],
+              [edge("t", "a"), edge("a", "o")],
+            ),
+            relink: true,
+          },
+          {
+            title: "Hook flow",
+            graph: graph(
+              [
+                node("t", "trigger", { trigger: "webhook" }),
+                node("a", "agent", { agentId: "otto", task: "Log the call" }),
+                node("o", "output", { target: "file" }),
+              ],
+              [edge("t", "a"), edge("a", "o")],
+            ),
+          },
+        ],
+        messagingConnections: [{ platform: "whatsapp", name: "Support line" }],
+      },
+      shared: null,
+      signedIn: [],
+    };
+    const parsed = parsePackage([{ name: "openbot-transfer.json", text: JSON.stringify(transfer) }], {
+      models: MODELS,
+      say,
+    });
+    const b = parsed.bundle;
+    expect(b.routines.map((r) => [r.key, r.agent, r.channel, r.trigger])).toEqual([
+      ["scout/r-sweep", "scout", null, { cron: "15 8 * * 1,2,3,4,5", timezone: "UTC" }],
+      ["scout/r-hook", "scout", null, { webhook: true }],
+      ["workflow/weekly-prices", "scout", "launch", { cron: "0 9 * * 1", timezone: "UTC" }],
+      ["workflow/new-pr", "nina", null, { event: "github.pr_opened" }],
+      ["workflow/hook-flow", "otto", null, { webhook: true }],
+    ]);
+    const prompt = (key: string) => b.routines.find((r) => r.key === key)?.prompt;
+    // The answer handed to another agent is said at the end of the routine's request.
+    expect(prompt("scout/r-sweep")).toBe(
+      "Check prices.\n\nWhen you finish, pass your answer to @otto: Write the offer.",
+    );
+    expect(prompt("workflow/weekly-prices")).toBe(
+      [
+        "This is the workflow “Weekly prices”, brought from OpenBot.",
+        "",
+        "1. Research prices",
+        "2. If the answer to “Did any price move more than 5%?” is yes, go on.",
+        "   Otherwise:",
+        "   - Send the result to the person in charge of you.",
+        "3. Ask @otto: “Write a new offer”, with what you have so far, and use the answer.",
+        "4. Before going on, ask the person in charge of you for approval, in the chat: “Post it?”",
+        "5. Post the result in #launch.",
+      ].join("\n"),
+    );
+    expect(prompt("workflow/new-pr")).toBe(
+      [
+        "This is the workflow “New PR”, brought from OpenBot.",
+        "",
+        "It starts when a pull request is opened on GitHub in example/web: that pull request is your input. If it is in another repository, stop without posting anything.",
+        "",
+        "1. Review the pull request",
+        "2. Comment the result on GitHub.",
+      ].join("\n"),
+    );
+    expect(prompt("workflow/hook-flow")).toContain("It starts when this routine's address is called");
+    // Started by hand, or by something with no match here: a skill of its agent, which runs when someone asks.
+    expect(b.agents.map((a) => [a.key, a.skills])).toEqual([
+      ["scout", ["daily-digest"]],
+      ["otto", []],
+      ["nina", ["slack-bridge"]],
+    ]);
+    expect(b.skills.find((s) => s.key === "daily-digest")?.markdown).toBe(
+      '---\nname: daily-digest\ndescription: "Runs the workflow “Daily digest”, brought from OpenBot, when someone asks."\n---\n\n1. Summarize the day\n2. Send the result to the person in charge of you.\n',
+    );
+    expect(b.skills.find((s) => s.key === "slack-bridge")?.markdown).toContain(
+      "In OpenBot it started on its own. Here, it runs when someone asks.\n\n1. Answer the question\n",
+    );
+    // A webhook's routine gets a new address; GitHub is connected here.
+    expect(b.todo.map((t) => [t.kind, t.label, t.agents])).toEqual([
+      ["webhook", "Lead in", ["scout"]],
+      ["app", "GitHub", ["nina"]],
+      ["webhook", "Hook flow", ["otto"]],
+    ]);
+    expect(groupLeftOut(b.leftOut)).toEqual([
+      { kind: "messaging", labels: ["whatsapp: Support line"] },
+      { kind: "other", labels: ["Slack bridge (slack)"] },
+    ]);
+    // Beside the bundle, for the sheet: what each workflow became, and who a routine hands its answer to.
+    expect(parsed.workflows.map((w) => [w.item, w.agent, w.was])).toEqual([
+      [{ kind: "routine", key: "workflow/weekly-prices" }, "scout", null],
+      [{ kind: "routine", key: "workflow/new-pr" }, "nina", null],
+      [{ kind: "skill", key: "daily-digest" }, "scout", "manual"],
+      [{ kind: "skill", key: "slack-bridge" }, "nina", "slack"],
+      [{ kind: "routine", key: "workflow/hook-flow" }, "otto", null],
+    ]);
+    expect(parsed.workflows[0]?.steps).toEqual([
+      { kind: "do", agent: "scout", task: "Research prices" },
+      { kind: "if", rule: "Did any price move more than 5%?", otherwise: [{ kind: "post", to: "notify" }] },
+      { kind: "do", agent: "otto", task: "Write a new offer", by: "scout" },
+      { kind: "approval", question: "Post it?" },
+      { kind: "post", to: "channel", channel: "launch" },
+    ]);
+    expect(parsed.workflows[3]?.steps).toEqual([
+      { kind: "do", agent: "nina", task: "Answer the question" },
+      { kind: "lost", what: "slack" },
+    ]);
+    expect(parsed.passes).toEqual({ "scout/r-sweep": ["otto"] });
+  });
+
+  test("each agent keeps the colour the app draws it in: its own, its hue's, or the one its seed picks", () => {
+    const agent = (key: string, look: object) => ({
+      key,
+      name: key,
+      title: "",
+      description: "",
+      avatar: null,
+      provider: "claude",
+      model: "claude-sonnet-5-5",
+      reasoningEffort: "medium",
+      notifications: true,
+      skills: [],
+      files: null,
+      routines: [],
+      memories: [],
+      ...look,
+    });
+    const transfer = {
+      format: "openbot-instance-transfer",
+      version: 1,
+      source: { appVersion: "", exportedAt: "2026-11-16T12:00:00Z" },
+      agents: [
+        agent("own", { avatarSeed: "s", avatarHue: 55, avatarColor: "#12AB34" }),
+        agent("hue", { avatarSeed: "s", avatarHue: 245 }),
+        // Not a colour: the hue's instead.
+        agent("odd", { avatarSeed: "s", avatarHue: 185, avatarColor: "red" }),
+        agent("seed", { avatarSeed: "scout", avatarHue: null }),
+      ],
+      settings: { mcpServers: [], customProviders: [], customAgents: [], sidebarSections: [], routineFlows: [] },
+      shared: null,
+      signedIn: [],
+    };
+    const b = parseImport([{ name: "openbot-transfer.json", text: JSON.stringify(transfer) }], { models: MODELS });
+    expect(b.agents.map((a) => [a.key, a.appearance.color])).toEqual([
+      ["own", "#12ab34"],
+      ["hue", "#5d67ee"],
+      ["odd", "#2fbfa0"],
+      ["seed", "#e8483f"],
+    ]);
+  });
 });
 
 describe("OpenClaw", () => {
@@ -548,6 +938,24 @@ describe("OpenClaw", () => {
     expect(parsePackage(files, { root: "workspace" }).files.map((f) => [f.agent, f.path])).toEqual([
       ["pinch", "notes/ideas.md"],
     ]);
+  });
+
+  test("a file or folder the instructions point at that the import didn't bring is listed to do, never dropped quietly", () => {
+    const soul =
+      "You are Pinch. Each morning read ~/household/bills/ and notes/ideas.md, then the list in /Users/pinch/Documents/compras.md. Bills come from POST /api/v1/bills/sync. Docs: [soul](/concepts/soul), https://example.com/a/b, e/ou 24/11.";
+    const files = folder("openclaw-workspace").map((f) => (f.name === "SOUL.md" ? { ...f, text: soul } : f));
+    const b = parseImport(files, { models: MODELS, root: "workspace" });
+    expect(b.agents[0]?.instructions).toContain("~/household/bills/");
+    expect(b.todo.filter((t) => t.kind === "path")).toEqual([
+      { kind: "path", label: "~/household/bills/", agents: ["pinch"] },
+      { kind: "path", label: "/Users/pinch/Documents/compras.md", agents: ["pinch"] },
+    ]);
+    const line = en.onboarding.import.need.path_one
+      .replace("{{who}}", "Pinch")
+      .replace("{{label}}", "~/household/bills/");
+    expect(line).toBe(
+      "Pinch points to ~/household/bills/ in their instructions, but it didn't come in the import, so the agent can't open it. Add those files to the Drive, or take that path out of the instructions.",
+    );
   });
 
   test("files left as OpenClaw seeds them are dropped; a purpose before the AGENTS.md seed is kept", () => {
@@ -989,6 +1397,19 @@ describe("agentes.chat bundle", () => {
     expect(twins.agents.map((a) => a.key)).toEqual(["writer", "writer-writer-b"]);
   });
 
+  test("an agent's department comes by its name, a key in it removed; none when it has none", () => {
+    const [writer] = ourBundle.agents;
+    const read = (department: unknown) =>
+      parseImport([{ name: "pasted", text: JSON.stringify({ ...ourBundle, agents: [{ ...writer, department }] }) }])
+        .agents[0];
+    expect(read(" Marketing ")?.department).toBe("Marketing");
+    expect(read("token: fake-token-for-tests")?.department).toBe("token [redacted]");
+    for (const none of [null, undefined, "", {}]) expect("department" in (read(none) ?? {})).toBe(false);
+    // A paragraph there is cut to what the server takes: one agent's can't refuse the whole import.
+    expect(read("Marketing and sales. ".repeat(200))?.department?.length).toBeLessThanOrEqual(1000);
+    expect(EXPORT_PROMPT).toContain('"department"');
+  });
+
   test("our own export keeps its workspace and its keys", () => {
     const b = parseImport([
       {
@@ -1130,6 +1551,18 @@ describe("helpers", () => {
     for (const text of ["", "abc", "🦞 OpenClaw", "x".repeat(1000)]) {
       expect(sha256(text)).toBe(createHash("sha256").update(text).digest("hex"));
     }
+  });
+
+  test("a long run of JWT starts is read in time, and a JWT it runs into or follows is still redacted", () => {
+    // Each took seconds when every `eyJ` after a `-` in a long run read the run to its end.
+    const run = "eyJ-".repeat(50_000);
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl";
+    const started = performance.now();
+    expect(holdsKey(run)).toBe(false);
+    expect(scrubSecrets(run)).toEqual({ text: run, redacted: false });
+    expect(holdsKey(`${run} ${jwt}`)).toBe(true);
+    expect(scrubSecrets(`${run}${jwt}`)).toEqual({ text: "[redacted]", redacted: true });
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 
   test("the same agent always gets the same look", () => {

@@ -16,11 +16,14 @@ import {
   type DeviceStartInput,
   normalizeUserCode,
   startDeviceCode,
+  suggestedName,
   USER_CODE_ALPHABET,
 } from "./machine-device";
 import { sha256Hex } from "./machines";
 import { notifyDeviceJoinRequest, resolveDeviceJoinRequest } from "./notification-producers";
 import { can, requireActiveMembership } from "./organizations";
+import { placeName } from "./places";
+import { withoutTrailingSlashes } from "./url-text";
 
 const { machineConnectLinks, machineDeviceCodes, organizations, users } = schema;
 
@@ -36,7 +39,7 @@ export type ConnectLinkRow = typeof machineConnectLinks.$inferSelect;
 export const CONNECT_LINK_TTL_MS = 10 * 60_000;
 export const CONNECT_CODE_LENGTH = 8;
 
-export const LINK_INVALID = "This link expired or was already used. Make a new one under Settings › Devices.";
+export const LINK_INVALID = `This link expired or was already used. Make a new one under ${placeName("devices")}.`;
 
 export interface ConnectLink {
   id: string;
@@ -54,8 +57,8 @@ export interface ConnectLinkState {
 
 const nowOf = (deps: { now?: () => Date }) => deps.now?.() ?? new Date();
 
-/** Uniform over the unambiguous alphabet, shown as `ABCD-EFGH`. */
-function generateConnectCode() {
+/** Uniform over the unambiguous alphabet, shown as `ABCD-EFGH` (also the typed sign-in code, `auth.ts`). */
+export function generateConnectCode() {
   let code = "";
   for (let i = 0; i < CONNECT_CODE_LENGTH; i++) code += USER_CODE_ALPHABET[randomInt(USER_CODE_ALPHABET.length)];
   return `${code.slice(0, 4)}-${code.slice(4)}`;
@@ -63,7 +66,7 @@ function generateConnectCode() {
 
 /** The install lines for a code. */
 export function connectCommands(publicUrl: string, code: string) {
-  const base = publicUrl.replace(/\/+$/, "");
+  const base = withoutTrailingSlashes(publicUrl);
   return { unix: `curl -fsSL ${base}/i/${code} | sh`, windows: `irm ${base}/i/${code}/ps | iex` };
 }
 
@@ -121,7 +124,8 @@ export async function openConnectLink(db: Database, code: string, now = new Date
 }
 
 export interface ConnectLinkInfo {
-  org: { name: string };
+  /** `id`: the app tells by it that its computer works for this workspace already, before it asks to join again. */
+  org: { id: string; name: string };
   by: { name: string };
   kind: ConnectLinkKind;
   expiresAt: string;
@@ -141,7 +145,12 @@ export async function connectLinkInfo(db: Database, code: string, now = new Date
     .innerJoin(organizations, eq(organizations.id, link.orgId))
     .where(eq(users.id, link.createdByUserId));
   if (!who) return null;
-  return { org: { name: who.org }, by: { name: who.by }, kind: link.kind, expiresAt: link.expiresAt.toISOString() };
+  return {
+    org: { id: link.orgId, name: who.org },
+    by: { name: who.by },
+    kind: link.kind,
+    expiresAt: link.expiresAt.toISOString(),
+  };
 }
 
 const OS_WORDS: Record<string, string> = { darwin: "macOS", windows: "Windows", linux: "Linux" };
@@ -166,6 +175,9 @@ export async function startLinkedDeviceCode(
     .from(machineDeviceCodes)
     .where(eq(machineDeviceCodes.deviceCodeHash, sha256Hex(started.deviceCode)));
   if (!request) throw new Error("device code insert not found");
+  // Only the link's maker lets it join, and connects it: it is named for them.
+  request.name = await suggestedName(deps.db, request, link.createdByUserId);
+  await deps.db.update(machineDeviceCodes).set({ name: request.name }).where(eq(machineDeviceCodes.id, request.id));
   const [claimed] = await deps.db
     .update(machineConnectLinks)
     .set({ usedAt: now, deviceCodeId: request.id })
@@ -249,7 +261,7 @@ async function pendingRequest(db: Database, orgId: string, requestId: string, no
     );
   if (!row) {
     throw new NotFoundError(
-      "This computer's request is gone or expired. Make a new link under Settings › Devices.",
+      `This computer's request is gone or expired. Make a new link under ${placeName("devices")}.`,
       "device.request_not_found",
     );
   }

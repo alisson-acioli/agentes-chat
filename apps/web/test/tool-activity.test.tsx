@@ -3,10 +3,11 @@ import { setupDom } from "@agenteschat/ui/testing/dom";
 
 setupDom();
 
-import type { LiveWork, Message } from "@agenteschat/client";
+import type { LiveWork, Message, Run, RunStep } from "@agenteschat/client";
+import { CodeConversation } from "@agenteschat/client/lib/work-context";
 import { act, cleanup, fireEvent, within } from "@testing-library/react";
 import { useState } from "react";
-import { LiveTools } from "@/components/ToolCalls";
+import { LiveTools, SavedTools } from "@/components/ToolCalls";
 import { ADA_ID, createFakeApi, ENG_ID, ORG_ID, seedState } from "./fake-api";
 import { renderApp, renderPage, screen, settle } from "./render";
 
@@ -78,6 +79,18 @@ async function openChannel(showActivity: boolean | undefined) {
   const org = state.me?.organizations[0];
   if (org) org.showActivity = showActivity;
   state.messages = messages();
+  state.runs = [{ ...state.runs[0], id: "r-work" } as Run];
+  state.runSteps = {
+    "r-work": ["run_code", "create_issue"].flatMap((name, i): RunStep[] => [
+      { seq: i * 2 + 1, kind: "tool_call", data: { toolUseId: name, name, input: { i } }, createdAt: ago(124_000) },
+      {
+        seq: i * 2 + 2,
+        kind: "tool_result",
+        data: { toolUseId: name, content: "Tarefa criada." },
+        createdAt: ago(123_000),
+      },
+    ]),
+  };
   const r = await renderApp(`/org/${ORG_ID}/c/${ENG_ID}`, { api: createFakeApi(state) });
   await settle(8);
   await act(async () => r.sockets.last().open());
@@ -110,10 +123,24 @@ describe("what agents did under each reply (a person's own setting, off by defau
 
   test("on: the reply shows its tools, the secret request still without its raw line", async () => {
     await openChannel(true);
-    expect(document.querySelector(".ac-tools")?.textContent).toContain("Usou 2 ferramentas");
+    // Quiet on the reply's name line: what it did, how many tools in what a screen reader hears of it.
+    const via = document.querySelector(".ac-msg__head .ac-tools__via") as HTMLElement;
+    expect(via.textContent).toBe("O que ela fez");
+    expect(via.getAttribute("aria-description")).toContain("Usou 2 ferramentas");
     expect(document.querySelectorAll(".brw-trail").length).toBe(2);
     expect(screen().getByRole("group", { name: "Pedido de segredo de Ada" })).toBeTruthy();
     expect(document.body.textContent).not.toContain("pediu uma chave");
+  });
+
+  test("a call opened in the conversation shows what it was given and answered", async () => {
+    await openChannel(true);
+    const press = async (el: Element | null | undefined) => {
+      await act(async () => fireEvent.click(el as Element));
+      await settle(4);
+    };
+    await press(document.querySelector(".ac-msg__head .ac-tools__via"));
+    await press([...document.querySelectorAll(".channel__messages button.ac-tools__row")].at(-1));
+    expect(document.querySelector(".channel__messages .ac-tools__io")?.textContent).toContain("Tarefa criada.");
   });
 
   test("off: the live step line still shows while the agent works, and goes once it's done", async () => {
@@ -126,6 +153,49 @@ describe("what agents did under each reply (a person's own setting, off by defau
     await renderPage(<Live work={work} />, { api: createFakeApi(state), org: true });
     expect(document.querySelector(".ac-tools")).not.toBeNull();
     await act(async () => finish());
+    await settle(2);
+    expect(document.querySelector(".ac-tools")).toBeNull();
+  });
+
+  test("off, in a code session's conversation: the agent's work stays, live and saved, whatever its brain", async () => {
+    const state = seedState();
+    const org = state.me?.organizations[0];
+    if (org) org.showActivity = false;
+    const work = [
+      {
+        kind: "call",
+        id: "1",
+        tool: "write_file",
+        connector: null,
+        detail: null,
+        code: null,
+        output: [],
+        running: true,
+      },
+    ] as unknown as LiveWork[];
+    const meta = { work: { steps: 2, calls: [{ name: "write_file" }, { name: "run_code" }], durationMs: 4000 } };
+    await renderPage(
+      <CodeConversation.Provider value>
+        <Live work={work} />
+        <SavedTools runId="r-saved" meta={meta} agentName="Ada" />
+      </CodeConversation.Provider>,
+      { api: createFakeApi(state), org: true },
+    );
+    await act(async () => finish());
+    await settle(2);
+    expect(document.querySelectorAll(".ac-tools").length).toBe(2);
+    expect(document.body.textContent).toContain("Usou 2 ferramentas");
+  });
+
+  test("off, anywhere else: the same saved work stays out of the conversation", async () => {
+    const state = seedState();
+    const org = state.me?.organizations[0];
+    if (org) org.showActivity = false;
+    const meta = { work: { steps: 2, calls: [{ name: "write_file" }, { name: "run_code" }], durationMs: 4000 } };
+    await renderPage(<SavedTools runId="r-saved" meta={meta} agentName="Ada" />, {
+      api: createFakeApi(state),
+      org: true,
+    });
     await settle(2);
     expect(document.querySelector(".ac-tools")).toBeNull();
   });

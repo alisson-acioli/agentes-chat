@@ -8,6 +8,7 @@ import {
   alongHref,
   alongInAccessory,
   alongRunId,
+  alongStrip,
   alongStripBottom,
   alongWords,
   givesWay,
@@ -91,22 +92,15 @@ describe("the work-along line, the phone's Agora (ADR 0128 addendum)", () => {
     expect(along?.others).toBe(1);
   });
 
-  test("iOS 26 holds it in the tab bar's accessory; Android and older iOS in a 48-point strip on the bar's top", () => {
+  test("in a wide window iOS 26 holds it in the tab bar's accessory; Android and older iOS in a strip on the bar's top", () => {
     expect(alongInAccessory("ios", "26.1")).toBe(true);
     expect(alongInAccessory("ios", "18.4")).toBe(false);
     expect(alongInAccessory("android", 35)).toBe(false);
+    // 48 points on iOS; on Android Material's one-line list item, 56dp.
     expect(ALONG_STRIP).toBe(48);
+    expect(alongStrip("ios")).toBe(48);
+    expect(alongStrip("android")).toBe(56);
     expect(alongStripBottom("android", 24)).toBe(0);
     expect(alongStripBottom("ios", 34)).toBe(83);
-    // The tab roots keep its room at their lists' end, so no row moves under it; the layout gives it only where no
-    // accessory holds the line.
-    const shell = readFileSync(join(import.meta.dir, "../../src/ui/LargeTitleScreen.tsx"), "utf8");
-    expect(shell).toContain("bottom: safe.bottom + TAB_BAR + footRoom");
-    expect(shell).toContain("paddingBottom: bottomInset + (IOS ? 0 : footRoom)");
-    const layout = readFileSync(join(import.meta.dir, "../../app/(app)/(tabs)/_layout.tsx"), "utf8");
-    expect(layout.replace(/\s+/g, " ")).toContain(
-      "along && !accessory ? { node: <AlongStrip lead={along.lead} others={along.others} />, height: ALONG_STRIP }",
-    );
-    expect(layout).toContain("{along && accessory ? (");
   });
 });

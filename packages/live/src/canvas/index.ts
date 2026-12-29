@@ -1,0 +1,87 @@
+/** Canvases (ADR 0196 §2, ADR 0197): shapes, frames, arrows, placement, edits, preview and text. */
+
+export { type CanvasClip, type ClipShape, copyShapes, pasteClip } from "./clip";
+export { canvasPreview, canvasText, replaceCanvas, validateCanvas } from "./content";
+export { type CropSides, cropFrom, cropShare, cropWindow, dragCrop, fullImageBox } from "./crop";
+export {
+  ARROW_AIR,
+  arrowHeadPoints,
+  arrowPath,
+  type Box,
+  center,
+  containsPoint,
+  type Guide,
+  hitTest,
+  isBox,
+  isBoxEnd,
+  isPoint,
+  type Point,
+  pointsBounds,
+  type RoutedArrow,
+  rectsIntersect,
+  rotatedBounds,
+  routeArrow,
+  type Segment,
+  snapLines,
+  strokePath,
+  turnPoint,
+  union,
+} from "./geometry";
+export {
+  addShape,
+  arrange,
+  arrange as arrangeShapes,
+  arrowEnds,
+  defaultSize,
+  deleteShapes,
+  fillPending,
+  groupShapes,
+  initCanvas,
+  moveShapes,
+  putShapeGroups,
+  renameShapeGroup,
+  resizeShape,
+  setCanvasBackground,
+  setParent,
+  setScreen,
+  settleShapes,
+  shapesById,
+  shapeTextFragment,
+  ungroupShapes,
+  updateShape,
+} from "./ops";
+export { contentBounds, FRAME_LABEL, frameAt, placeBoxes } from "./place";
+export {
+  boundsOf,
+  distanceToPolyline,
+  distanceToSegment,
+  type HitPart,
+  hitShape,
+  lineWidth,
+  movable,
+  routePoints,
+  strokePoints,
+  topLevelOf,
+  wholeOf,
+} from "./press";
+export { type CanvasReader, type CanvasView, canvasReader } from "./reader";
+export {
+  ancestorsOf,
+  arrowLine,
+  CANVAS_COORD_MAX,
+  COMMON_PROPS,
+  canvasBackground,
+  canvasGroupsMapOf,
+  descendantsOf,
+  readCanvasGroups,
+  readShape,
+  readShapeById,
+  readShapes,
+  resolveEnd,
+  shapeBounds,
+  shapeIndex,
+  shapesMapOf,
+  TEXT_TYPES,
+  TYPE_PROPS,
+} from "./store";
+export * from "./types";

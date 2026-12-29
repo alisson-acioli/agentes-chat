@@ -1,4 +1,5 @@
 import type { IconShape } from "./types";
+import { windowMarks } from "./window";
 
 /**
  * Icons the app needs that don't have a file in docs/design/icons yet. Same
@@ -48,6 +49,17 @@ const BRAIN_AGENT: IconShape[] = [
   ["rect", { className: "ac-brain-eye", x: "10.74", y: "8.15", width: "1.86", height: "3.6", rx: ".93" }],
 ];
 
+/** Settings, wherever they are (the workspace's, a channel's, an agent's): a gear with its hole. */
+const COG: IconShape[] = [
+  [
+    "path",
+    {
+      d: "M15.26 8.39L17.31 8.84L17.31 11.16L15.26 11.61L14.86 12.58L15.99 14.35L14.35 15.99L12.58 14.86L11.61 15.26L11.16 17.31L8.84 17.31L8.39 15.26L7.42 14.86L5.65 15.99L4.01 14.35L5.14 12.58L4.74 11.61L2.69 11.16L2.69 8.84L4.74 8.39L5.14 7.42L4.01 5.65L5.65 4.01L7.42 5.14L8.39 4.74L8.84 2.69L11.16 2.69L11.61 4.74L12.58 5.14L14.35 4.01L15.99 5.65L14.86 7.42z",
+    },
+  ],
+  ["circle", { cx: "10", cy: "10", r: "2.4" }],
+];
+
 export const extraIcons = {
   /** Sidebar: Issues (closed shape keeps the cut corner). */
   issues: [
@@ -68,6 +80,16 @@ export const extraIcons = {
   ],
   /** Sidebar: Criar agente. */
   plus: [["path", { d: "M10 4.5v11M4.5 10h11" }]],
+  /** The composer's "+" menu: call an agent (puts an "@" in the text). */
+  at: [
+    ["circle", { cx: "10", cy: "10", r: "2.75" }],
+    ["path", { d: "M12.75 7.25v3.45a2.05 2.05 0 0 0 4.1 0V10a6.85 6.85 0 1 0-2.7 5.45" }],
+  ],
+  /** Record a call: a ring round a filled dot, the mark every recorder wears. */
+  recordCall: [
+    ["circle", { cx: "10", cy: "10", r: "6.75" }],
+    ["circle", { cx: "10", cy: "10", r: "3.25", fill: "currentColor" }],
+  ],
   /** The stages of a task, a circle that fills as the work goes (to do, doing, review, done). */
   stageTodo: [["circle", { cx: "10", cy: "10", r: "6.75" }]],
   stageProgress: [
@@ -106,23 +128,21 @@ export const extraIcons = {
     ["circle", { cx: "10", cy: "10", r: "1.8", fill: "currentColor" }],
   ],
   /** Channel: pull request attachment. */
-  pullRequest: [["path", { d: "M6 3v14M14 9v8M6 7a3 3 0 0 0 3 3h2a3 3 0 0 1 3 3" }]],
-  /** Organization settings (sliders). Not in the screens yet; drawn on the same grid. */
-  settings: [
+  pullRequest: [
+    ["circle", { cx: "5.5", cy: "4.5", r: "1.9" }],
+    ["circle", { cx: "5.5", cy: "15.5", r: "1.9" }],
+    ["circle", { cx: "14.5", cy: "15.5", r: "1.9" }],
+    ["path", { d: "M5.5 6.4v7.2M5.5 8a3 3 0 0 0 3 3h3a3 3 0 0 1 3 2.6" }],
+  ],
+  /** Arranging what a screen shows (Customize sidebar): sliders, never settings. */
+  sliders: [
     ["path", { d: "M3.5 6h7M15.5 6h1M3.5 14h1M9.5 14h7" }],
     ["circle", { cx: "13", cy: "6", r: "2" }],
     ["circle", { cx: "7", cy: "14", r: "2" }],
   ],
-  /** A channel's settings (the header and the open channel's row, like Discord's): a cog with its hole. */
-  cog: [
-    [
-      "path",
-      {
-        d: "M15.26 8.39L17.31 8.84L17.31 11.16L15.26 11.61L14.86 12.58L15.99 14.35L14.35 15.99L12.58 14.86L11.61 15.26L11.16 17.31L8.84 17.31L8.39 15.26L7.42 14.86L5.65 15.99L4.01 14.35L5.14 12.58L4.74 11.61L2.69 11.16L2.69 8.84L4.74 8.39L5.14 7.42L4.01 5.65L5.65 4.01L7.42 5.14L8.39 4.74L8.84 2.69L11.16 2.69L11.61 4.74L12.58 5.14L14.35 4.01L15.99 5.65L14.86 7.42z",
-      },
-    ],
-    ["circle", { cx: "10", cy: "10", r: "2.4" }],
-  ],
+  /** The same gear under the name its screens ask for: one icon for settings everywhere. */
+  settings: COG,
+  cog: COG,
   /** The workspace's owner beside their name (the members column). */
   crown: [["path", { d: "M4.5 14.5h11M4.8 12.5 3.6 6.4l3.7 2.8L10 4.8l2.7 4.4 3.7-2.8-1.2 6.1z" }]],
   /** Memory: fact. */
@@ -175,6 +195,121 @@ export const extraIcons = {
     ["rect", { x: "3", y: "4", width: "14", height: "12", rx: "2" }],
     ["path", { d: "M3 7.5h14" }],
   ],
+  /** Live files (ADR 0196): a spreadsheet, a grid of cells under its header row. */
+  spreadsheet: [
+    ["rect", { x: "3", y: "3.5", width: "14", height: "13", rx: "2" }],
+    ["path", { d: "M3 7.5h14M3 12h14M7.5 3.5v13M12.25 7.5v9" }],
+  ],
+  /** Live files: a presentation, a slide on its stand. */
+  slides: [
+    ["rect", { x: "2.5", y: "3.5", width: "15", height: "10", rx: "1.75" }],
+    ["path", { d: "M10 13.5v3M7 16.5h6M6 7.25h5M6 10h8" }],
+  ],
+  /** Live files: a canvas, a board with a round and a square shape on it. */
+  canvas: [
+    ["rect", { x: "3", y: "3", width: "14", height: "14", rx: "2.5" }],
+    ["circle", { cx: "7.75", cy: "8", r: "2" }],
+    ["rect", { x: "10.75", y: "11", width: "3.75", height: "3.5", rx: "0.75" }],
+  ],
+  /** Live files' editors (ADR 0196): a canvas's frame tool, the lines that cross at its corners. */
+  frame: [["path", { d: "M6.5 3v14M13.5 3v14M3 6.5h14M3 13.5h14" }]],
+  /** A canvas's shape tool: a square and a circle. */
+  shape: [
+    ["rect", { x: "3", y: "8", width: "8.5", height: "8.5", rx: "1.5" }],
+    ["path", { d: "M11.5 11.4a4.5 4.5 0 1 0-3.4-3.4" }],
+  ],
+  /** A text tool: a T. */
+  textTool: [["path", { d: "M4.5 6V4.5h11V6M10 4.5v11M7.5 15.5h5" }]],
+  /** A subheading: the text tool's T, smaller, standing on the same line. */
+  subheading: [["path", { d: "M6.5 9V7.5h7V9M10 7.5v8M8.25 15.5h3.5" }]],
+  /** The select tool: the classic arrow pointer. */
+  pointerTool: [["path", { d: "M5.5 3.5v12.2l3.2-3 2.2 4.8 2-.9-2.1-4.7h4.4z" }]],
+  /** The hand: drag the view around. */
+  hand: [
+    [
+      "path",
+      {
+        d: "M7 10.5V5.25a1.25 1.25 0 0 1 2.5 0V9.5M9.5 9V4a1.25 1.25 0 0 1 2.5 0v5M12 9.5V5.5a1.25 1.25 0 0 1 2.5 0v6c0 3.2-2.1 5.5-5.2 5.5-2 0-3.3-.9-4.4-2.5l-1.6-2.5a1.2 1.2 0 0 1 2-1.4L7 12",
+      },
+    ],
+  ],
+  /** A formula: fx. */
+  formula: [["path", { d: "M9.5 4.5c-1.7-.5-2.9.2-3.2 1.9L4.7 15.5M4.25 8.5h4.5M11 9l4.5 6.5M15.5 9 11 15.5" }]],
+  /** A spreadsheet's functions (Σ): sum and the like. */
+  sigma: [["path", { d: "M14.5 4.5h-9l5 5.5-5 5.5h9" }]],
+  /** Text aligned to the left, the center, the right. */
+  alignLeft: [["path", { d: "M3.5 5h13M3.5 8.33h8M3.5 11.67h13M3.5 15h8" }]],
+  alignCenter: [["path", { d: "M3.5 5h13M6 8.33h8M3.5 11.67h13M6 15h8" }]],
+  alignRight: [["path", { d: "M3.5 5h13M8.5 8.33h8M3.5 11.67h13M8.5 15h8" }]],
+  /** Zoom in and out: a lens with a plus or a minus. */
+  zoomIn: [
+    ["circle", { cx: "8.75", cy: "8.75", r: "5.25" }],
+    ["path", { d: "m12.5 12.5 4 4M8.75 6.5v4.5M6.5 8.75H11" }],
+  ],
+  zoomOut: [
+    ["circle", { cx: "8.75", cy: "8.75", r: "5.25" }],
+    ["path", { d: "m12.5 12.5 4 4M6.5 8.75H11" }],
+  ],
+  /** Something an AI makes (Gerar imagem): a four-pointed spark and a small one. */
+  sparkle: [
+    ["path", { d: "M9 4c.4 3.2 1.8 4.6 5 5-3.2.4-4.6 1.8-5 5-.4-3.2-1.8-4.6-5-5 3.2-.4 4.6-1.8 5-5z" }],
+    ["path", { d: "M15 3v3M13.5 4.5h3M15.5 14v2.5M14.25 15.25h2.5" }],
+  ],
+  /** Present a deck: a screen on its stand with a play mark. */
+  present: [
+    ["rect", { x: "2.5", y: "3.5", width: "15", height: "10", rx: "1.75" }],
+    ["path", { d: "M10 13.5v3M7 16.5h6M8.5 6.5v4l3.25-2z" }],
+  ],
+  /** Follow someone in a file: a pointer going ahead, the lines it leaves behind. */
+  follow: [["path", { d: "M9 4v10.2l2.6-2.4 1.8 4 1.7-.8-1.8-3.9h3.6zM3 15.5h3M3.5 12h2.5M4.5 8.5h2" }]],
+  /** A spreadsheet's borders: a cell's outline, the lines inside it dotted. */
+  borders: [
+    ["rect", { x: "3.5", y: "3.5", width: "13", height: "13", rx: "1.5" }],
+    ["path", { d: "M10 6.75v.01M10 10v.01M10 13.25v.01M6.75 10h.01M13.25 10h.01" }],
+  ],
+  /** Merge cells: two arrows meeting between two walls. */
+  merge: [["path", { d: "M3.5 4v12M16.5 4v12M6 10h3M14 10h-3M7.25 8l2 2-2 2M12.75 8l-2 2 2 2" }]],
+  /** Freeze rows or columns: a snowflake. */
+  freeze: [["path", { d: "M10 3v14M3.9 6.5l12.2 7M3.9 13.5l12.2-7M8.4 3.9 10 5.4l1.6-1.5M8.4 16.1 10 14.6l1.6 1.5" }]],
+  /** Wrap text: a line that turns back to the next one. */
+  wrap: [["path", { d: "M3.5 5h13M3.5 10h10.25a2.5 2.5 0 0 1 0 5H11M12.75 13.25 11 15l1.75 1.75M3.5 15h4" }]],
+  /** Sort A to Z and Z to A: an arrow down beside bars that grow or shrink. */
+  sortAsc: [["path", { d: "M5.5 4v12M3.25 13.75 5.5 16l2.25-2.25M10.5 5h3M10.5 10h4.5M10.5 15h6" }]],
+  sortDesc: [["path", { d: "M5.5 4v12M3.25 13.75 5.5 16l2.25-2.25M10.5 5h6M10.5 10h4.5M10.5 15h3" }]],
+  /** A cell's fill: a paint bucket and its drop. */
+  fillColor: [
+    ["path", { d: "M3.9 9.6 9 4.5l5.5 5.5-5 5a1 1 0 0 1-1.4 0L3.9 11a1 1 0 0 1 0-1.4zM4.25 10.25h10" }],
+    ["path", { d: "M16.25 12.5c.75 1 1.15 1.7 1.15 2.2a1.15 1.15 0 0 1-2.3 0c0-.5.4-1.2 1.15-2.2z" }],
+  ],
+  /** Text color: an A. */
+  textColor: [["path", { d: "M5.5 15 10 4l4.5 11M7.2 11h5.6" }]],
+  /** A number format: 1 2 3. */
+  numberFormat: [
+    [
+      "path",
+      {
+        d: "M3.25 7.5 4.75 6.5v7M7.5 8a1.5 1.5 0 1 1 2.6 1L7.5 13.5h3M12.75 6.75h2.75l-1.5 2.25a1.85 1.85 0 1 1-1.35 3.35",
+      },
+    ],
+  ],
+  /** More or fewer decimal places: a point and a zero, then a plus or a minus. */
+  decimalsMore: [
+    ["rect", { x: "5.75", y: "6", width: "4", height: "8", rx: "2" }],
+    ["path", { d: "M3.25 14v.01M13.75 7.75v4.5M11.5 10H16" }],
+  ],
+  decimalsLess: [
+    ["rect", { x: "5.75", y: "6", width: "4", height: "8", rx: "2" }],
+    ["path", { d: "M3.25 14v.01M11.5 10H16" }],
+  ],
+  /** A canvas's arrow tool: a line with its head. */
+  arrowTool: [["path", { d: "m4.5 15.5 11-11M9 4.5h6.5V11" }]],
+  /** A canvas's note tool: a sticky note with its corner folded. */
+  sticky: [
+    ["path", { d: "M5.5 3.5h9a2 2 0 0 1 2 2V12l-4.5 4.5h-6.5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2z" }],
+    ["path", { d: "M16.5 12h-3a1.5 1.5 0 0 0-1.5 1.5v3" }],
+  ],
+  /** Underline: a U on its line. */
+  underline: [["path", { d: "M6 3.5v6a4 4 0 0 0 8 0v-6M5 16.5h10" }]],
   /** Sidebar: Rotinas (clock with a refresh arrow). */
   routines: [
     ["path", { d: "M16 10a6 6 0 1 1-1.8-4.3" }],
@@ -234,8 +369,13 @@ export const extraIcons = {
   ],
   /** "Sons": a speaker and its waves. */
   sound: [
-    ["path", { d: "M3.5 8v4h3l4 3.5v-11L6.5 8z" }],
-    ["path", { d: "M13.5 7.5a3.5 3.5 0 0 1 0 5M15.75 5.25a6.75 6.75 0 0 1 0 9.5" }],
+    ["path", { d: "M3 7.5v5h3.2l4.8 4v-13l-4.8 4z" }],
+    ["path", { d: "M13.2 7.4a3.8 3.8 0 0 1 0 5.2M15.2 5a7 7 0 0 1 0 10" }],
+  ],
+  /** The inbox: a tray, what arrives resting in it. */
+  inbox: [
+    ["path", { d: "M3 11.5 5.2 4.5h9.6l2.2 7v3.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z" }],
+    ["path", { d: "M3 11.5h4a3 3 0 0 0 6 0h4" }],
   ],
   /** "Lembrete" (a reminder routine). */
   bell: [["path", { d: "M5.5 13.5V9a4.5 4.5 0 0 1 9 0v4.5l1.2 1.5H4.3zM8.5 17h3" }]],
@@ -278,6 +418,7 @@ export const extraIcons = {
     ["rect", { x: "3", y: "4", width: "14", height: "12", rx: "2.5" }],
     ["path", { d: "M12.5 4v12" }],
   ],
+  ...windowMarks,
   /** "Ativa", "Rodar agora". */
   play: [["path", { d: "M7 4.8v10.4a.6.6 0 0 0 .9.5l8-5.2a.6.6 0 0 0 0-1L7.9 4.3a.6.6 0 0 0-.9.5z" }]],
   /** "Pausada". */
@@ -285,19 +426,12 @@ export const extraIcons = {
     ["rect", { x: "5.5", y: "4.5", width: "3", height: "11", rx: "1" }],
     ["rect", { x: "11.5", y: "4.5", width: "3", height: "11", rx: "1" }],
   ],
-  /** Voice messages: record. */
-  mic: [
-    ["rect", { x: "7.5", y: "3", width: "5", height: "9", rx: "2.5" }],
-    ["path", { d: "M4.8 9.8a5.2 5.2 0 0 0 10.4 0M10 15v2.5" }],
-  ],
   /** A voice message's words, opened on demand. */
   note: [["path", { d: "M4.5 6h11M4.5 10h11M4.5 14h6.5" }]],
   /** "Ver de novo": a video that ended. */
   replay: [["path", { d: "M4.5 10a5.5 5.5 0 1 0 1.7-4M5.5 3v3.5H9" }]],
-  /** "Tirar o som": a speaker with its sound. */
-  volume: [["path", { d: "M3.5 8v4h3l4 3.5v-11l-4 3.5zM13.5 7.5a3.5 3.5 0 0 1 0 5M15.5 5.5a6.3 6.3 0 0 1 0 9" }]],
   /** "Ligar o som": the speaker crossed. */
-  mute: [["path", { d: "M3.5 8v4h3l4 3.5v-11l-4 3.5zM13.5 8l4 4M17.5 8l-4 4" }]],
+  mute: [["path", { d: "M3 7.5v5h3.2l4.8 4v-13l-4.8 4zM13.5 8l4 4M17.5 8l-4 4" }]],
   /** "Tela cheia": four corners pointing out. */
   fullscreen: [["path", { d: "M3.5 7.5v-4h4M12.5 3.5h4v4M16.5 12.5v4h-4M7.5 16.5h-4v-4" }]],
   /** "Sair da tela cheia": four corners pointing in. */
@@ -358,6 +492,28 @@ export const extraIcons = {
     ["path", { d: "M2.5 7.17h15" }],
     ["path", { d: "m6 10 2.17 1.75-2.17 1.75M10 13.58h3.83" }],
   ],
+  /** Computers: a low square box, its top over its front (a Mac mini). */
+  computerMacMini: [
+    ["rect", { x: "2.5", y: "6.25", width: "15", height: "8.33", rx: "2.5" }],
+    ["path", { d: "M2.5 11.25h15" }],
+  ],
+  /** Computers: the same box, taller, its ports on the front (a Mac Studio, a Mac Pro). */
+  computerMacStudio: [
+    ["rect", { x: "4.17", y: "4.17", width: "11.67", height: "11.67", rx: "2.5" }],
+    ["path", { d: "M4.17 8.75h11.67" }],
+    ["path", { d: "M7 12.92h1.67M10.42 12.92h2.5" }],
+  ],
+  /** Computers: an all-in-one, its chin and slim stand (an iMac). */
+  computerImac: [
+    ["rect", { x: "2.92", y: "2.5", width: "14.17", height: "10.83", rx: "1.67" }],
+    ["path", { d: "M2.92 10.42h14.17" }],
+    ["path", { d: "M8.75 13.33 8.33 17.08h3.33L11.25 13.33" }],
+  ],
+  /** Computers: a PC laptop (no notch). */
+  computerLaptop: [
+    ["rect", { x: "3.33", y: "3.75", width: "13.33", height: "9.17", rx: "1.67" }],
+    ["path", { d: "M2.08 15.17h15.83l-.75 .92a1.33 1.33 0 0 1-1 .5H3.83a1.33 1.33 0 0 1-1-.5Z" }],
+  ],
   /** "Reagir" and the composer's emoji button (our face, never an emoji glyph). */
   smile: [
     ["circle", { cx: "10", cy: "10", r: "7" }],
@@ -370,6 +526,8 @@ export const extraIcons = {
   ],
   /** "Responder" (quote reply). */
   reply: [["path", { d: "M8 5 4 9l4 4M4 9h7a5 5 0 0 1 5 5v1.5" }]],
+  /** "Encaminhar" (a message passed on): "Responder", the other way. */
+  forward: [["path", { d: "M12 5l4 4-4 4M16 9H9a5 5 0 0 0-5 5v1.5" }]],
   /** Composer formatting: bold. */
   bold: [["path", { d: "M6 4h4.8a3 3 0 0 1 0 6H6zM6 10h5.6a3 3 0 0 1 0 6H6z" }]],
   /** Composer formatting: italic. */
@@ -447,8 +605,17 @@ export const extraIcons = {
   shield: [["path", { d: "M10 3 4 5.5v4.5c0 3.6 2.6 6.4 6 7 3.4-.6 6-3.4 6-7V5.5z" }]],
   /** Criar agente: "Conectar outro app". */
   plug: [["path", { d: "M7.5 3v4M12.5 3v4M5 7h10v2.5a5 5 0 0 1-10 0zM10 14.5V17" }]],
+  /** The app store: three apps and the place of one more (a plus), on the grid view's squares. */
+  apps: [
+    ["rect", { x: "3.5", y: "3.5", width: "5.5", height: "5.5", rx: "1.6" }],
+    ["rect", { x: "3.5", y: "11", width: "5.5", height: "5.5", rx: "1.6" }],
+    ["rect", { x: "11", y: "11", width: "5.5", height: "5.5", rx: "1.6" }],
+    ["path", { d: "M13.75 3.5v5.5M11 6.25h5.5" }],
+  ],
   /** Criar agente: "Voltar ao original". */
   undo: [["path", { d: "M7.5 11.5 3.5 7.5l4-4M3.5 7.5h8a5 5 0 0 1 0 10H9" }]],
+  /** Live files: redo, undo's mirror. */
+  redo: [["path", { d: "M12.5 11.5 16.5 7.5l-4-4M16.5 7.5h-8a5 5 0 0 0 0 10H11" }]],
   /** Criar agente: go somewhere (a channel). */
   arrowRight: [["path", { d: "M4 10h12M11 5l5 5-5 5" }]],
   /** Drive: grid view. */
@@ -475,9 +642,15 @@ export const extraIcons = {
     ["path", { d: "M11.5 3.5h5v5M16.5 3.5 9.5 10.5M15 11.5v4a1 1 0 0 1-1 1H4.5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h4" }],
   ],
   /** Threads: a thread (a speech box with a line). */
+  /** Its ink centred on the box (drawn 0.75 lower than it was, so it lines up with the tools beside it). */
   thread: [
-    ["path", { d: "M3.5 4h13v7.5H9l-3.5 3v-3h-2z" }],
-    ["path", { d: "M7.5 7.75h5" }],
+    ["path", { d: "M3.5 4.75h13v7.5H9l-3.5 3v-3h-2z" }],
+    ["path", { d: "M7.5 8.5h5" }],
+  ],
+  /** Não lidas (ADR 0260): lines of a list and a dot for what is new. */
+  unreads: [
+    ["path", { d: "M3.5 5.5h13M3.5 10h13M3.5 14.5h7" }],
+    ["circle", { cx: "15", cy: "14.5", r: "1.6" }],
   ],
   /** Threads: "Tirar do canal" (out of the conversation, into the thread). */
   move: [["path", { d: "M3.5 10h9M9 6l4 4-4 4M16.5 4v12" }]],
@@ -576,5 +749,91 @@ export const extraIcons = {
     ["path", { d: "M4 5c0-1.24 2.69-2.25 6-2.25S16 3.76 16 5s-2.69 2.25-6 2.25S4 6.24 4 5Z" }],
     ["path", { d: "M4 5v10c0 1.24 2.69 2.25 6 2.25s6-1.01 6-2.25V5" }],
     ["path", { d: "M4 10c0 1.24 2.69 2.25 6 2.25s6-1.01 6-2.25" }],
+  ],
+  /** Live files' text (ADR 0196): indent, the lines moved in with an arrow pointing in. */
+  indent: [
+    ["path", { d: "M3.5 5h13M9.5 8.33h7M9.5 11.67h7M3.5 15h13" }],
+    ["path", { d: "m3.5 7.75 2.5 2.25-2.5 2.25" }],
+  ],
+  /** Outdent: the same lines, the arrow pointing out. */
+  outdent: [
+    ["path", { d: "M3.5 5h13M9.5 8.33h7M9.5 11.67h7M3.5 15h13" }],
+    ["path", { d: "M6 7.75 3.5 10 6 12.25" }],
+  ],
+  /** A slide's elements (ADR 0196): bring to front, the whole square over the one behind it. */
+  bringFront: [
+    ["rect", { x: "7", y: "7", width: "9.5", height: "9.5", rx: "1.75" }],
+    ["path", { d: "M13 7V4.75c0-.69-.56-1.25-1.25-1.25h-7c-.69 0-1.25.56-1.25 1.25v7c0 .69.56 1.25 1.25 1.25H7" }],
+  ],
+  /** Send to back: the whole square in front, the chosen one behind it. */
+  sendBack: [
+    ["rect", { x: "3.5", y: "3.5", width: "9.5", height: "9.5", rx: "1.75" }],
+    ["path", { d: "M13 7h2.25c.69 0 1.25.56 1.25 1.25v7c0 .69-.56 1.25-1.25 1.25h-7c-.69 0-1.25-.56-1.25-1.25V13" }],
+  ],
+  /** A canvas's forms (ADR 0196 §2): a rectangle. */
+  rectangle: [["rect", { x: "3.5", y: "5", width: "13", height: "10", rx: "1.5" }]],
+  /** An ellipse. */
+  ellipse: [["path", { d: "M3.25 10a6.75 5.75 0 1 0 13.5 0a6.75 5.75 0 1 0-13.5 0z" }]],
+  /** A diamond. */
+  diamond: [["path", { d: "M10 3.25 16.75 10 10 16.75 3.25 10z" }]],
+  /** A triangle. */
+  triangle: [["path", { d: "M10 4.25 16.5 15.5h-13z" }]],
+  /** A star. */
+  star: [["path", { d: "m10 3.5 1.95 4.05 4.45.55-3.3 3.05.88 4.4L10 13.35l-3.98 2.2.88-4.4-3.3-3.05 4.45-.55z" }]],
+  /** A line with no heads. */
+  line: [["path", { d: "M4.5 15.5 15.5 4.5" }]],
+  /** An arrow with a head at each end. */
+  arrowBoth: [["path", { d: "m4.5 15.5 11-11M9 4.5h6.5V11M11 15.5H4.5V9" }]],
+  /** An arrow with its head at its start. */
+  arrowStart: [["path", { d: "m4.5 15.5 11-11M11 15.5H4.5V9" }]],
+  /** An arrow's route: a curve. */
+  curve: [
+    ["path", { d: "M4 15.5C5.5 8.5 9.5 5 15.5 4.75" }],
+    ["path", { d: "m12.75 2.75 2.9 2-2.4 2.6" }],
+  ],
+  /** An arrow's route: right angles. */
+  elbow: [
+    ["path", { d: "M4 15.5h6v-11h5.5" }],
+    ["path", { d: "m13 2.25 2.75 2.25L13 6.75" }],
+  ],
+  /** A dashed line. */
+  dashed: [["path", { d: "M3.5 16.5 5.5 14.5M8 12l2-2M12.5 7.5l2-2" }]],
+  /** The pen: a stroke drawn by hand. */
+  pen: [
+    ["path", { d: "M4 16.25 5 12.4l8.4-8.4a1.9 1.9 0 0 1 2.7 2.7L7.7 15.1z" }],
+    ["path", { d: "m12 5.4 2.7 2.7" }],
+  ],
+  /** The highlighter: a wide, see-through stroke. */
+  marker: [
+    ["path", { d: "m6.5 13.5 7.4-7.4a1.6 1.6 0 0 1 2.3 2.3L8.8 15.8" }],
+    ["path", { d: "m6.5 13.5-1.2 3.2 3.5-.9" }],
+    ["path", { d: "M3 17h5" }],
+  ],
+  /** Crop a picture: the two corners of its frame. */
+  crop: [["path", { d: "M6 2.75v11.25h11.25M2.75 6H14v11.25" }]],
+  /** A rectangle's rounded corners. */
+  corners: [["path", { d: "M4 16V9a5 5 0 0 1 5-5h7" }]],
+  /** A comment pinned to a spot: a speech bubble with its tail at the spot. */
+  comment: [["path", { d: "M10 3.5a6 6 0 0 1 0 12H4.5V10a6.5 6.5 0 0 1 5.5-6.5z" }]],
+  /** Agora: what the agents are doing now, a line of activity. `pathLength` lets it draw itself (agora.css). */
+  activity: [["path", { d: "M2.5 10h3.5l2-5 4 10 2-5h3.5", pathLength: "1" }]],
+  /** What you hear in a call: a headset, the band over two ear cups. */
+  headphones: [
+    ["path", { d: "M3.5 13v-2.5a6.5 6.5 0 0 1 13 0V13" }],
+    ["rect", { x: "3", y: "11.5", width: "3.5", height: "5", rx: "1.5" }],
+    ["rect", { x: "13.5", y: "11.5", width: "3.5", height: "5", rx: "1.5" }],
+  ],
+  /** Deafened: the headset struck through, as the microphone off is. */
+  headphonesOff: [
+    ["path", { d: "M3.5 13v-2.5a6.5 6.5 0 0 1 13 0V13" }],
+    ["rect", { x: "3", y: "11.5", width: "3.5", height: "5", rx: "1.5" }],
+    ["rect", { x: "13.5", y: "11.5", width: "3.5", height: "5", rx: "1.5" }],
+    ["path", { d: "M3.5 3.5l13 13" }],
+  ],
+  /** A connection's strength: three bars, the ones it doesn't reach dimmed by the caller (`ac-signal__n`). */
+  signal: [
+    ["path", { className: "ac-signal__1", d: "M4.5 16v-3" }],
+    ["path", { className: "ac-signal__2", d: "M10 16v-6.5" }],
+    ["path", { className: "ac-signal__3", d: "M15.5 16V6" }],
   ],
 } satisfies Record<string, IconShape[]>;

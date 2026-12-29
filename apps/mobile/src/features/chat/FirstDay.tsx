@@ -5,7 +5,6 @@ import { modeKey } from "@agenteschat/client/lib/workspace-mode";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ScrollView, StyleSheet, View } from "react-native";
-import { useReanimatedKeyboardAnimation } from "react-native-keyboard-controller";
 import Animated, {
   Easing,
   type SharedValue,
@@ -15,14 +14,16 @@ import Animated, {
   withTiming,
 } from "react-native-reanimated";
 import { useOrg } from "@/providers/org";
-import { Button, Text, useReducedMotion } from "@/ui";
+import { Button, Text, useReducedMotion, useTheme } from "@/ui";
 import { AgentFace } from "../shared/Face";
 import { useColors } from "../shared/hooks";
 import { agentLook } from "../shared/logic";
 import { tapHaptic } from "../shared/parts";
 import { agentIntro, firstAskKind, firstAsks, isNewAgent } from "./intent";
-import { CHAT_TEXT_MAX_SCALE, chatNameOf, chatTimeOf, MSG_AVATAR, MSG_GAP, MSG_INSET } from "./logic";
-import { lookRows, useConversationLook } from "./look";
+import { useKeyboardRoom } from "./keyboard-room";
+import { CHAT_TEXT_MAX_SCALE, incomingFill, PAGE_FACE } from "./logic";
+import { liftedEdge, lookRows, RowLookContext, useConversationLook } from "./look";
+import { PageHead, PageName } from "./PageHead";
 
 /** The agents whose first message already arrived while the app runs: it wakes and lands once, then just is. */
 const ARRIVED = new Set<string>();
@@ -61,26 +62,31 @@ function useRise(value: SharedValue<number>, rise: number, moves: boolean) {
  */
 export function FirstDay({
   agent,
+  topInset,
   bottomInset,
   keyboardLift,
   onAsk,
+  channelId,
 }: {
   agent: Agent;
+  /** Room for the clear bar over the top: a greeting taller than the room above the keys scrolls out from under it. */
+  topInset: number;
   /** Room for the composer floating over the bottom. */
   bottomInset: number;
   /** How much of the composer's bottom padding hides behind the open keyboard. */
   keyboardLift: number;
   onAsk: (text: string) => void;
+  /** The conversation: over its background the greeting's bubble is lifted off it, as a message's. */
+  channelId?: string;
 }) {
   const { t } = useTranslation();
   const c = useColors();
+  const { scheme } = useTheme();
   const me = useMe();
   const { org } = useOrg();
   const reduced = useReducedMotion();
-  const look = useConversationLook(true, agentLook(agent).color);
+  const look = useConversationLook(true, agentLook(agent).color, channelId);
   const text = look.text ?? undefined;
-  const nameSize = look.text ? chatNameOf(look.text) : undefined;
-  const timeSize = look.text ? chatTimeOf(look.text) : undefined;
   const bubbled = look.style === "bubbles";
 
   const kind = firstAskKind(agent);
@@ -139,9 +145,9 @@ export function FirstDay({
     useRise(start2, START_RISE[2], plays),
   ];
 
-  // The composer rides the keyboard; the message gives way with it instead of staying under the keys.
-  const keyboard = useReanimatedKeyboardAnimation();
-  const above = useAnimatedStyle(() => ({ paddingBottom: Math.max(0, -keyboard.height.get() - keyboardLift) }));
+  // The composer rides the keyboard; the message gives way with it instead of staying under the keys (`useKeyboardRoom`:
+  // a translate while it moves, its room once it settles).
+  const above = useKeyboardRoom(keyboardLift);
 
   const body = (
     <Text variant="body" tone="ink" style={text} maxFontSizeMultiplier={text ? CHAT_TEXT_MAX_SCALE : undefined}>
@@ -150,51 +156,38 @@ export function FirstDay({
   );
 
   return (
-    <Animated.View style={[styles.grow, above]}>
+    <Animated.View style={[styles.grow, ...above]}>
       <ScrollView
         style={styles.grow}
-        contentContainerStyle={[styles.content, { paddingBottom: bottomInset + 16 }]}
+        contentContainerStyle={[styles.content, { paddingTop: topInset + 8, paddingBottom: bottomInset + 16 }]}
+        scrollIndicatorInsets={{ top: topInset, bottom: bottomInset }}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="interactive"
       >
-        <View style={styles.row}>
-          <View style={styles.avatar}>
-            <AgentFace agentId={agent.id} size={MSG_AVATAR} mode={awake ? "idle" : "sleep"} />
-          </View>
-          <View style={styles.body}>
+        <RowLookContext.Provider value={look}>
+          <View style={bubbled ? lookRows.bubblesRow : lookRows.pageRow}>
+            {/* Its face wakes over its words, as every message's stands; a DM whose sides say who spoke names nobody. */}
+            {look.faces ? (
+              <PageHead over face={<AgentFace agentId={agent.id} size={PAGE_FACE} mode={awake ? "idle" : "sleep"} />}>
+                <Animated.View style={wordsIn}>
+                  <PageName name={agent.name} time={t("mobile.chat.intent.now")} />
+                </Animated.View>
+              </PageHead>
+            ) : null}
             <Animated.View style={wordsIn}>
-              {/* Name, what it does and when, on the face's top line, as every message's. */}
-              <View style={styles.who}>
-                <Text
-                  variant="footnote"
-                  tone="ink2"
-                  style={[styles.name, nameSize]}
-                  numberOfLines={1}
-                  maxFontSizeMultiplier={nameSize ? CHAT_TEXT_MAX_SCALE : undefined}
+              {bubbled ? (
+                <View
+                  style={[
+                    lookRows.bubble,
+                    { backgroundColor: incomingFill(c, scheme, look.wallpaper) },
+                    look.wallpaper && liftedEdge(scheme),
+                  ]}
                 >
-                  {agent.name}
-                </Text>
-                {agent.role ? (
-                  <Text
-                    variant="footnote"
-                    tone="faint"
-                    style={[styles.shrink, timeSize]}
-                    numberOfLines={1}
-                    maxFontSizeMultiplier={timeSize ? CHAT_TEXT_MAX_SCALE : undefined}
-                  >
-                    {agent.role}
-                  </Text>
-                ) : null}
-                <Text
-                  variant="footnote"
-                  tone="faint"
-                  style={[styles.time, timeSize]}
-                  maxFontSizeMultiplier={timeSize ? CHAT_TEXT_MAX_SCALE : undefined}
-                >
-                  {t("mobile.chat.intent.now")}
-                </Text>
-              </View>
-              {bubbled ? <View style={[lookRows.bubble, { backgroundColor: c.bubble }]}>{body}</View> : body}
+                  {body}
+                </View>
+              ) : (
+                body
+              )}
             </Animated.View>
             <View style={styles.starts}>
               {asks.map((a, i) => {
@@ -214,8 +207,13 @@ export function FirstDay({
                 );
               })}
             </View>
+            <Animated.View style={[styles.onlyYou, startIn[2]]}>
+              <Text variant="footnote" tone="muted">
+                {t("dm.onlyYou")}
+              </Text>
+            </Animated.View>
           </View>
-        </View>
+        </RowLookContext.Provider>
       </ScrollView>
     </Animated.View>
   );
@@ -224,16 +222,8 @@ export function FirstDay({
 const styles = StyleSheet.create({
   grow: { flex: 1 },
   // The message sits at the bottom, over the composer, where a conversation's latest message is.
-  content: { flexGrow: 1, justifyContent: "flex-end", paddingTop: 8 },
-  // The chat's row: the face at the inset, the words on the chat's text column (MSG_TEXT).
-  row: { flexDirection: "row", gap: MSG_GAP, paddingLeft: MSG_INSET, paddingRight: 16 },
-  avatar: { width: MSG_AVATAR },
-  body: { flex: 1, minWidth: 0 },
-  // The name's line on the face's top: its first line and the face start together, as in MessageRow.
-  who: { flexDirection: "row", alignItems: "baseline", gap: 6, marginBottom: 2 },
-  name: { fontWeight: "600", fontSize: 14, lineHeight: 19, flexShrink: 0, maxWidth: "60%" },
-  shrink: { flexShrink: 1 },
-  time: { flexShrink: 0, fontVariant: ["tabular-nums"] },
+  content: { flexGrow: 1, justifyContent: "flex-end" },
   // Three starts under the words: tactile buttons on the 8 rhythm, wrapping as the words need.
-  starts: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 12 },
+  starts: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 16 },
+  onlyYou: { marginTop: 12 },
 });

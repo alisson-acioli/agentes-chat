@@ -9,7 +9,7 @@
  * Manual, never in CI (it calls the real model and costs a little):
  *
  *   bun run eval:behavior [--only id,id] [--model claude-sonnet-5-5] [--judge jev|llm] [--judge-model claude-haiku-5-5]
- *                         [--no-judge] [--max-turns 12] [--concurrency 5] [--tools-on-demand] [--repeat 3] [--lang en]
+ *                         [--no-judge] [--concurrency 5] [--tools-on-demand] [--repeat 3] [--lang en]
  *
  * `--repeat N` runs every case N times; a case passes when most of its runs pass, and each check is reported
  * by its own majority (a model and a judge both vary from run to run: one run alone can't tell a regression
@@ -53,7 +53,6 @@ const gradeWithJev = judgeKind !== "llm" && Boolean(jevKey);
 const compareLlm = judgeKind === "both" && gradeWithJev;
 let llmNano = 0;
 const agreement = { same: 0, total: 0 };
-const maxToolTurns = Number(arg("max-turns") ?? 12);
 const concurrency = Math.max(1, Number(arg("concurrency") ?? process.env.EVAL_CONCURRENCY ?? 5));
 const repeat = Math.max(1, Math.floor(Number(arg("repeat") ?? 1)));
 /** The people's lines of cases that give them per language (default: each case's first). */
@@ -74,7 +73,7 @@ const local = await load("behavior-cases.local.json");
 const cases = [...(await load("behavior-cases.json")), ...local].filter((c) => !only || only.includes(c.id));
 const judgeLabel = !useJudge ? "off" : gradeWithJev ? "jev" : judgeModel;
 console.log(
-  `${cases.length} cases (${local.length} local)${repeat > 1 ? ` × ${repeat} runs` : ""}${lang ? ` · lines in ${lang}` : ""} · agent model ${agentModel ?? "per case"} · judge ${judgeLabel} · addressees ${jevKey ? "jev" : "llm"} · max ${maxToolTurns} turns · ${concurrency} at a time`,
+  `${cases.length} cases (${local.length} local)${repeat > 1 ? ` × ${repeat} runs` : ""}${lang ? ` · lines in ${lang}` : ""} · agent model ${agentModel ?? "per case"} · judge ${judgeLabel} · addressees ${jevKey ? "jev" : "llm"} · ${concurrency} at a time`,
 );
 if (!jevKey)
   console.log(
@@ -119,6 +118,14 @@ const provider = withRetry(createAnthropicProvider());
 let totalNano = 0;
 let judgeNano = 0;
 
+const seconds = (ms: number | null) => (ms === null ? "?" : `${(ms / 1000).toFixed(1)} s`);
+const median = (values: number[]) => {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length === 0) return null;
+  return sorted.length % 2 ? (sorted[mid] as number) : ((sorted[mid - 1] as number) + (sorted[mid] as number)) / 2;
+};
+
 /** One case, isolated (its own in-memory database and fakes); output buffered, printed when it ends. */
 async function evalCase(c: BehaviorCase, attempt: number): Promise<CaseReport> {
   const out: string[] = [];
@@ -130,7 +137,6 @@ async function evalCase(c: BehaviorCase, attempt: number): Promise<CaseReport> {
     run = await runCase(c, {
       apiKey: apiKey as string,
       provider,
-      maxToolTurns,
       agentModel,
       jevKey,
       toolsOnDemand,
@@ -177,6 +183,11 @@ async function evalCase(c: BehaviorCase, attempt: number): Promise<CaseReport> {
       `  tools: ${run.calls.map((t) => t.name).join(", ") || "(none)"}${approval} · runs: ${run.status.join(", ")}`,
     );
     out.push(`  reply: ${clip((run.noReply ? "(silent)" : run.reply).replace(/\s+/g, " "), 240)}`);
+    // The line before slow work (ADR 0207), and how long the person waited for it and for the reply.
+    for (const said of run.saidNow ?? [])
+      out.push(
+        `  line: ${clip(said.text, 160)} · ${seconds(said.afterMs)} after the message · reply ${said.replyAfterMs === null ? "never came" : `at ${seconds(said.replyAfterMs)}`}`,
+      );
   }
   for (const k of checks) out.push(`  ${k.pass ? "ok  " : "FAIL"} ${k.id}: ${k.detail}`);
   console.log(`${out.join("\n")}\n`);
@@ -254,6 +265,17 @@ if (compareLlm)
   );
 for (const [id, m] of [...byCriterion].sort((x, y) => x[0].localeCompare(y[0])))
   console.log(`  ${id.padEnd(30)} ${m.pass}/${m.total}`);
+// The lines before slow work (ADR 0207): in how many runs, and how long people waited for them and for the reply.
+const lines = reports.flatMap((r) => r.run?.saidNow ?? []);
+const sayNow = {
+  lines: lines.length,
+  runs: reports.filter((r) => r.run?.saidNow?.length).length,
+  medianToLineMs: median(lines.flatMap((l) => (l.afterMs === null ? [] : [l.afterMs]))),
+  medianToReplyMs: median(lines.flatMap((l) => (l.replyAfterMs === null ? [] : [l.replyAfterMs]))),
+};
+console.log(
+  `  lines before work (say_now): ${sayNow.lines} in ${sayNow.runs} of ${reports.length} runs${sayNow.lines ? ` · median ${seconds(sayNow.medianToLineMs)} to the line, ${seconds(sayNow.medianToReplyMs)} to the reply` : ""}`,
+);
 // What the agent's calls carried: the prompt (uncached + cache read + cache write) and the output.
 const tokens = { calls: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
 for (const r of reports)
@@ -276,11 +298,11 @@ writeFileSync(
       addressees: jevKey ? "jev" : "llm",
       judgeCostUsd: judgeNano / 1e9,
       ...(compareLlm ? { llmJudgeCostUsd: llmNano / 1e9, judgesAgree: agreement } : {}),
-      maxToolTurns,
       concurrency,
       toolsOnDemand,
       repeat,
       tokens,
+      sayNow,
       wallMs,
       passed,
       total: byCase.size,

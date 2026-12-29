@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createCipheriv, createHash, randomBytes, randomInt } from "node:crypto";
 import type { EventEmitter } from "node:events";
 import {
@@ -23,10 +23,13 @@ import { setTimeout as sleep } from "node:timers/promises";
 import {
   type AgentScope,
   DESKTOP_SIZE,
+  type DesktopStart,
   type MachineReplies,
   type RunnerDesktopInfo,
 } from "@agenteschat/adapters/machine-protocol";
+import { DESKTOP_APT_PACKAGES, DESKTOP_PROGRAMS, DESKTOP_USE_PACKAGES } from "@agenteschat/setup/src/programs";
 import type { Launcher } from "./agent-users";
+import { cpuTimes } from "./computer-now";
 import { BROWSER_SOCKET, closeBrowser, serveBrowser } from "./desktop-browser";
 import {
   desktopName,
@@ -39,6 +42,7 @@ import {
 } from "./desktop-look";
 import { RunnerError } from "./errors";
 import { resolveCommand } from "./executors";
+import { DESKTOP_CJK_APT_PACKAGES, DESKTOP_DOCK_APT_PACKAGES, DESKTOP_LOOK_APT_PACKAGES } from "./install-script";
 import { readJson, readSmallJson, writeJson } from "./json-file";
 import { hasBunTerminal, runtimeName, thisRunner } from "./launch";
 import { seconds, tailLines } from "./logfile";
@@ -74,11 +78,13 @@ import { KeyedQueue } from "./queue";
  *   most 3 times in 10 minutes) when it ends by itself. It stops when its
  *   agent leaves this computer, or its workspace is suspended.
  * - Parked only when room runs short (`makeRoom`, before a desktop or a
- *   headed Chrome starts): the least recently used ones nobody watches or
- *   uses, untouched for `PARK_AFTER_MS`, until `MIN_FREE_BYTES` are free and,
- *   for a new desktop, a display. Or all such ones at once when the server
+ *   headed Chrome starts, and at each sweep while memory is short): the least
+ *   recently used ones nobody watches or uses, untouched for `PARK_AFTER_MS`
+ *   (`STALE_WORK_MS` with work running on it), until `MIN_FREE_BYTES` are free
+ *   and, for a new desktop, a display. Or all such ones at once when the server
  *   hosting the computer runs short (`parkIdle`, an operator's `park`). One
- *   parked keeps what was open on it and opens it again at its next start.
+ *   parked keeps what was open on it and opens it again at its next start;
+ *   its Terminals and other apps end with its session and screen server.
  * - Desktops outlive the runner (their own sessions; the service has
  *   `KillMode=process`): the next runner takes them back from
  *   `<runner home>/desktop/<id8>.json` once the pid there is still that
@@ -99,6 +105,11 @@ import { KeyedQueue } from "./queue";
 export const MIN_FREE_BYTES = 1.5 * 1024 ** 3;
 /** A desktop untouched this long, unwatched and unused, may be parked (an open request keeps it touched). */
 export const PARK_AFTER_MS = 60 * 60_000;
+/**
+ * One untouched this long may be parked when room runs short even with a command running in a Terminal or an app
+ * open (`holdsWork`): a dev server or a watcher nobody came back to for a day holds memory the computer needs.
+ */
+export const STALE_WORK_MS = 24 * 60 * 60_000;
 const SWEEP_MS = 60_000;
 /** Xvnc listens within a few hundred ms. */
 const XVNC_START_MS = 5000;
@@ -111,6 +122,8 @@ const STEP_MS = 10_000;
 const KILL_WAIT_MS = 3000;
 /** A running desktop takes a new look only after a minute without a request (its agent's steps come closer). */
 const REFRESH_IDLE_MS = 60_000;
+/** A call's tile that closed still counts this long: one that moves or reconnects opens again, and nothing flashes. */
+const CALL_LEFT_MS = 5000;
 /**
  * XFCE's session starts its programs one priority after another, each once the one before has registered (or
  * after 8 s): the window manager, the settings daemon, the panel (and the dock's own process), Thunar's daemon,
@@ -186,30 +199,11 @@ const SYSTEM_RUN_DIR = "/run/agentes-desktop";
 /** Where X servers keep their display locks and sockets. */
 const X_LOCK_DIR = "/tmp";
 
-/** A command each of the desktop's Debian packages installs, to tell which are missing. */
-const PACKAGES: readonly (readonly [command: string, pkg: string])[] = [
-  ["Xtigervnc", "tigervnc-standalone-server"],
-  ["xauth", "xauth"],
-  ["dbus-launch", "dbus-x11"],
-  ["xfce4-session", "xfce4-session"],
-  ["xfwm4", "xfwm4"],
-  ["xfce4-panel", "xfce4-panel"],
-  ["xfdesktop", "xfdesktop4"],
-  ["xfsettingsd", "xfce4-settings"],
-  ["thunar", "thunar"],
-  ["xfce4-terminal", "xfce4-terminal"],
-];
 /**
  * Without `--no-install-recommends` the desktop gets a screen locker nobody
  * can unlock, more daemons, and eight folders in every agent's home.
  */
-const INSTALL = `sudo apt install --no-install-recommends ${[
-  ...PACKAGES.map(([, pkg]) => pkg),
-  "adwaita-icon-theme",
-  "elementary-xfce-icon-theme",
-  "fonts-noto-core",
-  "fonts-noto-cjk",
-].join(" ")}`;
+const INSTALL = `sudo apt install --no-install-recommends ${DESKTOP_APT_PACKAGES.join(" ")} fonts-noto-cjk`;
 
 /**
  * Run as the agent: its desktop folder (0700), HOME and XFCE's settings
@@ -303,6 +297,74 @@ export function hostMemAvailable(): number | null {
     return null;
   }
 }
+
+/** `kern.memorystatus_level` (the share of memory macOS can hand out now, in percent) in bytes; null when unreadable. */
+export function pressureLevelBytes(level: string, totalBytes: number): number | null {
+  const text = level.trim();
+  const n = Number(text);
+  return text !== "" && Number.isInteger(n) && n >= 0 && n <= 100 ? (n / 100) * totalBytes : null;
+}
+
+/**
+ * Free memory now, for background tasks' room: Linux `MemAvailable`, macOS its memory-pressure level (`os.freemem()`
+ * reads near zero on a healthy Mac, whose free memory sits in caches it hands back; the level counts them, and reads
+ * more than vm_stat's free + inactive + speculative + purgeable), Windows its available physical memory (`os.freemem()`
+ * there is libuv's `uv_get_available_memory`, `MEMORYSTATUSEX.ullAvailPhys`, standby list included; Bun 1.4 and
+ * libuv source, 2026-11). Null where none can be read.
+ */
+export function freeMemoryNow(): number | null {
+  if (process.platform === "linux") return hostMemAvailable();
+  if (process.platform === "win32") return os.freemem();
+  if (process.platform !== "darwin") return null;
+  const r = spawnSync("sysctl", ["-n", "kern.memorystatus_level"], { encoding: "utf8", timeout: 2000 });
+  return r.status === 0 ? pressureLevelBytes(r.stdout, os.totalmem()) : null;
+}
+
+export interface CpuMark {
+  at: number;
+  busy: number;
+  total: number;
+}
+
+const CPU_WINDOW_MS = 60_000;
+const CPU_MARK_EVERY_MS = 10_000;
+
+/**
+ * Whether the processor was at least 90% busy since the newest of `marks` at least a minute old (the oldest while none
+ * is): busy time out of all of `/proc/stat`'s, idle and disk wait not busy, steal busy (`cpuTimes`). Keeps `marks`,
+ * one every 10 seconds; false with no mark at least 10 seconds old.
+ */
+export function cpuBusySince(marks: CpuMark[], stat: string, now: number): boolean {
+  const t = cpuTimes(stat);
+  if (!t) return false;
+  while (marks.length > 1 && now - (marks[1] as CpuMark).at >= CPU_WINDOW_MS) marks.shift();
+  const base = marks[0];
+  if (now - (marks.at(-1)?.at ?? Number.NEGATIVE_INFINITY) >= CPU_MARK_EVERY_MS) marks.push({ at: now, ...t });
+  // A window shorter than one mark's spacing is a few ticks: too few to tell busy from noise.
+  if (!base || now - base.at < CPU_MARK_EVERY_MS) return false;
+  const total = t.total - base.total;
+  return total > 0 && (t.busy - base.busy) / total >= 0.9;
+}
+
+const cpuMarks: CpuMark[] = [];
+
+/**
+ * The processor was at least 90% busy for about the last minute; shown on the computer's page, never a reason to hold a
+ * task. Linux: its CPU time (`cpuBusySince`), not the load average, which counts processes waiting on the disk and
+ * reads full on a computer whose disk is slow while its processor idles. macOS: the 1-minute load average against its
+ * CPUs (no disk wait in it). Windows: false (its load average is 0).
+ */
+export function cpuBusyNow(): boolean {
+  if (process.platform !== "linux") return (os.loadavg()[0] ?? 0) >= 0.9 * os.availableParallelism();
+  try {
+    return cpuBusySince(cpuMarks, readFileSync("/proc/stat", "utf8"), Date.now());
+  } catch {
+    return false;
+  }
+}
+
+/** What a background task's start reads (`TaskManagerOptions.room`). */
+export const taskRoomNow = () => ({ free: freeMemoryNow(), cpuBusy: cpuBusyNow() });
 
 /** Where and as whom an agent's desktop runs. */
 export interface DesktopUser {
@@ -583,10 +645,14 @@ export interface DesktopSessionsOptions {
   now?: () => number;
   /** Tests: `STEP_MS`. */
   stepMs?: number;
+  /** Tests: `CALL_LEFT_MS`. */
+  callLeftMs?: number;
   /** Whether the agent's Chrome on its desktop is in use (its commands, its live view's viewers): never parked then. */
   inUse?: (agentId: string) => boolean;
   /** A viewer of the agent's desktop came or went (`status().streams`). */
   onViewers?: (agentId: string) => void;
+  /** A start ended: where its time went, or the code it failed with (the server's `desktop.started`). */
+  onStarted?: (agent: AgentScope, start: DesktopStart) => void;
   /** Browser on the agent's desktop was clicked (`desktop-browser.ts`); without it the desktop has no socket for it. */
   openBrowser?: (agent: AgentScope, installing: () => void) => Promise<void>;
   /** How this runner starts itself, which Browser runs (default: this process). */
@@ -613,6 +679,8 @@ interface Saved {
   look?: string;
   /** Its Xtigervnc has these `LIVE_PARAMS`, from its flags or a `refresh`; none from an earlier runner. */
   params?: string[];
+  /** When it was last used, as of the last sweep, so a runner that takes it back keeps its idle time. */
+  usedAt?: number;
 }
 
 interface Desktop extends Saved {
@@ -621,6 +689,8 @@ interface Desktop extends Saved {
   lastUsed: number;
   /** Open viewers: a desktop being watched is never parked. */
   streams: number;
+  /** Of those, a live call's tiles, and the people in control. */
+  viewing: { call: number; control: number };
   /** Being stopped on purpose: its processes ending isn't a crash. */
   ending?: boolean;
   /** Its Browser's socket, while it listens. */
@@ -725,7 +795,8 @@ function parseSaved(v: unknown): Saved | null {
   }
   // A look or flags that can't be read are taken as not there: a refresh sets them again.
   const params = Array.isArray(v.params) && v.params.every((p) => typeof p === "string") ? v.params : undefined;
-  return { ...(v as unknown as Saved), look: typeof v.look === "string" ? v.look : undefined, params };
+  const usedAt = Number.isFinite(v.usedAt) ? (v.usedAt as number) : undefined;
+  return { ...(v as unknown as Saved), look: typeof v.look === "string" ? v.look : undefined, params, usedAt };
 }
 
 /** What `<id8>.json` keeps of a desktop: its `Saved` part alone. */
@@ -742,6 +813,7 @@ const savedOf = (d: Desktop): Saved => ({
   startedAt: d.startedAt,
   look: d.look,
   params: d.params,
+  usedAt: d.lastUsed,
 });
 
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -754,13 +826,21 @@ export class DesktopSessions {
   private readonly operations = new Map<string, number>();
   /** When each agent's desktop was started again after ending by itself. */
   private readonly restarts = new Map<string, number[]>();
+  /** Each agent's desktop start under way for `ensure`: another `ensure` meanwhile gets its outcome. */
+  private readonly starting = new Map<string, Promise<MachineReplies["desktop.session.start"]>>();
   /** Displays of desktops being started. */
   private readonly claimed = new Set<number>();
   /** Refreshes run one after another: each starts dozens of short processes on the computer. */
   private refreshes: Promise<void> = Promise.resolve();
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
+  /** A sweep's `makeRoom` still parking. */
+  private relieving = false;
   /** The runner is stopping (`close`). */
   private stopping = false;
+  /** `installMissing` runs apt now: `info` says so. */
+  private installing = false;
+  /** `installMissing` ran (or found it can't): once per runner, a failure leaving the command to the person. */
+  private installTried = false;
   private readonly sys: DesktopSystem;
   private readonly dir: string;
   private readonly now: () => number;
@@ -789,8 +869,15 @@ export class DesktopSessions {
         code: "runner_bun_old",
       };
     }
-    const missing = PACKAGES.filter(([command]) => !this.sys.which(command)).map(([, pkg]) => pkg);
+    const missing = DESKTOP_PROGRAMS.filter(([command]) => !this.sys.which(command)).map(([, pkg]) => pkg);
     if (missing.length > 0) {
+      if (this.installing) {
+        return {
+          available: false,
+          reason: "The runner is installing the agents' desktops on this computer",
+          code: "desktop_installing",
+        };
+      }
       return {
         available: false,
         reason: `Install the agents' desktops: \`${INSTALL}\` (missing: ${missing.join(", ")})`,
@@ -801,11 +888,53 @@ export class DesktopSessions {
   }
 
   /**
+   * The desktops' missing packages, installed by the runner itself in system mode alone (its runner is root, set up by
+   * an install run as root). A person's runner never escalates (no `sudo -n`), even where sudo asks no password: an
+   * update would otherwise put system packages on their computer that nobody asked for. Once per runner, with apt only
+   * (Debian, Ubuntu; elsewhere `info` keeps naming the packages); `changed` hears when it starts and ends, `info`
+   * saying meanwhile that it installs. The theme, the CJK fonts and the dock each go in an apt call of their own, as in
+   * the installer: some releases lack them.
+   */
+  async installMissing(changed: () => void): Promise<void> {
+    if (this.installTried || this.sys.uid !== 0 || this.info().code !== "desktop_install") return;
+    if (!this.sys.which("apt-get")) return;
+    this.installTried = true;
+    const run = async (argv: string[]) =>
+      (await this.sys.spawn(argv, { cwd: "/", env: { PATH: process.env.PATH || "/usr/sbin:/usr/bin:/sbin:/bin" } })
+        .exited) === 0;
+    const apt = (...args: string[]) =>
+      run(["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-qq", "-o", "DPkg::Lock::Timeout=600", ...args]);
+    const install = (packages: readonly string[]) => apt("install", "-y", "--no-install-recommends", ...packages);
+    this.installing = true;
+    this.opts.log("installing the agents' desktops on this computer");
+    // Never within the caller: started while a `hello` is built, that `hello` already says it installs.
+    queueMicrotask(changed);
+    try {
+      await apt("update");
+      const ok = await install([...DESKTOP_APT_PACKAGES, ...DESKTOP_USE_PACKAGES]);
+      if (ok) {
+        for (const extra of [DESKTOP_LOOK_APT_PACKAGES, DESKTOP_CJK_APT_PACKAGES, DESKTOP_DOCK_APT_PACKAGES]) {
+          await install(extra);
+        }
+      }
+      this.opts.log(
+        ok ? "the agents' desktops are installed" : "installing the agents' desktops failed: apt-get failed",
+      );
+    } finally {
+      this.installing = false;
+      changed();
+    }
+  }
+
+  /**
    * Starts the agent's desktop, or only marks it used when it runs (`desktop.session.start`, a stream opening).
    * `chrome`: the agent's Chrome is about to start on it, so there must be room for that too.
    */
   ensure(agent: AgentScope, opts: { chrome?: boolean } = {}): Promise<MachineReplies["desktop.session.start"]> {
-    return this.serial(agent.id, async () => {
+    // A viewer's retry while its first open still starts the desktop: the same start, never a second one after it.
+    const under = this.starting.get(agent.id);
+    if (under && !opts.chrome) return under;
+    const run = this.serial(agent.id, async () => {
       let d = this.desktops.get(agent.id);
       const running = d !== undefined && this.alive(d);
       if (d && running) {
@@ -815,7 +944,14 @@ export class DesktopSessions {
         if (d) await this.end(d);
         const info = this.info();
         if (!info.available) throw new RunnerError("desktop_unavailable", info.reason ?? "Desktops can't run here");
-        d = await this.start(agent);
+        const began = this.now();
+        try {
+          d = await this.start(agent);
+        } catch (err) {
+          const error = err instanceof RunnerError ? err.code : "internal";
+          this.opts.onStarted?.(agent, { ms: this.now() - began, error });
+          throw err;
+        }
       }
       if (opts.chrome && !(await this.makeRoom(agent.id))) {
         throw new RunnerError(
@@ -825,6 +961,14 @@ export class DesktopSessions {
       }
       return this.started(d, !running);
     });
+    if (!opts.chrome && this.processId(agent.id) === null) {
+      this.starting.set(agent.id, run);
+      const done = () => {
+        if (this.starting.get(agent.id) === run) this.starting.delete(agent.id);
+      };
+      run.then(done, done);
+    }
+    return run;
   }
 
   /**
@@ -870,7 +1014,7 @@ export class DesktopSessions {
 
   /**
    * Nobody watches it, its agent doesn't use it, nothing touched it for `PARK_AFTER_MS`, and parking loses nothing
-   * (`holdsWork`).
+   * (`holdsWork`) or nothing touched it for `STALE_WORK_MS`.
    * ponytail: parking closes what was left open on the least-used desktops, which on 8 GB happens only with many
    * agents browsing at once; a per-agent memory measure replaces the hour rule if that ever bites.
    */
@@ -880,7 +1024,7 @@ export class DesktopSessions {
       d.streams === 0 &&
       this.now() - d.lastUsed >= PARK_AFTER_MS &&
       !this.opts.inUse?.(d.agent.id) &&
-      !this.holdsWork(d)
+      (this.now() - d.lastUsed >= STALE_WORK_MS || !this.holdsWork(d))
     );
   }
 
@@ -900,6 +1044,19 @@ export class DesktopSessions {
     if (shells.some((p) => !SHELLS.has(p.name))) return true;
     const pids = new Set(shells.map((p) => p.pid));
     return procs.some((p) => pids.has(p.ppid));
+  }
+
+  /**
+   * Whether an app's window is open on the agent's running desktop: a Terminal, or one its keeper listed. Undefined
+   * without the keeper's list of this session, as `holdsWork`: its windows are unknown.
+   */
+  hasWindow(agentId: string): boolean | undefined {
+    const d = this.desktops.get(agentId);
+    if (!d) return false;
+    if (this.terminalShells(d, this.sys.processes()).length > 0) return true;
+    const list = this.keeperList(d);
+    if (!list || this.keeperListAt(d) < d.startedAt) return undefined;
+    return list.browser === true || list.unkept === true || appsOf(list.apps).length > 0;
   }
 
   /** When the keeper last wrote its list (ms), or 0. */
@@ -944,11 +1101,18 @@ export class DesktopSessions {
     return { display, socket, xauthority, home, passwords };
   }
 
+  /** The people of a live call watch the agent's desktop, and nobody is in control of it. */
+  inCall(agentId: string): boolean {
+    const { call = 0, control = 0 } = this.desktops.get(agentId)?.viewing ?? {};
+    return call > 0 && control === 0;
+  }
+
   /** A viewer on the agent's desktop: it isn't parked until the returned release is called. */
-  hold(agentId: string): (() => void) | null {
+  hold(agentId: string, as?: "call" | "control"): (() => void) | null {
     const d = this.desktops.get(agentId);
     if (!d) return null;
     d.streams++;
+    if (as) d.viewing[as]++;
     d.lastUsed = this.now();
     this.opts.onViewers?.(agentId);
     let held = true;
@@ -956,6 +1120,14 @@ export class DesktopSessions {
       if (!held) return;
       held = false;
       d.streams--;
+      if (as === "control") d.viewing.control--;
+      if (as === "call") {
+        const left = setTimeout(() => {
+          d.viewing.call--;
+          this.opts.onViewers?.(agentId);
+        }, this.opts.callLeftMs ?? CALL_LEFT_MS);
+        left.unref?.();
+      }
       d.lastUsed = this.now();
       this.opts.onViewers?.(agentId);
     };
@@ -986,7 +1158,7 @@ export class DesktopSessions {
   /**
    * Desktops a previous run of the runner left running are taken back when
    * the pid it saved is still that display's Xtigervnc (a pid can be
-   * reused); the others' files go.
+   * reused), last used when the file says; the others' files go.
    */
   restore() {
     let names: string[];
@@ -1003,8 +1175,9 @@ export class DesktopSessions {
         const d: Desktop = {
           ...saved,
           file,
-          lastUsed: this.now(),
+          lastUsed: Math.min(saved.usedAt ?? this.now(), this.now()),
           streams: 0,
+          viewing: { call: 0, control: 0 },
           refresh: { current: false, queued: false, params: false, look: false },
         };
         this.add(d);
@@ -1020,7 +1193,9 @@ export class DesktopSessions {
    * Desktops that ended by themselves start again (one taken back from an earlier runner has no exit to wait
    * on). The agent's Chrome in use on one touches it, so it isn't parked as soon as that Chrome closes. A running
    * one gets what changed since it started (`refresh`); the promise settles once those refreshes are over. One this
-   * runner started says how its session's start went (`sessionStart`), once that is over.
+   * runner started says how its session's start went (`sessionStart`), once that is over. Its last use goes in its
+   * file. While the computer is short of memory, the desktops `parkable` says are parked (`makeRoom`), so an idle one
+   * doesn't wait for the next desktop or Chrome to start.
    */
   sweep(): Promise<void> {
     let procs: ProcessStat[] | undefined;
@@ -1034,6 +1209,13 @@ export class DesktopSessions {
         continue;
       }
       if (this.opts.inUse?.(d.agent.id)) d.lastUsed = this.now();
+      if (d.usedAt !== d.lastUsed) {
+        try {
+          this.persist(d);
+        } catch {
+          // A full disk: a runner that takes it back counts it as just used, as before.
+        }
+      }
       const settled = this.now() - d.startedAt >= SESSION_SETTLED_MS;
       if (d.untold && settled) this.sessionStart(d, processes());
       const open = d.reopen;
@@ -1052,6 +1234,12 @@ export class DesktopSessions {
         // sweep.
         this.refreshes = this.refreshes.then(() => this.serial(d.agent.id, () => this.refresh(d)).catch(() => {}));
       }
+    }
+    if (!this.relieving) {
+      this.relieving = true;
+      void this.makeRoom("").finally(() => {
+        this.relieving = false;
+      });
     }
     return this.refreshes;
   }
@@ -1357,6 +1545,7 @@ export class DesktopSessions {
           file: path.join(this.dir, `${id8(agent)}.json`),
           lastUsed: saved.startedAt,
           streams: 0,
+          viewing: { call: 0, control: 0 },
           refresh: { current: true, queued: false, params: true, look: looked === 0 },
           untold: true,
         };
@@ -1372,6 +1561,16 @@ export class DesktopSessions {
         this.opts.log(
           `the desktop of ${agent.handle} started on :${display} in ${seconds(now - began)}: room and its user ${seconds(userAt - began)}, prepared in ${seconds(preparedAt - userAt)}, its screen in ${seconds(screenAt - preparedAt)} (the look in ${seconds(lookMs)} meanwhile), its session in ${seconds(now - sessionAt)}`,
         );
+        this.opts.onStarted?.(agent, {
+          ms: now - began,
+          steps: {
+            room: userAt - began,
+            prepared: preparedAt - userAt,
+            screen: screenAt - preparedAt,
+            look: lookMs,
+            session: now - sessionAt,
+          },
+        });
         return d;
       } finally {
         closeSync(log);
@@ -1513,6 +1712,7 @@ export class DesktopSessions {
   }
 
   private persist(d: Desktop) {
+    d.usedAt = d.lastUsed;
     writeJson(d.file, savedOf(d));
   }
 
@@ -1712,7 +1912,10 @@ export class DesktopSessions {
  * in a terminal); no blacklist (TigerVNC counts attempts, not
  * failures, so a burst of reconnects after a deploy would lock everyone out,
  * and behind a 0600 socket it protects nothing); X only through the cookie
- * file, no TCP; no screen saver.
+ * file, no TCP; no screen saver; no pointer drawn (`-nocursor`): TigerVNC
+ * draws it into the picture of a viewer whose own pointer is elsewhere, so
+ * whoever watches saw the computer's arrow beside the agent's cursor the
+ * apps draw (ADR 0040 §7.2); in control the person's own pointer shows.
  */
 function xvncArgs(files: { socket: string; xauthority: string; passwd: string }, name: string): string[] {
   return [
@@ -1741,6 +1944,7 @@ function xvncArgs(files: { socket: string; xauthority: string; passwd: string },
     "tcp",
     "-s",
     "0",
+    "-nocursor",
     "-desktop",
     name,
   ];

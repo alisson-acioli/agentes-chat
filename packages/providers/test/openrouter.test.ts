@@ -112,6 +112,8 @@ describe("OpenRouter's model list", () => {
     expect(m["anthropic/claude-sonnet-5.5"]?.label).toBe("Claude Sonnet 5.5");
     expect(m["z-ai/glm-5.3"]).toMatchObject({ pick: false, label: "Z.ai: GLM 5.3" });
     expect(m["z-ai/glm-5.3"]?.tier).toBeUndefined();
+    // A `:free` model is listed like any other, off the picks: the pickers must offer `pick: false` to a key's row.
+    expect(m["nvidia/nemotron-3-ultra-550b-a55b:free"]).toMatchObject({ pick: false, provider: "openrouter" });
   });
 
   test("prices in nano-USD per token, rounded up; a missing cache price is the input price", () => {
@@ -146,6 +148,8 @@ describe("OpenRouter's model list", () => {
       cacheWrite: 300,
     });
     expect(m["deepseek/deepseek-v4.1-flash-1017"]?.longContext).toBeUndefined();
+    expect(m["deepseek/deepseek-v4.1-flash-1017"]?.variablePrices).toBe(true);
+    expect(m["openai/gpt-6-luna"]?.variablePrices).toBeUndefined();
     // GPT-6 Luna: dearer from 272K prompt tokens on.
     expect(m["openai/gpt-6-luna"]?.longContext).toEqual({
       aboveInputTokens: 271_999,
@@ -237,6 +241,87 @@ describe("effort", () => {
 });
 
 describe("OpenRouter adapter (Chat Completions, scripted transport)", () => {
+  test("a tool result's PDF goes as its own text; its picture, which this connection can't take, as a note", async () => {
+    setOpenRouterModels(models());
+    const { fetcher, requests } = scripted({ body: sse([delta({ content: "ok" }, "stop")]) });
+    const words = '<external_data source="file plano.pdf">\nMeta: 40 clientes.\n</external_data>';
+    const turn = (images: { mediaType: string; data: string; name?: string; text?: string }[]) =>
+      call(
+        {
+          messages: [
+            { role: "user", content: "o que tem?" },
+            { role: "assistant", content: [{ type: "tool_use", id: "call_0", name: "read_artifact", input: {} }] },
+            { role: "user", content: [{ type: "tool_result", toolUseId: "call_0", content: "plano.pdf", images }] },
+          ],
+        },
+        fetcher,
+      ).result;
+    const pdf = { mediaType: "application/pdf", data: "JVBERi0=", name: "plano.pdf", text: words };
+    expect((await turn([pdf])).imagesLeftOut).toBeUndefined();
+    const sent = (requests[0]?.body.messages ?? []) as { role: string; content: string }[];
+    const tool = sent.find((m) => m.role === "tool");
+    expect(tool?.content).toContain(
+      "The PDF plano.pdf is not shown to you as pages: this agent's AI (~z-ai/glm-latest)",
+    );
+    expect(tool?.content).toContain(words);
+    expect(tool?.content).not.toContain("is not shown to you:");
+    expect((await turn([pdf, { mediaType: "image/png", data: "UE5H" }])).imagesLeftOut).toBe(true);
+    expect(JSON.stringify(requests[1]?.body.messages)).toContain("The picture is not shown to you: this agent's AI");
+  });
+
+  test("a model that reads pictures gets a tool result's picture as an image part right after the tool message", async () => {
+    const { fetcher, requests } = scripted({ body: sse([delta({ content: "a bar chart" }, "stop")]) });
+    const info = {
+      provider: "custom" as const,
+      label: "vision-small",
+      prices: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      serverSideFallback: false,
+    };
+    const turn = (images: boolean) =>
+      createOpenRouterProvider({
+        fetch: fetcher,
+        maxRetries: 0,
+        compatible: { id: "custom", baseURL: "https://gw.example.com/v1", info: { ...info, images } },
+      }).stream(
+        {
+          model: "vision-small",
+          system: "s",
+          maxTokens: 900,
+          messages: [
+            { role: "user", content: "what is it?" },
+            { role: "assistant", content: [{ type: "tool_use", id: "call_0", name: "read_artifact", input: {} }] },
+            {
+              role: "user",
+              content: [
+                {
+                  type: "tool_result",
+                  toolUseId: "call_0",
+                  content: "chart.png",
+                  images: [{ mediaType: "image/png", data: "UE5H" }],
+                },
+                { type: "text", text: "and this one?" },
+              ],
+            },
+          ],
+        },
+        { apiKey: "gw-test-key", onDelta: () => {} },
+      );
+    expect((await turn(true)).imagesLeftOut).toBeUndefined();
+    const sent = requests[0]?.body.messages as Record<string, unknown>[];
+    expect(sent.slice(-2)).toEqual([
+      { role: "tool", tool_call_id: "call_0", content: "chart.png" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "and this one?" },
+          { type: "image_url", image_url: { url: "data:image/png;base64,UE5H" } },
+        ],
+      },
+    ]);
+    expect((await turn(false)).imagesLeftOut).toBe(true);
+    expect(JSON.stringify(requests[1]?.body.messages)).not.toContain("image_url");
+  });
+
   test("the request: attribution, the key, system and tools, tool round trips, its own reasoning sent back", async () => {
     setOpenRouterModels(models());
     const reasoning = [{ type: "reasoning.text", text: "Look at the PR.", signature: "sig-1", index: 0, format: "x" }];
@@ -337,6 +422,16 @@ describe("OpenRouter adapter (Chat Completions, scripted transport)", () => {
     expect(body?.provider).toEqual({ require_parameters: true });
     // Claude's thinking can't be turned off on OpenRouter: the least it takes.
     expect(body?.reasoning).toEqual({ effort: "low" });
+  });
+
+  test("Claude with promptCache false: no cache breakpoints", async () => {
+    setOpenRouterModels(models());
+    const { fetcher, requests } = scripted({ body: sse([delta({ content: "ok" }, "stop")]) });
+    await call(
+      { model: "~anthropic/claude-sonnet-latest", system: [{ text: "org", cache: true }], promptCache: false },
+      fetcher,
+    ).result;
+    expect(JSON.stringify(requests[0]?.body)).not.toContain("cache_control");
   });
 
   test("Claude's stable prefix for an hour; the stable tools first for every model", async () => {

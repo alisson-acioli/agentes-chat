@@ -1,14 +1,25 @@
-import { and, asc, eq, inArray, isNotNull, isNull, rowsOf, schema, sql } from "@agenteschat/db";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, rowsOf, schema, sql } from "@agenteschat/db";
 import { appLocale } from "@agenteschat/i18n/locale";
 import type { PlanModel } from "@agenteschat/providers/plans";
+import { HANDLE_END } from "@agenteschat/tokens/handle-end";
+import { answersAppOf, waitsOnPerson } from "./app-answers";
 import { approvalCardThreads, approvalOriginOf, notifiedIds } from "./approvals";
+import { agentManagerIds, agentOwnerIds, OWNER_COLUMNS } from "./audience";
+import { recordAudit } from "./audit";
 import { accountablePerson, runAuthorityById } from "./authority";
 import { autonomyNoteFor, proposalCardOf } from "./brakes";
-import { readableChannelIds } from "./channels";
-import { threadFollowChoices } from "./follows";
+import { peopleInLiveCall } from "./calls/calls";
+import { readableChannelIds, readsOrMayJoin } from "./channels";
+import { codeSessionOfChannel } from "./code-sessions";
+import { confidentialThreadSql, isConfidential } from "./confidential";
+import { followThread, threadFollowChoices } from "./follows";
+import { cutMarked } from "./format";
+import { wordsStamp } from "./forwarded";
 import { type Assignee, assigneesOfIssue } from "./issue-assignees";
+import { fileOfConversation } from "./live/conversation";
 import { type TaskEnd, taskEndLine } from "./machine-task-text";
 import { isMediaAfterReply } from "./media";
+import { inMillisecondOf } from "./message-place";
 import { type PreviewMeta, previewMediaKind, previewMeta, readableBody } from "./message-preview";
 import { isQuietNotice } from "./notices";
 import {
@@ -19,15 +30,20 @@ import {
   type NotificationSource,
   notificationSnippet,
   notify,
+  relabelThread,
   remindNotifications,
+  requoteNotifications,
   resolveNotifications,
   retargetNotifications,
+  threadLabel,
   unaskedGroup,
 } from "./notifications";
 import { maySql, type RolePermission } from "./permissions";
+import { withoutBlockers } from "./person-blocks";
+import { routinePlanWaitGroup } from "./routine-plan-waits";
+import { replyThreadOf } from "./runs";
 import { secretLabelOf } from "./secrets";
-import { stretchCardOf } from "./stretch";
-import { adminChannelSql, taskReadersAmong } from "./task-access";
+import { adminChannelSql, fileConversationReaderSql, taskReaderSql, taskReadersAmong } from "./task-access";
 
 /**
  * Where notifications come from: each flow calls one of these after
@@ -40,7 +56,6 @@ const {
   messages,
   channels,
   channelMembers,
-  threads,
   agents,
   organizationMembers,
   issues,
@@ -62,10 +77,12 @@ type MissionRow = typeof missions.$inferSelect;
 const person = (id: string | null | undefined): NotificationActor | null => (id ? { type: "user", id } : null);
 const agent = (id: string | null | undefined): NotificationActor | null => (id ? { type: "agent", id } : null);
 
+const MENTION_TOKEN = new RegExp(`(^|[^\\w@.])@([a-zA-Z0-9][a-zA-Z0-9_-]{1,31})${HANDLE_END}`, "g");
+
 /** `@handle` tokens (same rule as chat mentions), lower-cased. */
 function handlesIn(text: string): string[] {
   const found = new Set<string>();
-  for (const m of text.matchAll(/(^|[^\w@.])@([a-zA-Z0-9][a-zA-Z0-9_-]{1,31})(?![\w@-])/g)) {
+  for (const m of text.matchAll(MENTION_TOKEN)) {
     if (m[2]) found.add(m[2].toLowerCase());
   }
   return [...found];
@@ -75,10 +92,14 @@ function handlesIn(text: string): string[] {
 async function inChannel(deps: NotificationDeps, channelId: string, userIds: string[]) {
   const ids = [...new Set(userIds.filter(Boolean))];
   if (ids.length === 0) return [];
+  // A task's conversation (ADR 0145) and a live file's (ADR 0199) have no people in them: whoever reads the task or
+  // the file is there.
   const rows = rowsOf<{ id: string }>(
     await deps.db.execute(sql`select u.id from ${schema.users} u join ${channels} on ${channels.id} = ${channelId}::uuid
       where u.id = any(${`{${ids.join(",")}}`}::text[]) and (exists (select 1 from ${channelMembers} m
-        where m.channel_id = ${channels.id} and m.user_id = u.id) or ${adminChannelSql(sql`${channels.orgId}`, sql`u.id`)})`),
+        where m.channel_id = ${channels.id} and m.user_id = u.id) or ${adminChannelSql(sql`${channels.orgId}`, sql`u.id`)}
+        or (${channels.kind} = 'task' and ${taskReaderSql(sql`${channelId}::uuid`, sql`u.id`)})
+        or (${channels.kind} = 'file' and ${fileConversationReaderSql(sql`${channelId}::uuid`, sql`u.id`)}))`),
   );
   return rows.map((r) => r.id);
 }
@@ -105,17 +126,16 @@ export async function humanBehindRun(
   return runId ? (await runAuthorityById(deps.db, orgId, runId)).personId : null;
 }
 
-async function isOrgMember(deps: Pick<NotificationDeps, "db">, orgId: string, userId: string) {
-  const [row] = await deps.db
-    .select({ userId: organizationMembers.userId })
-    .from(organizationMembers)
-    .where(and(eq(organizationMembers.orgId, orgId), eq(organizationMembers.userId, userId)));
-  return Boolean(row);
-}
-
-async function agentOwner(deps: Pick<NotificationDeps, "db">, agentId: string) {
-  const [a] = await deps.db.select({ owner: agents.ownerUserId }).from(agents).where(eq(agents.id, agentId));
-  return a?.owner ?? null;
+/**
+ * Who answers for the agent now (`agentOwnerIds`): its owner, or everyone holding its owner role (ADR 0085, addendum
+ * of 2026-11-21). Empty with neither.
+ */
+async function agentOwners(deps: Pick<NotificationDeps, "db">, agentId: string): Promise<string[]> {
+  const [a] = await deps.db
+    .select({ orgId: agents.orgId, ...OWNER_COLUMNS })
+    .from(agents)
+    .where(eq(agents.id, agentId));
+  return a ? agentOwnerIds(deps.db, a.orgId, a) : [];
 }
 
 // ── Chat: mentions, thread replies, DMs ───────────────────────────────────────
@@ -128,12 +148,22 @@ export const agentReplyGroup = (channelId: string, threadId: string | null) =>
   `agent_reply:${channelId}:${threadId ?? "top"}`;
 
 /**
+ * Never news for a person: a notice only for its agent or never news (a follow-up's lines, whose reply notifies
+ * instead; a stopped task's receipt; a mention its message's own line explains), a long work's progress line
+ * (ADR 0121), unread only for who follows its thread, or the line an agent says before slow work (`say_now`,
+ * ADR 0207), whose reply notifies. Outside chat surfaces skip the same messages (ADR 0187).
+ */
+export const quietForPeople = (meta: Record<string, unknown>) =>
+  isQuietNotice(meta) || Boolean(meta.workUpdate) || Boolean(meta.sayNow) || Boolean(meta.callMissed);
+
+/**
  * Job `notifications.message` (enqueued in the message's own statement):
  * people mentioned (`mention`), the other person of a DM (`dm`), the person
  * an agent answers (`agent_reply`, merged per conversation, ADR 0071), and
- * the people in a thread (`thread_reply`, merged per thread). Cards of the
- * agent's own flows (questions, approvals, secret requests) notify through
- * those flows instead.
+ * the people in a thread (`thread_reply`, merged per thread). An answer their
+ * own AI app asked for and reads (`answersAppOf`) tells that person nothing.
+ * Cards of the agent's own flows (questions, approvals, secret requests)
+ * notify through those flows instead.
  */
 export async function notifyMessage(deps: NotificationDeps, orgId: string, messageId: string) {
   const { db } = deps;
@@ -142,77 +172,158 @@ export async function notifyMessage(deps: NotificationDeps, orgId: string, messa
     .from(messages)
     .where(and(eq(messages.orgId, orgId), eq(messages.id, messageId)));
   if (!message || message.deletedAt) return;
-  const meta = message.meta;
-  if (meta.questionId || meta.approvalId || meta.secretRequestId) return;
+  const thread = await notifyOf(deps, message);
+  await requoteChanged(deps, message);
+  if (thread && message.threadId && thread.label !== (await threadLabel(db, orgId, message.threadId, { hold: true })))
+    await relabelThread(deps, { orgId, channelId: message.channelId, id: message.threadId });
+}
+
+/**
+ * The items just written about a message quote it as it was read. Changed meanwhile, the change didn't find them: they
+ * are written again. One not committed yet is waited for.
+ */
+async function requoteChanged(deps: NotificationDeps, read: typeof messages.$inferSelect) {
+  const [now] = await deps.db
+    .select()
+    .from(messages)
+    .where(and(eq(messages.id, read.id), inMillisecondOf(messages.createdAt, read.createdAt)))
+    .for("share");
+  if (now && wordsStamp(now) !== wordsStamp(read)) await requoteNotifications(deps, now);
+}
+
+/** Where a message is, for the apps to open it there, and what that place is called. Null: its file is gone. */
+async function placeOfMessage(
+  db: NotificationDeps["db"],
+  message: Pick<typeof messages.$inferSelect, "id" | "orgId" | "channelId" | "threadId">,
+  channel: { kind: string; name: string },
+) {
+  const { orgId, channelId } = message;
+  // A live file's conversation (ADR 0199): named by its file, and the apps open the file with it at this message.
+  const file = channel.kind === "file" ? await fileOfConversation(db, orgId, channelId) : null;
+  if (channel.kind === "file" && !file) return null;
+  // A code session's conversation (ADR 0215): named by the session, and the apps open it on the Code page.
+  const codeSession = channel.kind === "code" ? await codeSessionOfChannel(db, orgId, channelId) : null;
+  const label = channel.kind === "channel" ? channel.name : (file?.title ?? codeSession?.title);
+  const where: NotificationSource = {
+    channelId,
+    ...(message.threadId ? { threadId: message.threadId } : {}),
+    messageId: message.id,
+    ...(channel.kind === "dm" ? { dmId: channelId } : {}),
+    ...(file ? { artifactId: file.id } : {}),
+    ...(codeSession ? { codeSessionId: codeSession.id } : {}),
+  };
+  return { file, label, where };
+}
+
+/**
+ * What an agent's message leaves out because others read it too, told to the one person it is for (ADR 0187 §17): in
+ * their inbox and on their devices, opening that message.
+ */
+export async function notifyAside(
+  deps: NotificationDeps,
+  message: Pick<typeof messages.$inferSelect, "id" | "orgId" | "channelId" | "threadId" | "authorAgentId">,
+  userId: string,
+  text: string,
+) {
+  const { orgId, channelId } = message;
+  const [channel] = await deps.db
+    .select({ kind: channels.kind, name: channels.name })
+    .from(channels)
+    .where(and(eq(channels.id, channelId), eq(channels.orgId, orgId)));
+  if (!channel || (await inChannel(deps, channelId, [userId])).length === 0) return;
+  const place = await placeOfMessage(deps.db, message, channel);
+  if (!place) return;
+  const [issue] =
+    channel.kind === "task"
+      ? await deps.db
+          .select()
+          .from(issues)
+          .where(and(eq(issues.orgId, orgId), eq(issues.conversationChannelId, channelId)))
+      : [];
+  await notify(deps, {
+    orgId,
+    userIds: [userId],
+    kind: "agent_reply",
+    groupKey: `told_there:${message.id}`,
+    actor: agent(message.authorAgentId),
+    source: issue
+      ? { ...issueSource(issue), messageId: message.id }
+      : { ...place.where, ...(place.label ? { label: place.label } : {}) },
+    latest: { text },
+  });
+}
+
+/** Returns what its thread was called in the items it wrote; undefined when none is named by a thread. */
+async function notifyOf(
+  deps: NotificationDeps,
+  message: typeof messages.$inferSelect,
+): Promise<{ label?: string } | undefined> {
+  const { db } = deps;
+  const { orgId, meta } = message;
+  if (waitsOnPerson(meta)) return;
   // An agent's sticker or GIF after its own reply (ADR 0091) is silent: the reply already told whoever it was for.
   if (isMediaAfterReply(meta)) return;
-  // Only for its agent, or never news (a follow-up's lines: the reply it brings notifies instead; a stopped task's
-  // receipt; a mention its message's own line explains).
-  if (isQuietNotice(meta)) return;
-  // A long work's progress line (ADR 0121) never pushes: it counts as unread only for who follows its thread.
-  if (meta.workUpdate) return;
+  if (quietForPeople(meta)) return;
   const [channel] = await db
     .select({ kind: channels.kind, name: channels.name, visibility: channels.visibility })
     .from(channels)
     .where(and(eq(channels.id, message.channelId), eq(channels.orgId, orgId)));
   if (!channel) return;
   // A task's conversation (ADR 0145): whoever sees the task, as its comments did.
-  if (channel.kind === "task") return notifyTaskMessage(deps, message);
+  if (channel.kind === "task") {
+    await notifyTaskMessage(deps, message);
+    return;
+  }
   const actor = message.authorType === "person" ? person(message.authorUserId) : agent(message.authorAgentId);
   const authorUser = message.authorUserId;
   // A reminder's own words, without the English prefix the chat replaces with its own label.
   const said = typeof meta.reminderText === "string" ? meta.reminderText : await quotedBody(deps, orgId, message);
-  const text = notificationSnippet(readableBody(said, meta));
+  // A message of a confidential thread (ADR 0190) is told with no word of it: the inbox, the push and a mail that
+  // quote this say only that there is something to open.
+  const text = isConfidential(meta) ? "" : notificationSnippet(readableBody(said, meta));
   // Only a GIF or a sticker (ADR 0091): the apps and the push say which, in the person's language.
   const media = previewMediaKind(message.body, meta);
   // A body the server wrote: the apps say it in the reader's language, as the conversation lists do.
-  const written = previewMeta(meta);
+  const written = isConfidential(meta) ? null : previewMeta(meta);
   // What the right hand posts by itself with a ring (`postFromLodi`) names its person on the message. Nobody asked,
   // so it is no reply: it rings as a message it sent them. Its stored text is already in their language, so the
   // inbox and the push quote it as it is.
   const unasked = message.authorType === "agent" && !message.agentRunId && typeof meta.forUserId === "string";
   const latest = { text, ...(media ? { media } : {}), ...(written && !unasked ? { meta: written } : {}) };
-  const label = channel.kind === "channel" ? channel.name : undefined;
-  const where: NotificationSource = {
-    channelId: message.channelId,
-    ...(message.threadId ? { threadId: message.threadId } : {}),
-    messageId: message.id,
-    ...(channel.kind === "dm" ? { dmId: message.channelId } : {}),
-  };
-  const done = new Set<string>(authorUser ? [authorUser] : []);
+  const place = await placeOfMessage(db, message, channel);
+  if (!place) return;
+  const { file, label, where } = place;
+  // Who is in this conversation's live call follows it there: nothing of it rings them until they leave.
+  const inCall = await peopleInLiveCall(db, message.channelId);
+  const viaApp = answersAppOf(meta);
+  const done = new Set<string>([...(authorUser ? [authorUser] : []), ...(viaApp ? [viaApp] : []), ...inCall]);
 
   // An agent's answer: the person behind its run hears it (ADR 0071), once per conversation until read, so they
   // can close the tab while it works. Not a routine's (its creator hears `routine_finished`), not a run that
-  // person stopped, not when they're mentioned in it (the mention says it).
+  // person stopped, not when they're mentioned in it (the mention says it), nor when their own AI app asked for it.
   const behind =
     message.authorType === "agent" && message.agentRunId && !meta.viaRoutine && !meta.canceled && !meta.agentDm
       ? await humanBehindRun(deps, orgId, message.agentRunId)
       : null;
-  // A stretch's pause card (ADR 0089) also tells the routine's creator when nobody asked for the work, and when
-  // nobody is behind it at all, the owner of the agent it last stopped at (ADR 0053, addendum of 2026-10-31): they
-  // hear it in any public channel of the workspace, joined or not, since they answer for their agent's work there.
-  const card = message.authorType === "agent" ? stretchCardOf(meta) : null;
-  const stoppedAt = card?.agentIds.at(-1);
-  const owner = !behind && !card?.forUserId && stoppedAt ? await agentOwner(deps, stoppedAt) : null;
-  // The autonomy brakes' proposal card, digest and loop stop (ADR 0131) are for the person they name.
-  const asker = unasked
-    ? null
-    : (behind ?? card?.forUserId ?? proposalCardOf(meta)?.forUserId ?? autonomyNoteFor(meta) ?? owner);
-  const ownerSees =
-    asker !== null &&
-    asker === owner &&
-    channel.kind === "channel" &&
-    channel.visibility === "public" &&
-    (await isOrgMember(deps, orgId, asker));
-  if (
-    asker &&
-    !message.mentionedUserIds.includes(asker) &&
-    // A work the person stopped themselves tells them nothing new.
-    (meta.workEnd as { byUserId?: unknown } | undefined)?.byUserId !== asker &&
-    (ownerSees || (await inChannel(deps, message.channelId, [asker])).length > 0)
-  ) {
-    // A long work's report (ADR 0121) is news of its own, never merged into the conversation's open reply.
-    const workEnd = (meta.workEnd as { id?: unknown } | undefined)?.id;
+  // The autonomy brakes' proposal card, digest and loop stop (ADR 0131) are for the person they name. One that names
+  // nobody because a role answers for its agent is for whoever holds that role now (ADR 0085, addendum of 2026-11-21).
+  const told = behind ?? proposalCardOf(meta)?.forUserId ?? autonomyNoteFor(meta);
+  const braked =
+    !told && message.authorAgentId && (proposalCardOf(meta) || meta.autonomyNote)
+      ? await agentOwners(deps, message.authorAgentId)
+      : [];
+  const askers = unasked ? [] : told ? [told] : braked;
+  // A long work's report (ADR 0121) is news of its own, never merged into the conversation's open reply.
+  const workEnd = (meta.workEnd as { id?: unknown } | undefined)?.id;
+  for (const asker of askers) {
+    if (
+      done.has(asker) ||
+      message.mentionedUserIds.includes(asker) ||
+      // A work the person stopped themselves tells them nothing new.
+      (meta.workEnd as { byUserId?: unknown } | undefined)?.byUserId === asker ||
+      (await inChannel(deps, message.channelId, [asker])).length === 0
+    )
+      continue;
     await notify(deps, {
       orgId,
       userIds: [asker],
@@ -235,7 +346,13 @@ export async function notifyMessage(deps: NotificationDeps, orgId: string, messa
       .select({ userId: channelMembers.userId })
       .from(channelMembers)
       .where(and(eq(channelMembers.channelId, message.channelId), isNotNull(channelMembers.userId)));
-    const to = others.flatMap((o) => (o.userId && o.userId !== authorUser ? [o.userId] : []));
+    const to = others.flatMap((o) => (o.userId && !done.has(o.userId) ? [o.userId] : []));
+    // Sent for someone else: the inbox and the push name them, as the chat does, so it never reads as the agent's own.
+    const byUserId = (meta.agentDm as { byUserId?: unknown } | undefined)?.byUserId;
+    const [by] =
+      message.authorType === "agent" && typeof byUserId === "string" && byUserId
+        ? await db.select({ name: schema.users.name }).from(schema.users).where(eq(schema.users.id, byUserId))
+        : [];
     await notify(deps, {
       orgId,
       userIds: to,
@@ -243,18 +360,21 @@ export async function notifyMessage(deps: NotificationDeps, orgId: string, messa
       groupKey: unasked ? `${unaskedGroup(message.channelId)}${message.id}` : `dm:${message.id}`,
       actor,
       source: where,
-      latest,
+      latest: by?.name ? { ...latest, onBehalfOf: by.name } : latest,
     });
     return;
   }
 
+  const named = message.mentionedUserIds.filter((u) => !done.has(u));
+  // An agent naming someone for a person they blocked would carry it around the block (ADR 0347), a routine's too.
+  const speaksFor =
+    behind ?? (meta.viaRoutine && named.length > 0 ? await requesterOfRun(deps, orgId, message.agentRunId) : null);
   const mentioned = await inChannel(
     deps,
     message.channelId,
-    message.mentionedUserIds.filter((u) => !done.has(u)),
+    speaksFor ? await withoutBlockers(db, orgId, speaksFor, named) : named,
   );
-  let threadLabel: string | undefined;
-  if (message.threadId) threadLabel = await threadTitle(deps, orgId, message.threadId);
+  const thread = message.threadId && !file ? { label: await threadLabel(db, orgId, message.threadId) } : undefined;
   if (mentioned.length > 0) {
     await notify(deps, {
       orgId,
@@ -262,7 +382,7 @@ export async function notifyMessage(deps: NotificationDeps, orgId: string, messa
       kind: "mention",
       groupKey: `mention:${message.id}`,
       actor,
-      source: { ...where, label: threadLabel ?? label },
+      source: { ...where, label: thread?.label ?? label },
       latest,
     });
     for (const u of mentioned) done.add(u);
@@ -270,7 +390,7 @@ export async function notifyMessage(deps: NotificationDeps, orgId: string, messa
 
   // A reply in a thread: the people in it (who started it or wrote in it).
   // A routine's answer reaches its creator as `routine_finished` instead.
-  if (!message.threadId || meta.viaRoutine) return;
+  if (!message.threadId || meta.viaRoutine) return thread;
   const [root] = await db
     .select({ authorUserId: messages.authorUserId, meta: messages.meta })
     .from(messages)
@@ -293,16 +413,17 @@ export async function notifyMessage(deps: NotificationDeps, orgId: string, messa
     (u): u is string => !!u && !done.has(u) && !choices.muted.has(u),
   );
   const to = await inChannel(deps, message.channelId, inThread);
-  if (to.length === 0) return;
+  if (to.length === 0) return thread;
   await notify(deps, {
     orgId,
     userIds: to,
     kind: "thread_reply",
     groupKey: `thread:${message.threadId}`,
     actor,
-    source: { ...where, label: threadLabel ?? label },
+    source: { ...where, label: thread?.label ?? label },
     latest,
   });
+  return thread;
 }
 
 /**
@@ -323,19 +444,6 @@ async function quotedBody(deps: NotificationDeps, orgId: string, message: typeof
     task,
     computers.length > 1 ? (task.computer ?? null) : null,
   );
-}
-
-async function threadTitle(deps: NotificationDeps, orgId: string, rootId: string) {
-  const [t] = await deps.db
-    .select({ title: threads.title })
-    .from(threads)
-    .where(and(eq(threads.orgId, orgId), eq(threads.rootMessageId, rootId)));
-  if (t?.title) return t.title;
-  const [root] = await deps.db
-    .select({ body: messages.body, meta: messages.meta })
-    .from(messages)
-    .where(and(eq(messages.orgId, orgId), eq(messages.id, rootId)));
-  return root ? notificationSnippet(readableBody(root.body, root.meta), 80) || undefined : undefined;
 }
 
 const REACTION_EMOJI: Record<string, string> = { "+1": "👍", "-1": "👎" };
@@ -384,38 +492,275 @@ export async function notifyReaction(
       ...(channel?.kind === "dm" ? { dmId: message.channelId } : {}),
       ...(channel?.kind === "channel" ? { label: channel.name } : {}),
     },
-    latest: { emojis, quote: notificationSnippet(readableBody(message.body, message.meta), 140) },
+    latest: {
+      emojis,
+      quote: isConfidential(message.meta) ? "" : notificationSnippet(readableBody(message.body, message.meta), 140),
+    },
   });
+  await requoteChanged(deps, message);
 }
 
 // ── Agent questions ───────────────────────────────────────────────────────────
 
+const CARD_ASK_GROUP = "change_request:card:";
+/** The group of a team, connect-app or install-skill card's inbox row, which opens the card in its conversation. */
+export const cardAskGroup = (messageId: string) => `${CARD_ASK_GROUP}${messageId}`;
+
+/**
+ * The groups an agent's or an app's message is told under besides a person's (`requoteNotifications`): as the
+ * conversation's open reply, a long work's report, a routine's, or the card it is.
+ */
+export function cardGroups(
+  m: Pick<typeof messages.$inferSelect, "id" | "authorType" | "channelId" | "threadId" | "meta">,
+) {
+  if (m.authorType === "person") return [];
+  const { meta } = m;
+  const of = (group: string, id: unknown) => (typeof id === "string" ? [`${group}:${id}`] : []);
+  return [
+    agentReplyGroup(m.channelId, m.threadId),
+    ...of("work_end", (meta.workEnd as { id?: unknown } | undefined)?.id),
+    ...of("routine_finished", (meta.routine as { runId?: unknown } | undefined)?.runId),
+    ...of("agent_question", meta.questionId),
+    ...of("secret_request", meta.secretRequestId ?? (meta.secretRequest as { id?: unknown } | undefined)?.id),
+    ...of("approval", meta.approvalId),
+    `approval-card:${m.id}`,
+    `browser_handoff:${m.id}`,
+    // A team, an app or a skill; an agent; a workspace change.
+    ...["card", "agent", "action"].map((what) => `change_request:${what}:${m.id}`),
+  ];
+}
+
+/** How long a Connect or install card waits: past this, the agent's task is long over. */
+export const CARD_WAITS_MS = 7 * 24 * 3600_000;
+
+/**
+ * An agent posted a card its person decides (a workspace change, a new agent, a team, an app to connect, a skill to
+ * install): it waits in their inbox as well, quietly, since the agent's reply already tells them. It is a
+ * `change_request` under the group the card's own flow resolves when it is decided, sent on, replaced or expires.
+ */
+export async function notifyCardWaits(
+  deps: NotificationDeps,
+  card: {
+    orgId: string;
+    messageId: string;
+    channelId: string;
+    threadId: string | null;
+    agentId: string;
+    forUserId: string | null;
+    /** What answering it takes: without that right in `forUserId`, it waits on whoever here has it. */
+    needs?: RolePermission;
+    groupKey: string;
+    why: string;
+    /**
+     * What it opens: a catalog action's id, the new agent's name, or (`cardAskGroup`) the card's kind and what it is
+     * about: how many agents, the app, the skill.
+     */
+    of: { action?: string; label?: string; agents?: number };
+  },
+) {
+  const may = card.needs ? await adminsOf(deps, card.orgId, card.needs) : null;
+  const theirs = card.forUserId && (!may || may.includes(card.forUserId)) ? [card.forUserId] : (may ?? []);
+  const [channel] = await deps.db.select({ kind: channels.kind }).from(channels).where(eq(channels.id, card.channelId));
+  const { action, label, agents } = card.of;
+  await notify(deps, {
+    orgId: card.orgId,
+    userIds: await inChannel(deps, card.channelId, theirs),
+    kind: "change_request",
+    groupKey: card.groupKey,
+    waiting: true,
+    quiet: true,
+    actor: agent(card.agentId),
+    source: {
+      channelId: card.channelId,
+      ...(card.threadId ? { threadId: card.threadId } : {}),
+      messageId: card.messageId,
+      ...(channel?.kind === "dm" ? { dmId: card.channelId } : {}),
+      agentId: card.agentId,
+      ...(action ? { action } : {}),
+      // A link's folder or a file's name can be as long as the link.
+      ...(label ? { label: cutMarked(label, 80) } : {}),
+    },
+    latest: { text: notificationSnippet(card.why), ...(agents ? { agents } : {}) },
+  });
+  if (!card.groupKey.startsWith(CARD_ASK_GROUP)) return;
+  // The same app or skill offered again here to the same person (a routine that needs it every day): only the newest
+  // card waits. Only rows before this one, or two cards posted at once would each close the other's.
+  const { notifications } = schema;
+  const about = (m: "m" | "om") => {
+    const params = `${m}.meta->'actionCard'->'params'`;
+    return sql.raw(`coalesce(${params}->>'connector', ${params}->>'url', ${params}->>'file')`);
+  };
+  const since = new Date((deps.now?.() ?? new Date()).getTime() - CARD_WAITS_MS - 24 * 3600_000).toISOString();
+  const recent = sql`${since}::timestamptz`;
+  const older = rowsOf<{ id: string }>(
+    await deps.db.execute(sql`select o.id from ${notifications} n
+      join ${messages} m on m.id = ${card.messageId}::uuid and m.org_id = n.org_id and m.created_at > ${recent}
+      join ${notifications} o on o.org_id = n.org_id and o.user_id = n.user_id and o.kind = n.kind and o.done_at is null
+        and (o.created_at, o.id) < (n.created_at, n.id)
+        and o.group_key like ${`${CARD_ASK_GROUP}%`} and o.source->>'action' = n.source->>'action'
+        and o.source->>'channelId' = n.source->>'channelId' and o.source->>'agentId' = n.source->>'agentId'
+      join ${messages} om on om.id = (o.source->>'messageId')::uuid and om.org_id = o.org_id
+        and om.created_at > ${recent}
+      where n.org_id = ${card.orgId}::uuid and n.group_key = ${card.groupKey}
+        and ${about("om")} = ${about("m")}
+        and om.meta->'actionCard'->>'forUserId' is not distinct from m.meta->'actionCard'->>'forUserId'`),
+  );
+  await resolveNotifications(deps, card.orgId, { ids: older.map((n) => n.id) });
+}
+
+/**
+ * Closes the inbox rows of team, connect-app and install-skill cards nobody can answer any more: ran out (a team's own
+ * time, `CARD_WAITS_MS` for the rest), deleted, or answered somewhere that didn't close them (a skill installed from
+ * another link or .zip reads as done on the card too, `installSkillDone` in the client).
+ */
+export async function expireCardAsks(deps: NotificationDeps): Promise<number> {
+  const now = deps.now?.() ?? new Date();
+  const waits = sql`${new Date(now.getTime() - CARD_WAITS_MS).toISOString()}::timestamptz`;
+  const card = sql`m.meta->'actionCard'`;
+  const theirSkill = sql`k.org_id = n.org_id and k.deleted_at is null
+    and (k.owner_user_id is null or k.owner_user_id = n.user_id)`;
+  const over = rowsOf<{ id: string; org_id: string }>(
+    await deps.db.execute(sql`select n.id, n.org_id from ${schema.notifications} n
+      left join ${messages} m on m.id = (n.source->>'messageId')::uuid and m.org_id = n.org_id
+        and m.created_at > ${waits} - interval '1 day'
+      where n.kind = 'change_request' and n.done_at is null and n.group_key like ${`${CARD_ASK_GROUP}%`}
+        and (n.created_at <= ${waits} or m.id is null or m.deleted_at is not null
+          or ${card}->>'state' not in ('pending', 'creating')
+          or (${card}->>'expiresAt')::timestamptz <= ${now.toISOString()}::timestamptz
+          or ${card} ? 'connectedAt'
+          or (${card}->>'kind' = 'install_skill' and (
+            exists (select 1 from ${schema.skills} k where ${theirSkill} and k.source_url = ${card}->'params'->>'url')
+            or (${card}->'params'->'skills' <> '[]'::jsonb and ${card}->'params'->'skills'
+              <@ (select jsonb_agg(k.name) from ${schema.skills} k where ${theirSkill})))))
+      order by n.created_at limit 500`),
+  );
+  for (const orgId of new Set(over.map((r) => r.org_id)))
+    await resolveNotifications(deps, orgId, { ids: over.flatMap((r) => (r.org_id === orgId ? [r.id] : [])) });
+  return over.length;
+}
+
 /** An agent asked (`ask_user`) and waits: the person it is for, else the person behind the run, else the agent's owner. */
 export async function notifyQuestion(deps: NotificationDeps, q: QuestionRow) {
-  const to =
-    q.requestedForUserId ?? (await requesterOfRun(deps, q.orgId, q.runId)) ?? (await agentOwner(deps, q.agentId));
-  if (!to) return;
+  const asked = q.requestedForUserId ?? (await requesterOfRun(deps, q.orgId, q.runId));
+  const to = asked ? [asked] : await agentOwners(deps, q.agentId);
+  if (to.length === 0) return;
+  // Asked in a thread: the people it waits on follow it, so it counts and shows on their Threads.
+  if (q.threadId) await followThread(deps.db, q.orgId, q.channelId, q.threadId, to);
   const [channel] = await deps.db
-    .select({ kind: channels.kind, name: channels.name })
+    .select({
+      kind: channels.kind,
+      name: channels.name,
+      email: sql<string | null>`(select ${messages.meta}->>'emailLine' from ${messages}
+        where ${messages.orgId} = ${q.orgId}::uuid and ${messages.id} = ${q.messageId}::uuid)`,
+    })
     .from(channels)
     .where(eq(channels.id, q.channelId));
-  await notify(deps, {
-    orgId: q.orgId,
-    userIds: [to],
-    kind: "agent_question",
-    groupKey: `agent_question:${q.id}`,
-    waiting: true,
-    actor: agent(q.agentId),
-    source: {
-      channelId: q.channelId,
-      ...(q.threadId ? { threadId: q.threadId } : {}),
-      ...(q.messageId ? { messageId: q.messageId } : {}),
-      ...(channel?.kind === "dm" ? { dmId: q.channelId } : {}),
-      ...(channel?.kind === "channel" ? { label: channel.name } : {}),
-      questionId: q.id,
-    },
-    latest: { text: notificationSnippet(q.text), suggestions: q.choices ?? undefined },
-  });
+  // Asked in a confidential thread (ADR 0190): what the agent typed stays on its card there.
+  const sealed = await sealedPlace(deps, q.orgId, q.threadId ?? q.messageId, q.runId);
+  // Asked for an email: whose it is comes first, wherever the question is read or answered from.
+  const text = channel?.email ? `${cutMarked(channel.email, EMAIL_LINE_LENGTH)} ${q.text}` : q.text;
+  const latest = sealed ? { text: "" } : { text: notificationSnippet(text), suggestions: q.choices ?? undefined };
+  const context = sealed ? "" : await questionContext(deps, q);
+  // The message before it only for who reads its channel: an owner it falls back to may not.
+  const readers = new Set<string>();
+  if (context)
+    for (const userId of to)
+      if ((await readsOrMayJoin(deps.db, q.orgId, userId, [q.channelId])).has(q.channelId)) readers.add(userId);
+  const send = (userIds: string[], withContext: boolean) =>
+    notify(deps, {
+      orgId: q.orgId,
+      userIds,
+      kind: "agent_question",
+      groupKey: `agent_question:${q.id}`,
+      waiting: true,
+      actor: agent(q.agentId),
+      source: {
+        channelId: q.channelId,
+        ...(q.threadId ? { threadId: q.threadId } : {}),
+        ...(q.messageId ? { messageId: q.messageId } : {}),
+        ...(channel?.kind === "dm" ? { dmId: q.channelId } : {}),
+        ...(channel?.kind === "channel" ? { label: channel.name } : {}),
+        questionId: q.id,
+      },
+      latest: withContext ? { ...latest, context } : latest,
+    });
+  if (readers.size > 0) await send([...readers], true);
+  const others = to.filter((u) => !readers.has(u));
+  if (others.length > 0) await send(others, false);
+}
+
+/** How much of the line about the email behind a question goes before it: a push shows 180 characters of both. */
+const EMAIL_LINE_LENGTH = 90;
+
+/** How much of the message before a question its inbox entry carries, line breaks kept. */
+const QUESTION_CONTEXT_LENGTH = 1500;
+
+/**
+ * What a question refers to: `ask_user` posts the turn's own reply and the question as two messages, so a short
+ * question ("ship it now?") leans on what only the message just before it says. That message, by the
+ * same run in the same place, as written (markdown, lines kept), up to `QUESTION_CONTEXT_LENGTH`.
+ */
+async function questionContext(deps: Pick<NotificationDeps, "db">, q: QuestionRow) {
+  if (!q.runId || !q.messageId) return "";
+  const [before] = await deps.db
+    .select({ body: messages.body, meta: messages.meta })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.orgId, q.orgId),
+        eq(messages.channelId, q.channelId),
+        eq(messages.agentRunId, q.runId),
+        q.threadId ? eq(messages.threadId, q.threadId) : isNull(messages.threadId),
+        ne(messages.id, q.messageId),
+        isNull(messages.deletedAt),
+        // An earlier question card of the same run is not what this one refers to.
+        sql`${messages.meta}->'question' is null`,
+        lte(messages.createdAt, q.createdAt),
+        // Bounds the scan to recent partitions (ADR 0009): a run's reply and its question are seconds apart.
+        gte(messages.createdAt, new Date(q.createdAt.getTime() - 86_400_000)),
+      ),
+    )
+    .orderBy(desc(messages.createdAt), desc(messages.id))
+    .limit(1);
+  if (!before || isConfidential(before.meta)) return "";
+  const text = readableBody(before.body, before.meta).trim();
+  return cutMarked(text, QUESTION_CONTEXT_LENGTH);
+}
+
+/**
+ * Whether a card was asked from a confidential thread: its place (its thread's root, or itself in the main timeline)
+ * is one, or the run that asked answers in one, wherever its card was posted.
+ */
+async function sealedPlace(
+  deps: Pick<NotificationDeps, "db">,
+  orgId: string,
+  rootId: string | null,
+  runId: string | null,
+) {
+  const org = sql`${orgId}::uuid`;
+  const [row] = rowsOf<{ sealed: boolean }>(
+    await deps.db.execute(sql`select (${confidentialThreadSql(org, sql`${rootId}::uuid`)}
+      or exists (select 1 from ${schema.agentRuns} r where r.id = ${runId}::uuid and r.org_id = ${org}
+        and ${confidentialThreadSql(org, sql`r.thread_root_id`)})) as sealed`),
+  );
+  return row?.sealed === true;
+}
+
+/** A question's inbox row carries the reply before it (`questionContext`): deleted, those words leave the row. */
+export async function dropQuestionContext(db: NotificationDeps["db"], reply: typeof messages.$inferSelect) {
+  if (!reply.agentRunId) return;
+  const said = cutMarked(readableBody(reply.body, reply.meta).trim(), QUESTION_CONTEXT_LENGTH);
+  const { notifications: n, agentQuestions: q } = schema;
+  await db
+    .update(n)
+    .set({ latest: sql`${n.latest} - 'context'` })
+    .where(
+      and(
+        eq(n.orgId, reply.orgId),
+        sql`${n.groupKey} in (select 'agent_question:' || q.id from ${q} q where q.run_id = ${reply.agentRunId}::uuid)`,
+        sql`${n.latest}->>'context' = ${said}`,
+      ),
+    );
 }
 
 /** Answered (by anyone) or expired: out of everyone's inbox. */
@@ -493,8 +838,9 @@ export async function notifyApproval(deps: NotificationDeps, approval: ApprovalR
           .limit(1)
       : Promise.resolve([]),
   ]);
-  // Where its card is (the main timeline has no thread).
+  // Where its card is (the main timeline has no thread). Its deciders follow that thread, as a question's people do.
   const threadId = cardThreads.get(approval.id) ?? null;
+  if (threadId) await followThread(deps.db, approval.orgId, approval.channelId, threadId, deciders);
   await notify(deps, {
     orgId: approval.orgId,
     userIds: deciders,
@@ -511,13 +857,14 @@ export async function notifyApproval(deps: NotificationDeps, approval: ApprovalR
       ...(approval.missionId ? { missionId: approval.missionId } : {}),
       ...(channel?.kind === "channel" ? { label: channel.name } : {}),
     },
-    latest: approvalLatest(approval),
+    latest: approvalLatest(approval, await sealedPlace(deps, approval.orgId, approval.threadRootId, approval.runId)),
   });
 }
 
-const approvalLatest = (approval: ApprovalRow) => ({
-  title: notificationSnippet(approval.title, 200),
-  text: notificationSnippet(approval.why, 200),
+/** `sealed`: asked in a confidential thread (ADR 0190), so neither its title nor its why leaves its card. */
+const approvalLatest = (approval: ApprovalRow, sealed: boolean) => ({
+  title: sealed ? "" : notificationSnippet(approval.title, 200),
+  text: sealed ? "" : notificationSnippet(approval.why, 200),
   origin: approvalOriginOf(approval.origin) ?? undefined,
   expiresAt: approval.expiresAt.toISOString(),
 });
@@ -546,9 +893,11 @@ export async function resolveApprovalNotifications(
     .orderBy(asc(approvals.createdAt));
   if (waiting.length === 0) return resolveNotifications(deps, approval.orgId, { groupKey });
   const told = await Promise.all(waiting.map(async (a) => new Set(await notifiedIds(deps.db, a))));
+  // The requests of one card share its thread.
+  const sealed = await sealedPlace(deps, approval.orgId, waiting[0]?.threadRootId ?? null, waiting[0]?.runId ?? null);
   await retargetNotifications(deps, approval.orgId, groupKey, (userId) => {
     const next = waiting.find((_, i) => told[i]?.has(userId));
-    return next ? { source: { approvalId: next.id }, latest: approvalLatest(next) } : null;
+    return next ? { source: { approvalId: next.id }, latest: approvalLatest(next, sealed) } : null;
   });
 }
 
@@ -566,6 +915,25 @@ export async function rerouteApprovals(deps: NotificationDeps, orgId: string, us
         eq(approvals.status, "pending"),
         sql`(${approvals.ownerUserId} = ${userId} or ${approvals.approvers} -> 'userIds' @> to_jsonb(${userId}::text))`,
       ),
+    );
+  for (const row of rows) {
+    await resolveApprovalNotifications(deps, row);
+    await notifyNewcomers(deps, row);
+  }
+}
+
+/**
+ * Who holds these roles changed (`setMemberRoles`), or one of them is gone (`deleteRole`): the approvals waiting whose
+ * agent such a role answered for when it asked (`approvals.owner_role_id`, ADR 0085, addendum of 2026-11-21) reach
+ * whoever is asked now, and leave whoever isn't any more. A deleted role matches nobody, so its admins are asked.
+ */
+export async function rerouteRoleApprovals(deps: NotificationDeps, orgId: string, roleIds: readonly string[]) {
+  if (roleIds.length === 0) return;
+  const rows = await deps.db
+    .select()
+    .from(approvals)
+    .where(
+      and(eq(approvals.orgId, orgId), eq(approvals.status, "pending"), inArray(approvals.ownerRoleId, [...roleIds])),
     );
   for (const row of rows) {
     await resolveApprovalNotifications(deps, row);
@@ -746,9 +1114,11 @@ async function notifyTaskMessage(deps: NotificationDeps, message: typeof message
     .where(and(eq(issues.orgId, message.orgId), eq(issues.conversationChannelId, message.channelId)));
   const author =
     message.authorType === "person" ? message.authorUserId : message.authorAgentId ? message.authorAgentId : null;
-  if (!issue || !author) return;
-  const text = readableBody(message.body, message.meta);
-  if (!text.trim()) return;
+  if (!issue || !author || message.authorType === "app") return;
+  // A message of a confidential thread (ADR 0190) is told with no word of it.
+  const sealed = isConfidential(message.meta);
+  const text = sealed ? "" : readableBody(message.body, message.meta);
+  if (!text.trim() && !sealed) return;
   await notifyIssueComment(deps, { type: message.authorType, id: author }, issue.id, message.id, text, {
     messageId: message.id,
   });
@@ -809,13 +1179,14 @@ async function routineAudience(deps: Pick<NotificationDeps, "db">, orgId: string
     .from(routines)
     .where(and(eq(routines.id, routineId), eq(routines.orgId, orgId)));
   if (!r) return null;
-  return { ...r, owner: await agentOwner(deps, r.agentId) };
+  return { ...r, owners: await agentOwners(deps, r.agentId) };
 }
 
 /**
  * A routine's run failed after a good one (§6.6): its creator (else the agent's owner) hears it
  * once per failure streak (`streakKey`: the streak's first failed run), with the run's coded reason
- * (`latest.reason`: the app says it in the person's language). Resolved by the next good run.
+ * (`latest.reason`: the app says it in the person's language). Resolved by the next good run. An action approved
+ * ahead that its time passed by is told the same way (`ahead_lapsed`, `expireApprovals`).
  */
 export async function notifyRoutineFailed(
   deps: NotificationDeps,
@@ -825,7 +1196,7 @@ export async function notifyRoutineFailed(
   if (!r) return;
   await notify(deps, {
     orgId: input.orgId,
-    userIds: [r.creator ?? r.owner],
+    userIds: r.creator ? [r.creator] : r.owners,
     kind: "routine_failed",
     groupKey: `routine_failed:${input.routineId}:${input.streakKey}`,
     actor: agent(r.agentId),
@@ -836,9 +1207,9 @@ export async function notifyRoutineFailed(
 
 /**
  * A routine couldn't call an agent its creator can't talk to (`reach.ts`, and its own tell_agent or
- * ask_agent, `consultations.ts`): the agent's owner hears it once per routine and agent, or who manages agents when
- * it has none. It opens the agent's page (who talks to it), the place they may not otherwise reach being private;
- * `source.userId` is the routine's creator, whom its one-click action lets talk to the agent.
+ * ask_agent, `consultations.ts`): the agent's owner hears it once per routine and agent, or who manages it
+ * (`agentManagerIds`) when it has none. It opens the agent's page (who talks to it), the place they may not otherwise
+ * reach being private; `source.userId` is the routine's creator, whom its one-click action lets talk to the agent.
  */
 export async function notifyAgentUnreached(
   deps: NotificationDeps,
@@ -853,10 +1224,10 @@ export async function notifyAgentUnreached(
     messageId?: string;
   },
 ) {
-  const owner = await agentOwner(deps, input.agentId);
+  const owners = await agentOwners(deps, input.agentId);
   await notify(deps, {
     orgId: input.orgId,
-    userIds: owner ? [owner] : await adminsOf(deps, input.orgId, "manage_agents"),
+    userIds: owners.length > 0 ? owners : await agentManagerIds(deps.db, input.orgId, input.agentId),
     kind: "agent_unreached",
     groupKey: `agent_unreached:${input.routineId}:${input.agentId}`,
     actor: agent(input.agentId),
@@ -898,7 +1269,7 @@ export async function notifyRoutinePaused(
   if (r?.type === "widget") return;
   await notify(deps, {
     orgId: input.orgId,
-    userIds: [input.creatorUserId, await agentOwner(deps, input.agentId)],
+    userIds: [input.creatorUserId, ...(await agentOwners(deps, input.agentId))],
     kind: "routine_paused",
     groupKey: `routine_paused:${input.routineId}:${input.key}`,
     actor: agent(input.agentId),
@@ -910,43 +1281,73 @@ export async function notifyRoutinePaused(
 /**
  * A routine's run waits for the agent's computer (§6.4): its creator and the agent's owner hear it
  * once per outage (`outageKey`: the routine's last run that really ran; the next one that does starts a
- * new outage). Resolved by the next good run.
+ * new outage). Resolved by the next good run. `ai`: the computer is there and the agent's AI can't run on it, which
+ * the notice then says (`latest.reason` `waiting_ai`).
  */
 export async function notifyRoutineStalled(
   deps: NotificationDeps,
-  input: { orgId: string; routineId: string; machineId: string; machineName: string; outageKey: string },
+  input: {
+    orgId: string;
+    routineId: string;
+    machineId: string;
+    machineName: string;
+    outageKey: string;
+    ai?: boolean;
+  },
 ) {
   const r = await routineAudience(deps, input.orgId, input.routineId);
   if (!r || r.draft) return;
   await notify(deps, {
     orgId: input.orgId,
-    userIds: [r.creator, r.owner],
+    userIds: [r.creator, ...r.owners],
     kind: "routine_stalled",
     groupKey: `routine_stalled:${input.routineId}:${input.machineId}:${input.outageKey}`,
     actor: agent(r.agentId),
     source: { routineId: input.routineId, machineId: input.machineId, label: r.name },
-    latest: { title: r.name, ...(input.machineName ? { text: notificationSnippet(input.machineName) } : {}) },
+    latest: {
+      title: r.name,
+      ...(input.machineName ? { text: notificationSnippet(input.machineName) } : {}),
+      ...(input.ai ? { reason: "waiting_ai" } : {}),
+    },
   });
 }
 
 /**
- * A routine's run waits for its agent's plan to reset: its creator and the agent's owner hear it once per
- * outage (`outageKey`, as `notifyRoutineStalled`). Resolved by the next good run.
+ * A routine's run waits for its agent's plan to reset: its creator and the agent's owner hear it in one row per plan
+ * sign-in, whatever routine parks on it, counting the routines (no row per routine: a plan at its limit parks every
+ * one that fires). A routine the row already lists says nothing new: its next slot took the parked one's place, or the
+ * plan refused it again. Nor does one in a row the person marked done, until it really runs again. A known reset stays
+ * in the inbox until it is overdue (`ROUTINE_PLAN_LATE_MS`). `settleRoutinePlanWaits` ends it.
  */
 export async function notifyRoutineWaitingPlan(
   deps: NotificationDeps,
-  input: { orgId: string; routineId: string; outageKey: string },
+  input: { orgId: string; routineId: string; waitKey: string; plan: string; resetsAt?: string },
 ) {
   const r = await routineAudience(deps, input.orgId, input.routineId);
   if (!r || r.draft) return;
+  const { notifications } = schema;
+  const groupKey = routinePlanWaitGroup(input.waitKey);
+  const dismissed = await deps.db
+    .select({ userId: notifications.userId })
+    .from(notifications)
+    .where(
+      and(
+        eq(notifications.orgId, input.orgId),
+        eq(notifications.groupKey, groupKey),
+        eq(notifications.doneByUser, true),
+        isNotNull(notifications.doneAt),
+        sql`${notifications.latest}->'routineIds' ? ${input.routineId}`,
+        sql`not exists (select 1 from routine_runs rr where rr.routine_id = ${input.routineId} and rr.status in ('reported', 'silent', 'failed') and rr.finished_at > ${notifications.doneAt})`,
+      ),
+    );
   await notify(deps, {
     orgId: input.orgId,
-    userIds: [r.creator, r.owner],
+    userIds: [r.creator, ...r.owners].filter((u) => !dismissed.some((d) => d.userId === u)),
     kind: "routine_waiting_plan",
-    groupKey: `routine_waiting_plan:${input.routineId}:${input.outageKey}`,
+    groupKey,
     actor: agent(r.agentId),
     source: { routineId: input.routineId, label: r.name },
-    latest: { title: r.name },
+    latest: { title: r.name, plan: input.plan, resetsAt: input.resetsAt, routineIds: [input.routineId] },
   });
 }
 
@@ -965,11 +1366,14 @@ export async function notifyPlanResetUnknown(
     waitKey: string;
     channelId: string;
     threadId: string | null;
+    /** The right hand's: the person it answers, whose plan and conversation these are. Absent: the agent's owners. */
+    person?: string | null;
   },
 ) {
+  const { person } = input;
   await notify(deps, {
     orgId: input.orgId,
-    userIds: [await agentOwner(deps, input.agentId)],
+    userIds: person === undefined ? await agentOwners(deps, input.agentId) : person ? [person] : [],
     kind: "plan_reset_unknown",
     groupKey: `plan_reset_unknown:${input.waitKey}`,
     actor: agent(input.agentId),
@@ -995,12 +1399,34 @@ export async function notifyPlanModelDropped(
 ) {
   await notify(deps, {
     orgId: input.orgId,
-    userIds: [await agentOwner(deps, input.agentId)],
+    userIds: await agentOwners(deps, input.agentId),
     kind: "plan_model_dropped",
     groupKey: planModelDroppedGroup(input.agentId, input.model.id),
     actor: agent(input.agentId),
     source: { agentId: input.agentId, label: input.agentName },
     latest: { title: input.model.label, plan: input.plan, nowModel: input.runs },
+  });
+}
+
+/** The inbox note of an agent whose audience narrowed to its owner as someone else's plan left it (`audience_narrowed`). */
+export const audienceNarrowedGroup = (agentId: string) => `audience_narrowed:${agentId}`;
+
+/**
+ * Someone else's plan left the agent and its owner's own sign-in answers only them (ADR 0059 §3): its owner hears that
+ * only they talk to it now, so other people and agents finding it closed is never a surprise.
+ */
+export async function notifyAudienceNarrowed(
+  deps: NotificationDeps,
+  input: { orgId: string; agentId: string; agentName: string },
+) {
+  await notify(deps, {
+    orgId: input.orgId,
+    userIds: await agentOwners(deps, input.agentId),
+    kind: "audience_narrowed",
+    groupKey: audienceNarrowedGroup(input.agentId),
+    actor: agent(input.agentId),
+    source: { agentId: input.agentId, label: input.agentName },
+    latest: {},
   });
 }
 
@@ -1022,12 +1448,16 @@ export async function notifyCatchUpClosed(
     askers?: string[];
   },
 ) {
-  const owner = await agentOwner(deps, input.agentId);
-  if (!owner || input.askers?.includes(owner)) return;
-  if (!(await readableChannelIds(deps.db, input.orgId, owner, [input.channelId])).has(input.channelId)) return;
+  const owners: string[] = [];
+  for (const owner of await agentOwners(deps, input.agentId)) {
+    if (input.askers?.includes(owner)) continue;
+    if ((await readableChannelIds(deps.db, input.orgId, owner, [input.channelId])).has(input.channelId))
+      owners.push(owner);
+  }
+  if (owners.length === 0) return;
   await notify(deps, {
     orgId: input.orgId,
-    userIds: [owner],
+    userIds: owners,
     kind: "catch_up_closed",
     groupKey: `catch_up_closed:${input.agentId}:${input.waitKey}`,
     actor: agent(input.agentId),
@@ -1094,7 +1524,12 @@ export async function notifyRoutineFinished(
 ) {
   const r = await routineAudience(deps, input.orgId, input.routineId);
   if (!r?.creator) return;
-  if ((await inChannel(deps, input.channelId, [r.creator])).length > 0) return;
+  // Reading a task isn't being in its conversation, and nobody hears a routine's line there (`notifyTaskMessage`).
+  const [channel] = await deps.db
+    .select({ kind: channels.kind })
+    .from(channels)
+    .where(eq(channels.id, input.channelId));
+  if (channel?.kind !== "task" && (await inChannel(deps, input.channelId, [r.creator])).length > 0) return;
   await notify(deps, {
     orgId: input.orgId,
     userIds: [r.creator],
@@ -1112,6 +1547,28 @@ export async function notifyRoutineFinished(
   });
 }
 
+/**
+ * A routine's script, written and proved by its agent (ADR 0317 §3), now does its scheduled firings: its creator (else
+ * the agent's owner) hears it once per script, with what it does (`latest.text`); the routine's page says it with
+ * "Voltar ao agente". Inbox only.
+ */
+export async function notifyRoutineScriptActive(
+  deps: NotificationDeps,
+  input: { orgId: string; routineId: string; scriptId: string; summary: string },
+) {
+  const r = await routineAudience(deps, input.orgId, input.routineId);
+  if (!r) return;
+  await notify(deps, {
+    orgId: input.orgId,
+    userIds: r.creator ? [r.creator] : r.owners,
+    kind: "routine_script",
+    groupKey: `routine_script:${input.routineId}:${input.scriptId}`,
+    actor: agent(r.agentId),
+    source: { routineId: input.routineId, label: r.name },
+    latest: { title: r.name, text: notificationSnippet(input.summary) },
+  });
+}
+
 // ── Runs (ADR 0097) ─────────────────────────────────────────────────────────────
 
 const runFailedGroup = (run: { agentId: string; channelId: string; threadRootId: string }) =>
@@ -1125,38 +1582,47 @@ const runFailedGroup = (run: { agentId: string; channelId: string; threadRootId:
  */
 export async function notifyRunFailed(
   deps: NotificationDeps,
-  run: { orgId: string; agentId: string; channelId: string; threadRootId: string; triggerMessageId: string },
+  run: {
+    orgId: string;
+    agentId: string;
+    channelId: string;
+    threadRootId: string;
+    triggerMessageId: string;
+    replyInThread: boolean;
+  },
   userId: string | null,
   reason: string,
   cause?: { code?: string; plan?: string },
 ) {
-  const to = userId ?? (await agentOwner(deps, run.agentId));
-  if (!to) return;
+  const told = userId ? [userId] : await agentOwners(deps, run.agentId);
+  if (told.length === 0) return;
   const [channel] = await deps.db.select({ name: channels.name }).from(channels).where(eq(channels.id, run.channelId));
   const groupKey = runFailedGroup(run);
   const source = {
     channelId: run.channelId,
-    ...(run.threadRootId !== run.triggerMessageId ? { threadId: run.threadRootId } : {}),
+    ...(replyThreadOf(run) ? { threadId: run.threadRootId } : {}),
     messageId: run.triggerMessageId,
     agentId: run.agentId,
     ...(channel?.name ? { label: channel.name } : {}),
   };
   const said = { reason: cause?.code ?? reason.split(":")[0] ?? reason, ...(cause?.plan ? { plan: cause.plan } : {}) };
   // One at a time per person, so a burst of failures finds the row the first one made.
-  await deps.db.transaction(async (tx) => {
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`run-failed:${run.orgId}:${to}`}))`);
-    const d = { ...deps, db: tx };
-    if (await joinRunFailure(d, run.orgId, to, { key: groupKey, ...source }, said)) return;
-    await notify(d, {
-      orgId: run.orgId,
-      userIds: [to],
-      kind: "run_failed",
-      groupKey,
-      actor: agent(run.agentId),
-      source,
-      latest: { ...said, failures: [{ key: groupKey, ...source }] },
+  for (const to of told) {
+    await deps.db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`run-failed:${run.orgId}:${to}`}))`);
+      const d = { ...deps, db: tx };
+      if (await joinRunFailure(d, run.orgId, to, { key: groupKey, ...source }, said)) return;
+      await notify(d, {
+        orgId: run.orgId,
+        userIds: [to],
+        kind: "run_failed",
+        groupKey,
+        actor: agent(run.agentId),
+        source,
+        latest: { ...said, failures: [{ key: groupKey, ...source }] },
+      });
     });
-  });
+  }
 }
 
 /** The agent's run in that conversation ended well: its failure there is done (it leaves a shared row). */
@@ -1171,7 +1637,6 @@ export async function resolveRunFailed(
 export async function resolveRoutineTrouble(deps: NotificationDeps, orgId: string, routineId: string) {
   await resolveNotifications(deps, orgId, { groupKeyPrefix: `routine_failed:${routineId}:` });
   await resolveNotifications(deps, orgId, { groupKeyPrefix: `routine_stalled:${routineId}:` });
-  await resolveNotifications(deps, orgId, { groupKeyPrefix: `routine_waiting_plan:${routineId}:` });
 }
 
 /** A person resumed or took over a routine: its pause notifications are done. */
@@ -1198,7 +1663,8 @@ export const dashboardProposalGroup = (dashboardId: string, at?: string) =>
 
 /**
  * A widget's alert condition was met (ADR 0135 §6): `userIds` (whoever set the alert, while they see the board) hear
- * the agent's words in "Waiting on you", one row per widget merging while open. Never in the chat.
+ * the agent's words as an unread notice (pushed with routines), one row per widget merging while unread. Nothing is
+ * asked of them, so never in "Waiting on you", and never in the chat.
  */
 export async function notifyWidgetAlert(
   deps: NotificationDeps,
@@ -1217,7 +1683,6 @@ export async function notifyWidgetAlert(
     userIds: input.userIds,
     kind: "widget_alert",
     groupKey: widgetAlertGroup(input.widgetId),
-    waiting: true,
     actor: agent(input.agentId),
     source: { dashboardId: input.dashboardId, widgetId: input.widgetId, agentId: input.agentId, label: input.title },
     latest: { title: input.title, text: notificationSnippet(input.text) },
@@ -1388,22 +1853,41 @@ export const resolveDeviceJoinRequest = (deps: NotificationDeps, orgId: string, 
 
 /** The share of a computer's workspace disk in use past which its admins hear it (ADR 0115). */
 export const DISK_WARN_USE = 0.85;
+/** The second line: almost nothing left before agents can't save anything. */
+export const DISK_LAST_USE = 0.95;
 /** Under this share the warning is armed again, so a disk hovering at the line doesn't notify on every report. */
 export const DISK_REARM_USE = 0.8;
 
 /**
- * A computer's disk passed `DISK_WARN_USE` (ADR 0115): who configures the workspace hears it, once each time it
- * crosses (the caller compares with the last report), since agents filling the shared folder fail together.
+ * The highest line (`DISK_WARN_USE`, `DISK_LAST_USE`) a disk crossed since it was last under `DISK_REARM_USE`, else 0,
+ * from the stored mark and the share in use now (none: the mark stays). A mark stored as `true` is the first line.
+ */
+export function diskWarnLevel(stored: boolean | number | undefined, use: number | undefined): number {
+  const was = stored === true ? DISK_WARN_USE : typeof stored === "number" ? stored : 0;
+  if (use === undefined) return was;
+  if (use < DISK_REARM_USE) return 0;
+  return Math.max(was, use >= DISK_LAST_USE ? DISK_LAST_USE : use >= DISK_WARN_USE ? DISK_WARN_USE : 0);
+}
+
+/**
+ * A computer's disk passed `DISK_WARN_USE` or `DISK_LAST_USE` (ADR 0115), once each time it crosses a line (the caller
+ * compares with the last report), since agents filling the shared folder fail together. Who connected a paired
+ * computer hears it, since it is theirs to clear, else who configures the workspace. The workspace's own Cloud computer
+ * (`managed`) opens Settings › Storage, where its disk shows.
  */
 export async function notifyComputerDiskFull(
   deps: NotificationDeps,
-  machine: { id: string; orgId: string; name: string },
+  machine: { id: string; orgId: string; name: string; kind: string; pairedByUserId: string | null },
   disk: { diskUse: number; diskFreeGb?: number },
   at: Date,
 ) {
+  const userIds =
+    machine.kind !== "managed" && machine.pairedByUserId
+      ? [machine.pairedByUserId]
+      : await adminsOf(deps, machine.orgId, "configure");
   await notify(deps, {
     orgId: machine.orgId,
-    userIds: await adminsOf(deps, machine.orgId, "configure"),
+    userIds,
     kind: "computer_disk_full",
     groupKey: `computer_disk_full:${machine.id}:${at.getTime()}`,
     source: { machineId: machine.id, label: machine.name },
@@ -1411,25 +1895,29 @@ export async function notifyComputerDiskFull(
       title: machine.name,
       diskUse: disk.diskUse,
       ...(disk.diskFreeGb === undefined ? {} : { diskFreeGb: disk.diskFreeGb }),
+      ...(machine.kind === "managed" ? { storage: true } : {}),
     },
   });
+  return userIds;
 }
 
 /**
  * A computer said it has no Google Chrome for its agents' browsers (ADR 0133: a runner that updated itself drives the
  * computer's own Chrome): who connected it hears it, since it is theirs to install, else who configures the workspace.
- * Once each time it goes missing (the caller compares with the last `hello`).
+ * Once each time it goes missing (the caller compares with the last `hello`), and once a day while an agent's browser
+ * fails on it for that (`daily`): a routine that needs the browser would otherwise fail unseen day after day.
  */
 export async function notifyComputerNoChrome(
   deps: NotificationDeps,
   machine: { id: string; orgId: string; name: string; pairedByUserId: string | null },
   at: Date,
+  daily = false,
 ) {
   await notify(deps, {
     orgId: machine.orgId,
     userIds: machine.pairedByUserId ? [machine.pairedByUserId] : await adminsOf(deps, machine.orgId, "configure"),
     kind: "computer_no_chrome",
-    groupKey: `computer_no_chrome:${machine.id}:${at.getTime()}`,
+    groupKey: `computer_no_chrome:${machine.id}:${daily ? at.toISOString().slice(0, 10) : at.getTime()}`,
     source: { machineId: machine.id, label: machine.name },
     latest: { title: machine.name },
   });
@@ -1442,11 +1930,12 @@ export async function notifyComputerNoChrome(
  */
 export async function notifyDesktopTaken(
   deps: NotificationDeps,
-  input: { orgId: string; agentId: string; agentName: string; ownerUserId: string; actorId: string; at: Date },
+  /** `ownerIds`: who answers for the agent (`agentOwnerIds`), its owner role's holders too. */
+  input: { orgId: string; agentId: string; agentName: string; ownerIds: string[]; actorId: string; at: Date },
 ) {
   await notify(deps, {
     orgId: input.orgId,
-    userIds: [input.ownerUserId],
+    userIds: input.ownerIds,
     kind: "desktop_taken",
     groupKey: `desktop_taken:${input.agentId}:${input.at.toISOString().slice(0, 10)}`,
     actor: { type: "user", id: input.actorId },
@@ -1456,30 +1945,6 @@ export async function notifyDesktopTaken(
 
 /** The inbox note of one plan lent to one agent (`plan_lent`), done when it is taken back; no agent: all of them. */
 export const planLentGroup = (accountId: string, agentId = "") => `plan_lent:${accountId}:${agentId}`;
-
-/** Someone gave an agent this person's plan (`plan_lent`): the plan's owner, in the inbox, with "Tirar de volta". */
-export async function notifyPlanLent(
-  deps: NotificationDeps,
-  input: {
-    orgId: string;
-    agentId: string;
-    agentName: string;
-    accountId: string;
-    ownerUserId: string;
-    actorId: string;
-    plan: string;
-  },
-) {
-  await notify(deps, {
-    orgId: input.orgId,
-    userIds: [input.ownerUserId],
-    kind: "plan_lent",
-    groupKey: planLentGroup(input.accountId, input.agentId),
-    actor: { type: "user", id: input.actorId },
-    source: { agentId: input.agentId, accountId: input.accountId, label: input.agentName },
-    latest: { plan: input.plan },
-  });
-}
 
 /**
  * The workspace's own computer is ready (ADR 0056 §10): its owners hear it, since preparing it may take
@@ -1513,6 +1978,42 @@ export async function notifyComposioLimit(deps: NotificationDeps, orgId: string,
     source: {},
     latest: { title: month, calls },
   });
+}
+
+/**
+ * Past its platform AI for the month, the workspace's own AI key refused the small model that makes small decisions in
+ * its place (ADR 0079 amendment of 2026-12-16): who manages billing or AI keys hears it once that month, the model in
+ * `source.label`, the month in `latest.title` and the provider's reason in `latest.text`. The way out is theirs: raise
+ * the platform AI on billing, or allow the model on the key. Returns whether it was told now.
+ */
+export async function notifyPlatformAiRefused(
+  deps: NotificationDeps,
+  orgId: string,
+  month: string,
+  refusal: { model: string; reason: string },
+) {
+  const groupKey = `platform_ai_refused:${month}`;
+  const [told] = await deps.db
+    .select({ id: notifications.id })
+    .from(notifications)
+    .where(and(eq(notifications.orgId, orgId), eq(notifications.groupKey, groupKey)))
+    .limit(1);
+  if (told) return false;
+  const userIds = [
+    ...new Set([
+      ...(await adminsOf(deps, orgId, "manage_billing")),
+      ...(await adminsOf(deps, orgId, "manage_credentials")),
+    ]),
+  ];
+  await notify(deps, {
+    orgId,
+    userIds,
+    kind: "platform_ai_refused",
+    groupKey,
+    source: { label: refusal.model },
+    latest: { title: month, text: notificationSnippet(refusal.reason) },
+  });
+  return true;
 }
 
 const skillWaitingGroup = (skillId: string) => `skill_update:waiting:${skillId}:`;
@@ -1599,9 +2100,10 @@ export async function notifyOrgStanding(
 const agentHoldGroup = (agentId: string) => `org_standing:agent:${agentId}:`;
 
 /**
- * An agent was held on agentes.chat Cloud (ADR 0056 §9): its responsible person and the workspace's owners and admins
- * hear it, with the hold's kind (`latest.holdKind`), never its reason. One row each time they are told (`at`): when
- * it is held, and when it is held again for another kind.
+ * An agent was held on agentes.chat Cloud (ADR 0056 §9): its responsible person and who manages it (the workspace's
+ * owners and administrators, and who else reaches it with "Editar qualquer agente": `agentManagerIds`, ADR 0085
+ * addendum of 2026-11-17) hear it, with the hold's kind (`latest.holdKind`), never its reason. One row each time they
+ * are told (`at`): when it is held, and when it is held again for another kind.
  */
 export async function notifyAgentHold(
   deps: NotificationDeps,
@@ -1609,7 +2111,10 @@ export async function notifyAgentHold(
 ) {
   await notify(deps, {
     orgId: hold.orgId,
-    userIds: [await agentOwner(deps, hold.agentId), ...(await adminsOf(deps, hold.orgId, "manage_agents"))],
+    userIds: [
+      ...(await agentOwners(deps, hold.agentId)),
+      ...(await agentManagerIds(deps.db, hold.orgId, hold.agentId)),
+    ],
     kind: "org_standing",
     groupKey: `${agentHoldGroup(hold.agentId)}${hold.at.getTime()}:${hold.kind}`,
     source: { agentId: hold.agentId, label: hold.name },
@@ -1633,7 +2138,7 @@ export async function browserHandoffRecipient(
   runId: string | null,
   agentId: string,
 ) {
-  const asked = [await requesterOfRun(deps, orgId, runId), await agentOwner(deps, agentId)];
+  const asked = [await requesterOfRun(deps, orgId, runId), ...(await agentOwners(deps, agentId))];
   const may = await mayOf(deps, orgId, asked, "own_browsers");
   return asked.find((id) => id && may.includes(id)) ?? null;
 }
@@ -1677,7 +2182,8 @@ export async function notifyBrowserHandoff(
   // give them the agents' browsers.
   const userIds = [
     ...new Set(
-      to ?? (await mayOf(deps, h.orgId, [h.requestedForUserId, await agentOwner(deps, h.agentId)], "own_browsers")),
+      to ??
+        (await mayOf(deps, h.orgId, [h.requestedForUserId, ...(await agentOwners(deps, h.agentId))], "own_browsers")),
     ),
   ];
   if (userIds.length === 0) return;
@@ -1736,5 +2242,82 @@ export async function notifyAppCreated(
     groupKey: `app_created:${input.grantId}`,
     source: input.kind === "agent" ? { agentId: input.id } : input.kind === "routine" ? { routineId: input.id } : {},
     latest: { title: input.app, created: { [input.kind]: 1 } },
+  });
+}
+
+/**
+ * A sign-in one of the person's signed-in devices handed to another ("Open on another device": the phone's QR code,
+ * the link or the typed code, `auth.ts`): an audit entry and an inbox row in the workspace the giving device had open
+ * (else their first), never the token or code, so a sign-in they didn't make shows. Only that workspace: the entry
+ * carries the new device's IP, which the person's other workspaces have no business seeing. Nothing for an account in
+ * no workspace.
+ */
+export async function recordNewSignIn(
+  deps: NotificationDeps,
+  input: {
+    userId: string;
+    /** The new session: one inbox row each. */
+    sessionId: string;
+    /** The workspace the device that made it had open. */
+    orgId: string | null;
+    via: "link" | "code";
+    browser: string | null;
+    os: string | null;
+    ip: string | null;
+  },
+) {
+  const memberships = await deps.db
+    .select({ orgId: schema.organizationMembers.orgId })
+    .from(schema.organizationMembers)
+    .where(eq(schema.organizationMembers.userId, input.userId))
+    .orderBy(asc(schema.organizationMembers.createdAt));
+  if (memberships.length === 0) return;
+  const orgId = memberships.some((m) => m.orgId === input.orgId) ? input.orgId : memberships[0]?.orgId;
+  if (!orgId) return;
+  await recordAudit(deps.db, {
+    orgId,
+    actor: { type: "person", id: input.userId },
+    action: "auth.signed_in_other_device",
+    target: { type: "user", id: input.userId },
+    details: { via: input.via, browser: input.browser, os: input.os, ip: input.ip, sessionId: input.sessionId },
+  });
+  await notify(deps, {
+    orgId,
+    userIds: [input.userId],
+    kind: "new_sign_in",
+    groupKey: `new_sign_in:${input.sessionId}`,
+    source: {},
+    latest: {
+      reason: input.via,
+      browser: input.browser ?? undefined,
+      os: input.os ?? undefined,
+      ip: input.ip ?? undefined,
+    },
+  });
+}
+
+/**
+ * A GitHub account linked to the person (`linkGitHubAccount`) on a server that sends no email: the `new_sign_in` row
+ * (`latest.reason` `github`, the login in `latest.title`) in their first workspace, where Sua conta unlinks it.
+ * Nothing for an account in no workspace.
+ */
+export async function recordGitHubLinked(
+  deps: NotificationDeps,
+  input: { userId: string; accountId: string; login: string },
+) {
+  const [first] = await deps.db
+    .select({ orgId: schema.organizationMembers.orgId })
+    .from(schema.organizationMembers)
+    .where(eq(schema.organizationMembers.userId, input.userId))
+    .orderBy(asc(schema.organizationMembers.createdAt))
+    .limit(1);
+  if (!first) return;
+  await notify(deps, {
+    orgId: first.orgId,
+    userIds: [input.userId],
+    kind: "new_sign_in",
+    groupKey: `github_linked:${input.accountId}:${Date.now()}`,
+    source: {},
+    latest: { reason: "github", title: input.login },
   });
 }

@@ -5,7 +5,7 @@ setupDom();
 
 import type { Agent } from "@agenteschat/client";
 import { act, cleanup, fireEvent, within } from "@testing-library/react";
-import { ADA_ID, ATLAS_ID, createFakeApi, GENERAL_ID, ORG_ID, seedState, withRightHand } from "./fake-api";
+import { ADA_ID, ATLAS_ID, createFakeApi, GENERAL_ID, meWithRole, ORG_ID, seedState, withRightHand } from "./fake-api";
 import { renderApp, screen, settle } from "./render";
 
 afterEach(() => {
@@ -33,6 +33,17 @@ const pick = async (label: string, option: string) => {
   field.focus();
   await act(async () => fireEvent.keyDown(field, { key: "Enter" }));
   await click(screen().getByRole("option", { name: option }));
+};
+/** A setor with no supervisor yet: its "…" brings the row that picks one. */
+const setSupervisor = async (sector: string) => {
+  const button = screen().getByRole("button", { name: `Opções de ${sector}` });
+  button.focus();
+  await act(async () => {
+    fireEvent.keyDown(button, { key: "Enter" });
+    fireEvent.keyUp(button, { key: "Enter" });
+  });
+  await settle(2);
+  await click(screen().getByRole("menuitem", { name: "Definir supervisor" }));
 };
 /** A drag the browser would make: the data the handlers set, kept for the drop. */
 const transfer = () => {
@@ -101,6 +112,25 @@ describe("Responde a, by clicking (ADR 0148 addendum)", () => {
     expect(chip.textContent).toContain("acompanha tudo com você");
   });
 
+  test("Organograma: a long line widens its column, never narrows its cards", async () => {
+    const state = lined();
+    const ada = state.agents.find((a) => a.id === ADA_ID) as Agent;
+    for (const [i, id] of ["c1", "c2", "c3", "c4"].entries())
+      state.agents.push({
+        ...ada,
+        id,
+        name: `Analista ${i + 1}`,
+        handle: `analista-${i + 1}`,
+        role: "Vendas e contratos",
+        reportsToAgentId: i === 0 ? ADA_ID : `c${i}`,
+      });
+    await team(state, "chart");
+    expect(document.querySelectorAll(".team-line .team-line .team-line .team-line .team-line")).toHaveLength(2);
+    const css = await Bun.file(new URL("../src/pages/team.css", import.meta.url)).text();
+    expect(css).toMatch(/\.team-tree__col \{[^}]*\n {2}width: min-content;\n {2}min-width: 180px;/);
+    expect(css).toMatch(/\.team-tree__agents \.team-node \{[^}]*min-width: 220px;/);
+  });
+
   test("Organograma: dragging an agent onto another makes it report there, onto a person clears it", async () => {
     const state = await team(withRightHand(seedState()), "chart");
     const node = (id: string) => document.querySelector(`.team-tree [data-agent-row="${id}"]`) as HTMLElement;
@@ -161,6 +191,7 @@ describe("Responde a, by clicking (ADR 0148 addendum)", () => {
     const state = withRightHand(seedState());
     state.agentGroups = [{ id: "g-int", name: "Integrations", agentIds: [ADA_ID, ATLAS_ID] }];
     await team(state, "sectors");
+    await setSupervisor("Integrations");
     await pick("Supervisor de Integrations", "Atlas");
     expect(calls(state, "agents.setLines")).toEqual([[[{ agentId: ADA_ID, reportsToAgentId: ATLAS_ID }]]]);
     expect(document.body.textContent).toContain("1 agente de Integrations agora responde a Atlas");
@@ -191,8 +222,80 @@ describe("Responde a, by clicking (ADR 0148 addendum)", () => {
       fireEvent.keyUp(button, { key: "Enter" });
     });
     await settle(2);
-    const menu = screen().getByRole("menu");
+    const item = within(screen().getByRole("menu")).getByRole("menuitem", { name: "Responde a" });
+    await act(async () => {
+      item.focus();
+      fireEvent.keyDown(item, { key: "ArrowRight" });
+    });
+    await settle(2);
+    const menu = screen().getAllByRole("menu").at(-1) as HTMLElement;
     await click(within(menu).getByRole("menuitemradio", { name: "Atlas" }));
     expect(calls(state, "agents.setLines")).toEqual([[[{ agentId: ADA_ID, reportsToAgentId: ATLAS_ID }]]]);
+  });
+});
+
+/**
+ * I hold "Edit agents", but Atlas answers João, its owner, and someone else, not me: the key doesn't reach it (ADR 0085
+ * addendum of 2026-11-17), so I put nobody under it, and no Undo puts anyone back there. Bia, like Ada, answers
+ * everyone. Answering someone besides its owner, Atlas isn't private: it is still listed.
+ */
+const unreached = () => {
+  const state = withRightHand(seedState());
+  meWithRole(state, ["manage_agents"]);
+  const atlas = state.agents.find((a) => a.id === ATLAS_ID);
+  if (atlas) atlas.audience = { mode: "people", userIds: ["u-someone"] };
+  state.agents.push({
+    ...(state.agents.find((a) => a.id === ADA_ID) as Agent),
+    id: BIA,
+    name: "Bia",
+    handle: "bia",
+    reportsToAgentId: null,
+  });
+  return state;
+};
+const optionNames = () =>
+  screen()
+    .getAllByRole("option")
+    .map((o) => o.textContent ?? "");
+
+describe("Reports to, under an agent the key doesn't reach", () => {
+  test("taking an agent from under it applies with no Undo; under one I manage, Undo is there", async () => {
+    const state = unreached();
+    const ada = state.agents.find((a) => a.id === ADA_ID);
+    if (ada) ada.reportsToAgentId = ATLAS_ID;
+    await go(state, `agents/${ADA_ID}?tab=settings&sec=identity`);
+    await pick("Responde a", "Ninguém");
+    expect(calls(state, "agents.setLines")).toEqual([[[{ agentId: ADA_ID, reportsToAgentId: null }]]]);
+    expect(document.body.textContent).toContain("Ada não responde mais a um agente");
+    // Putting Ada back under Atlas would be refused: the server needs who manages the supervisor too.
+    expect(screen().queryByRole("button", { name: "Desfazer" })).toBeNull();
+    await pick("Responde a", "Bia");
+    expect(calls(state, "agents.setLines").at(-1)).toEqual([[{ agentId: ADA_ID, reportsToAgentId: BIA }]]);
+    await click(screen().getByRole("button", { name: "Desfazer" }));
+    expect(calls(state, "agents.setLines").at(-1)).toEqual([[{ agentId: ADA_ID, reportsToAgentId: null }]]);
+  });
+
+  test("Departments: the Supervisor offers only agents I manage, keeps the one they report to now, no Apply under it", async () => {
+    const state = unreached();
+    state.agentGroups = [{ id: "g-int", name: "Integrations", agentIds: [ADA_ID, BIA] }];
+    await team(state, "sectors");
+    await setSupervisor("Integrations");
+    const field = screen().getByRole("combobox", { name: "Supervisor de Integrations" });
+    field.focus();
+    await act(async () => fireEvent.keyDown(field, { key: "Enter" }));
+    const offered = optionNames();
+    expect(offered.some((n) => n.includes("Bia"))).toBe(true);
+    expect(offered.some((n) => n.includes("Atlas"))).toBe(false);
+    cleanup();
+    // Ada reports to Atlas: still named, and Bia isn't put under it from here.
+    const under = unreached();
+    under.agentGroups = [{ id: "g-int", name: "Integrations", agentIds: [ADA_ID, BIA] }];
+    const ada = under.agents.find((a) => a.id === ADA_ID);
+    if (ada) ada.reportsToAgentId = ATLAS_ID;
+    await team(under, "sectors");
+    expect(screen().getByRole("combobox", { name: "Supervisor de Integrations" }).textContent).toContain("Atlas");
+    expect(document.body.textContent).toContain("1 agente sem supervisor");
+    expect(screen().queryByRole("button", { name: "Aplicar" })).toBeNull();
+    expect(calls(under, "agents.setLines")).toEqual([]);
   });
 });

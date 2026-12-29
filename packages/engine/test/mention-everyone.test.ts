@@ -75,6 +75,25 @@ describe("@todos (a mention of everyone)", () => {
       expect(mentionsEveryone(body)).toBe(false);
   });
 
+  test("a quoted line (`> …`) mentions nobody, typed by hand or with Quote; the reply under it still does", async () => {
+    expect(mentionsEveryone("> @todos reunião às 15h")).toBe(false);
+    expect(mentionsEveryone("  > oi @everyone\n@todos")).toBe(true);
+    const { bia } = await world();
+    const quoted = await postPersonMessage(deps(), f.owner.id, f.org.id, f.general.id, {
+      body: "> @todos @dev @bia reunião às 15h\n> \n> ok",
+    });
+    expect(quoted.meta.mentionsEveryone).toBeUndefined();
+    expect(quoted.mentionedUserIds).toEqual([]);
+    expect(quoted.mentionedAgentIds).toEqual([]);
+    expect(await runsOf(quoted.id)).toEqual([]);
+    const reply = await postPersonMessage(deps(), f.owner.id, f.org.id, f.general.id, {
+      body: "> @todos reunião às 15h\n@dev @bia vejam isso",
+    });
+    expect(reply.meta.mentionsEveryone).toBeUndefined();
+    expect(reply.mentionedUserIds).toEqual([bia.id]);
+    expect(reply.mentionedAgentIds).toEqual([f.agent.id]);
+  });
+
   test("an owner's @todos mentions every person and wakes every agent that answers them here, never Lodi", async () => {
     const { bia, caio, ops, fora, lodi } = await world();
     const m = await postPersonMessage(deps(), f.owner.id, f.org.id, f.general.id, { body: "@todos reunião às 15h" });
@@ -283,6 +302,36 @@ describe("@todos judged once: one answer for the room, one each, or none", () =>
     expect(m.meta.everyoneShape).toEqual({ answer: "one" });
     expect(m.meta.referencedAgentIds).toEqual([ana.id]);
     expect((await runsOf(m.id)).map((r) => r.agentId)).toEqual([f.agent.id]);
+  });
+
+  test("two agents named and everyone: both judgments are asked together, not one after the other", async () => {
+    const { deps } = await room("one");
+    const theo = await createAgent(
+      f.db,
+      f.owner.id,
+      f.org.id,
+      { name: "Theo", handle: "theo" },
+      { model: "claude-sonnet-5-5" },
+    );
+    await addChannelMember(f.db, f.owner.id, f.org.id, f.general.id, { agentId: theo.id });
+    const kinds: string[] = [];
+    let open = 0;
+    let most = 0;
+    const slow: Judge = {
+      name: "slow",
+      ask: async (req) => {
+        kinds.push(req.kind);
+        most = Math.max(most, ++open);
+        await Bun.sleep(100);
+        open--;
+        throw new Error("judge down");
+      },
+    };
+    await postPersonMessage({ ...deps, judge: slow }, f.owner.id, f.org.id, f.general.id, {
+      body: "@todos @dev @ana vejam isso",
+    });
+    expect(kinds).toHaveLength(2);
+    expect(most).toBe(2);
   });
 
   test("the judge is asked once, with every agent it would wake", async () => {

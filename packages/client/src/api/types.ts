@@ -1,11 +1,25 @@
+export type {
+  PackageAgentEdit,
+  PackageCard,
+  PackageChoices,
+  PackageDetails,
+  PackageMcp,
+  PackagePlugin,
+} from "@agenteschat/tokens/agent-package";
+
+import type { PackageCard } from "@agenteschat/tokens/agent-package";
 /** Types of the private web-app API (`/api/app/*`, apps/server/src/routes/app). */
 
+import type { CanvasPreview, DocumentPreview, SheetPreview, SlidesPreview } from "@agenteschat/live";
+import type { CodingMode } from "@agenteschat/providers/coding";
+import type { CodeSuggestion } from "../code/types";
 import type { ChatPrefs } from "../lib/chat-look";
 import type { RoleId } from "../lib/new-agent";
 import type { OnboardingStepId } from "../lib/onboarding";
 import type { Permission } from "../lib/permissions";
 import type { Seat } from "../lib/seat";
 import type { AudienceChoice } from "../lib/who-sees";
+import type { LiveRef } from "../live/types";
 
 /** Whether a person owns the workspace (ADR 0085); what anyone may do comes from their roles (`OrgRole`). */
 export type Role = "owner" | "member";
@@ -17,6 +31,59 @@ export interface Health {
   edition: Edition;
 }
 
+/**
+ * An app's own speed, for its server (`POST /api/app/client-vitals`): what it measured since its last report, all in
+ * milliseconds but the heap (bytes) and the counts.
+ */
+export interface ClientVitalsReport {
+  /** The desktop app reports as its system (`macos`, `windows`, `linux`): each one's web view is its own. */
+  platform: "ios" | "android" | "web" | "macos" | "windows" | "linux";
+  /** From the app's start to its first screen: the launch splash leaving, a page's first paint. */
+  coldStartMs?: number;
+  /** From the app's start to its first list drawn with rows. */
+  firstRowsMs?: number;
+  jsLagP95Ms?: number;
+  jsLagMaxMs?: number;
+  heapBytes?: number;
+  /** The desktop app's: the memory of the processes behind its main window's web view. */
+  webviewBytes?: number;
+  /** Reads (GETs) in the 10 s after the app came back to the front. */
+  getsPerReturn?: number;
+  reconnects?: number;
+  /** Each conversation opened since the last report: from the click or tap to its messages drawn. */
+  chatOpenMs?: number[];
+  /** The same, for the opens that waited for the server. */
+  chatOpenFetchMs?: number[];
+  /** Each older page of a conversation read since the last report: asked to landed. */
+  historyPageMs?: number[];
+  /** Each picture or video in a conversation shown since the last report: its request to its first frame. */
+  mediaFirstPaintMs?: number[];
+}
+
+/**
+ * What a workspace's first screen reads (`GET …/boot`, ADR 0268), each part by the name the server gives it: `channels`
+ * is `GET …/channels`, `working` is `GET …/active-runs`, and so on.
+ */
+export type WorkspaceBootPart =
+  | "channels"
+  | "dms"
+  | "agents"
+  | "formerAgents"
+  | "members"
+  | "roles"
+  | "agentStatus"
+  | "working"
+  | "approvals"
+  | "notificationCount"
+  | "unreadThreads"
+  | "machineOutages"
+  | "sidebarView";
+
+/** Each part exactly as its own route answered it: its status and its JSON body (an error's, when it failed). */
+export interface WorkspaceBoot {
+  parts: Partial<Record<WorkspaceBootPart, { status: number; body: unknown }>>;
+}
+
 /** The usage report's switch, for the installation's owner (`GET /api/app/telemetry`). */
 export interface ServerTelemetry {
   /** The owner's switch. */
@@ -25,6 +92,38 @@ export interface ServerTelemetry {
   envOff: boolean;
   /** Exactly what the next report sends (shown as is). */
   report: Record<string, unknown>;
+}
+
+/** Where a problem report comes from (`POST /api/app/problem-reports/preview`). */
+export type ProblemReportPlace = "browser" | "computer" | "run" | "settings";
+
+export interface ProblemReportPreviewInput {
+  orgId: string;
+  place: ProblemReportPlace;
+  code?: string | null;
+  step?: string | null;
+  context?: { machineId?: string; agentId?: string; runId?: string };
+  timings?: Record<string, number>;
+  /** What the screen measured (a card's state, its attempt). */
+  facts?: Record<string, string | number | boolean>;
+  client?: { web?: string; mobile?: string; browser?: string; locale?: string };
+}
+
+/** A problem report, shown in full before it's sent, and why a log may be missing from it. */
+export interface ProblemReportPreview {
+  report: Record<string, unknown>;
+  /** The report as shown and copied. */
+  text: string;
+  /** `off`: the server sends none (`PROBLEM_REPORT_URL` is empty), only Copy works. */
+  send: "on" | "off";
+  missing: { computer?: string; runnerLog?: "no_answer" | "old_app"; serverLines?: boolean };
+}
+
+export interface ProblemReportSendInput {
+  orgId: string;
+  report: Record<string, unknown>;
+  note?: string | null;
+  replyTo?: string | null;
 }
 
 /** The installation's Jev key, for its pinned owner on a self-hosted server (`GET /api/app/jev`, ADR 0073). */
@@ -75,6 +174,28 @@ export interface SpeechKey {
   envProviders: SpeechProvider[];
 }
 
+/** How the speech model on this server's own computer goes (`GET /api/app/speech-local`). */
+export type LocalSpeechStatus =
+  | { state: "off" }
+  | { state: "downloading"; doneBytes: number; totalBytes: number }
+  | { state: "starting" }
+  | { state: "ready" }
+  /** `download`: the network stopped it (Resume goes on from the same byte). `start`: the helper's own words. */
+  | { state: "failed"; reason: "download" | "disk" | "start"; detail: string };
+
+/**
+ * Speech to text on this server's own computer, for its owner (ADR 0100): `fit` says whether it can run here
+ * (`memory`: under 8 GB or one CPU, `disk`: under `needDiskBytes` free, `platform`: no build for it).
+ */
+export interface LocalSpeech {
+  fit: "fits" | "memory" | "disk" | "platform";
+  memoryBytes: number;
+  freeDiskBytes: number | null;
+  needDiskBytes: number;
+  sizeBytes: number;
+  status: LocalSpeechStatus;
+}
+
 /** What `PUT /api/app/speech-key` takes: tried with the provider before it is kept. */
 export interface SpeechKeyInput {
   provider: SpeechProvider;
@@ -92,6 +213,23 @@ export interface SpeechKeyInput {
 export type PushDeviceInput =
   | { platform: "ios" | "android"; token: string; locale: string; appId?: string; sandbox?: boolean }
   | { platform: "web"; endpoint: string; keys: { p256dh: string; auth: string }; locale: string };
+
+/**
+ * Where the agents' Live Activity goes on an iPhone (`POST /api/app/push/live-activity`, ADR 0210), per install: the
+ * push-to-start token, the running activity's id and token, the app group's widgets directory (the faces' folder),
+ * the app's id, whether its tokens are the APNs sandbox's, and its language. Fields left out keep what was there.
+ */
+export interface LiveActivityInput {
+  installId: string;
+  pushToStartToken?: string | null;
+  activity?: { id: string; token: string } | null;
+  widgetsDir: string;
+  appId?: string | null;
+  sandbox?: boolean;
+  /** The phone takes a start on a broadcast channel (iOS 18 or later, ADR 0210 addendum of 2026-12-01). */
+  broadcast?: boolean;
+  locale?: string;
+}
 
 /** What the feedback form sends (`POST /api/app/feedback`): `id` is made by the app, so a retry goes once. */
 export interface FeedbackInput {
@@ -146,12 +284,19 @@ export interface FeedbackFile {
 
 export interface AuthConfig {
   socialProviders: { google: boolean; github: boolean; apple?: boolean };
+  /**
+   * The address people open (`PUBLIC_URL`, no trailing slash): links handed out use it, also from a native server's
+   * loopback address on the computer that runs it (ADR 0265 §5). Absent: a server too old to say.
+   */
+  publicUrl?: string;
   signupOpen: boolean;
   firstRun: boolean;
   /** No account yet, and the first one only through the owner link (`/owner#claim=…`; absent: false). */
   ownerClaim?: boolean;
   /** "Esqueci a senha" can send its e-mail. */
   passwordReset?: boolean;
+  /** The owner signs in with no password on the computer that runs the server (run here); absent: false. */
+  ownerOnItsComputer?: boolean;
   /** Linked on the sign-in screen; the line shows only when both are set. */
   termsUrl?: string | null;
   privacyUrl?: string | null;
@@ -161,18 +306,77 @@ export interface AuthConfig {
   feedback?: boolean;
   /** It goes to the agentes.chat team, not to whoever runs this server: the form says so and takes pictures only. */
   feedbackRelay?: boolean;
+  /** The largest file the server takes, in bytes (ADR 0328); absent: a server from before, which takes 256 MB. */
+  maxFileBytes?: number;
+  /**
+   * What a person asked for may go out without a card at the "risky" level (ADR 0338). Absent: no, and a server from
+   * before new agents started private (`useNewAgentsStartPrivate`), so it is always sent.
+   */
+  askedMeansApproved?: boolean;
   /** Every workspace gets a computer of its own (the Cloud); absent: a server too old to say. */
   workspaceComputer?: boolean;
   /** The billing service (ADR 0079): owners and admins open a workspace's plan there; null or absent: no billing. */
   billingUrl?: string | null;
+  /** The referral service (ADR 0192): "Affiliates" opens it (`account.referralsLink`); null or absent: none. */
+  referralsUrl?: string | null;
   /** One of agentes.chat's own servers (`Instance.cloud`); absent: a self-hosted server too old to say. */
   cloud?: boolean;
   /** The bot check's site key (Cloudflare Turnstile, ADR 0075); null or absent: no check, nothing from Cloudflare. */
   turnstileSiteKey?: string | null;
   /** Where the app reports its own errors (a Sentry-compatible server, ADR 0104); null or absent: nowhere. */
   errorReports?: ErrorReportsConfig | null;
+  /** The same for the site inside the desktop app; absent (a server from before it): `errorReports`. */
+  desktopErrorReports?: ErrorReportsConfig | null;
   /** The same for the phone app; null or absent (a server from before it): nowhere. */
   mobileErrorReports?: ErrorReportsConfig | null;
+  /**
+   * A Chatwoot-compatible support chat (`lib/support-chat.ts`): the apps offer Contact us, signed in through
+   * `account.supportChatIdentity`. Null or absent: none.
+   */
+  supportChat?: { url: string; websiteToken: string } | null;
+  /**
+   * The server collects product analytics (ADR 0274): the app runs its tracker (`@agenteschat/analytics`, through
+   * `account.track`) with these cookie names and domain, and shows the person's switch (`User.productAnalytics`). Null
+   * or absent: nothing goes, and the app shows neither. Not `productAnalytics`, the name apps from before `asks` read:
+   * they track without asking, so for them the server collects nothing.
+   */
+  analytics?: {
+    cookiePrefix: string;
+    cookieDomain: string | null;
+    /** The law asks first where I am: with nobody signed in, nothing is tracked. */
+    asks: boolean;
+    /** The web app's extra analytics script (`ANALYTICS_WEB_SCRIPT_URL`). Null or absent: none. */
+    scriptUrl?: string | null;
+  } | null;
+  /** At least one outside surface is bridged (ADRs 0187, 0322); whether I may link each: `surfaces.list().surfaces`. */
+  surface?: boolean;
+  /** A computer's own install at an address only that computer opens: its invitation links work nowhere else. */
+  localOnly?: boolean;
+  /**
+   * This address is one the server's operator registered (ADR 0194): the pages before sign-in show its look, and sign-in
+   * is by email alone. Null or absent on any other address.
+   */
+  host?: HostLook | null;
+}
+
+/** Who I am to the support chat: my id, signed by the server for the chat to trust it. */
+export interface SupportChatIdentity {
+  identifier: string;
+  identifierHash: string;
+  name: string;
+  /** Absent until the address is confirmed: the chat would merge someone else's earlier contact with that email. */
+  email?: string;
+}
+
+/**
+ * A registered host's look (`AuthConfig.host`): `accent` a `#rrggbb` or null, `logoUrl` on that host or null,
+ * `poweredBy` whether its pages end with the powered-by line.
+ */
+export interface HostLook {
+  name: string;
+  accent: string | null;
+  logoUrl: string | null;
+  poweredBy: boolean;
 }
 
 export interface ErrorReportsConfig {
@@ -198,6 +402,12 @@ export interface WorkspaceLimits {
   /** `ownStorage`: new files go to the workspace's own bucket, which no limit counts. */
   storage: { usedBytes: number; limitBytes: number | null; ownStorage: boolean };
   uploads: { usedBytes24h: number; limitBytesPerDay: number | null };
+  /** What vendors that bill per call (X) charged this month, against the month's limit, in US$. Absent from older servers. */
+  connectors?: { usedUsd: number; limitUsd: number | null };
+  /** The computer another plan gives, offered while agents wait for room (`queue.full`); null or absent: none. */
+  biggerComputer?: { cpus: number; memoryGb: number } | null;
+  /** The disk another plan gives, in GB, offered once the computer's disk is almost full; null or absent: none. */
+  biggerDisk?: { gb: number } | null;
 }
 
 /** Where in the app a billing link is opened from: the billing service opens on what it came for (ADR 0079). */
@@ -208,7 +418,10 @@ export type BillingFrom =
   | "new_workspace"
   | "invite_full"
   | "upload_full"
-  | "storage";
+  | "storage"
+  | "surface"
+  | "computer_full"
+  | "disk_full";
 
 export type SignInProvider = "google" | "github" | "apple";
 
@@ -250,13 +463,103 @@ export interface Instance {
   cloud?: boolean;
 }
 
-/** "Abrir no celular": a sign-in for the phone, single use, a few minutes long. */
+/** "Open on another device": a sign-in for another device of the person's, single use, a few minutes long. */
 export interface PhoneSignIn {
   token: string;
+  /** The same sign-in to type on the other device (`ABCD-EFGH`); absent from servers older than it. */
+  code?: string;
   /** The server's own address (`PUBLIC_URL`). */
   server: string;
   /** Seconds it lasts from the answer: counted on the device's clock, which may disagree with the server's. */
   expiresIn: number;
+}
+
+/** A sender on the outside chat surface linked to my account (ADR 0187). */
+export interface SurfaceLink {
+  id: string;
+  status: "pending" | "active";
+  /** What the surface shows of the sender (a number, a handle): shown in full, never trusted. */
+  display: string | null;
+  /** The sender's own name on the surface. Untrusted. */
+  profileName: string | null;
+  /** The sender's picture on the surface (`https://`), loaded with no referrer. Null or absent: initials. */
+  avatarUrl?: string | null;
+  /** The workspace it answers in; null when that workspace is gone. */
+  orgId: string | null;
+  orgName: string | null;
+  createdAt: string;
+  confirmedAt: string | null;
+  /** Pending only: when it stops counting. */
+  expiresAt: string | null;
+  /**
+   * Pending only: asked for from the surface with my email address, not by a code I made. Confirming takes the two
+   * digits the chat there shows, in one try. Absent on a server from before it.
+   */
+  asked?: boolean;
+  /**
+   * The same sender is linked to another account too, never said which: confirming adds mine beside it, and unlinking
+   * ends only mine. Absent on a server from before it.
+   */
+  shared?: boolean;
+  /** The unread nudge on the surface (ADR 0234), the person's own. */
+  nudge: SurfaceNudge;
+}
+
+/** When the surface reminds the person of what waits unread: on, after how many hours, never in the quiet hours. */
+export interface SurfaceNudge {
+  on: boolean;
+  afterHours: number;
+  /** Whole hours of the day in the person's time zone; equal: no quiet hours. */
+  quietFrom: number;
+  quietTo: number;
+}
+
+/** How Lodi knows me in an outside Google Meet (`GET /me/meeting-google`). */
+export interface MeetingGoogle {
+  /** False: this server can't connect one, so nothing of it is shown. */
+  available: boolean;
+  /** I sign in with Google: that account is known already. */
+  signsIn: boolean;
+  /** The account I connected for meetings; null: none. */
+  email: string | null;
+  /** Whether to offer it beside a Google Meet. */
+  offer: boolean;
+}
+
+/**
+ * `GET /me/surface-links`: `allowed`, never `AuthConfig.surface`, decides whether the apps offer linking. The top-level
+ * fields are the chat surface's; `surfaces` lists every one (ADR 0322), absent on an older server
+ * (`surfacesOf` in lib/surface-links reads both).
+ */
+export interface SurfaceLinks {
+  surfaces?: {
+    id: string;
+    name: string;
+    /** Where the assistant's answers to what I send there are read: on the surface, or here alone. */
+    reply: "chat" | "app";
+    allowed: boolean;
+    links: SurfaceLink[];
+    workspaces: { orgId: string; name: string }[];
+  }[];
+  /** Null when this server bridges no chat surface. */
+  surface: { name: string } | null;
+  allowed: boolean;
+  /** Active first, then pending. */
+  links: SurfaceLink[];
+  /**
+   * With an active link: the workspaces it can answer in, mine whose assistant may talk to me. An older server names
+   * none.
+   */
+  workspaces?: { orgId: string; name: string }[];
+}
+
+/** A code to type on the surface, 10 minutes, once. */
+export interface SurfaceLinkCode {
+  /** As shown: `KQ7M-3XPF`. */
+  code: string;
+  /** Opens the surface with the code typed. */
+  openUrl: string;
+  expiresAt: string;
 }
 
 export interface User {
@@ -269,6 +572,11 @@ export interface User {
   /** Opened the link that confirms the email address. */
   emailVerified?: boolean;
   /**
+   * On a server that sends email, an address never confirmed: `required` while in no workspace (the apps show only
+   * "check your inbox", and none can be made), `reminder` once in one (a line asks for it). Null or absent: nothing.
+   */
+  emailConfirmation?: "required" | "reminder" | null;
+  /**
    * The installation's owner on the desktop app's own server: a sign-in in the last 10 minutes through Continue on this
    * Mac is their proof before a deletion (absent from an older server: false).
    */
@@ -280,13 +588,34 @@ export interface User {
   canCreateWorkspace?: boolean;
   /** They deleted this account: the apps show only its waiting screen. `dueAt` is null once the date passed. */
   deletion?: { dueAt: string | null; requestedAt: string | null };
+  /**
+   * The last confirmation or reset email to their address could never be delivered (`EmailUndelivered`); null or
+   * absent: nothing says so.
+   */
+  emailUndelivered?: EmailUndelivered | null;
   /** The app's language for emails, pushes and every device (ADR 0122); null before any app said one. */
   locale?: string | null;
   /** The language follows each device's own (Automático) until the person picks one. */
   localeAuto?: boolean;
   /** Their own area, asked once during the onboarding (`WORK_AREAS`), or `skipped`; null until asked. */
   workArea?: string | null;
+  /**
+   * What they send from a phone where agents are may go to AI companies (ADR 0346): null until they choose. Absent: a
+   * server from before the question, which has neither blocks nor reports of messages (ADR 0347).
+   */
+  aiSharing?: boolean | null;
+  /**
+   * The server sends product analytics about them where it has it (`AuthConfig.analytics`): what they
+   * chose, else on, but off where the law asks first. Absent (a server from before it): on.
+   */
+  productAnalytics?: boolean;
+  /** They didn't choose yet and the law asks first where they are: the onboarding asks. */
+  productAnalyticsAsk?: boolean;
 }
+
+/** What a report of a message says is wrong (ADR 0347). */
+export const MESSAGE_REPORT_REASONS = ["harassment", "hate", "sexual", "scam", "illegal", "other"] as const;
+export type MessageReportReason = (typeof MESSAGE_REPORT_REASONS)[number];
 
 /** ADR 0056 §8: `hold` pauses the agents, `suspended` closes the workspace. */
 export type StandingState = "active" | "hold" | "suspended";
@@ -310,8 +639,10 @@ export interface OrgSummary {
   permissions?: string[];
   /** Their highest role's position (0 the top), null with none: they manage the roles and people below it. */
   rank?: number | null;
-  /** The workspace logo (`/api/app/org-logos/…`); null or absent = the agent mark. */
+  /** The workspace logo (`/api/app/org-logos/…`, `#ink=light` after a light-ink one); null or absent = the agent mark. */
   logo?: string | null;
+  /** The workspace's accent "#rrggbb" (ADR 0193): the apps paint the agent colors from it. Null or absent: the default. */
+  accent?: string | null;
   /** From `GET /me`: when it was made. Absent from older servers. */
   createdAt?: string;
   /** From `GET /me`; absent from older servers (active). Changes come as `org.standing` events. */
@@ -323,6 +654,8 @@ export interface OrgSummary {
   onboarding?: OrgOnboarding;
   /** From `GET /me` while an owner's deletion is pending, set at once by `org.deleting`: the workspace is read-only. */
   deletion?: OrgDeletion;
+  /** From `GET /me`: I pay for its plan (ADR 0079), so I may move it to another workspace. Absent otherwise. */
+  paysPlan?: true;
   /** From `GET /me`: what opens when the app starts here (ADR 0108). Absent from older servers: the home. */
   start?: StartChoice;
   /** From `GET /me`: whether I see what agents did under each reply. Absent (an older server): off. */
@@ -336,6 +669,22 @@ export interface OrgSummary {
    * from an older server, which is a team's.
    */
   mode?: WorkspaceMode;
+  /** From `GET /me`: its agents have their own email addresses (ADR 0333). Absent: they have none, so nothing shows. */
+  agentMail?: OrgAgentMail;
+}
+
+/** The agents' own email in a workspace: what addresses end with, and whether a new agent's starts on. */
+export interface OrgAgentMail {
+  /** The server's domain for addresses, `agents.example.com`. */
+  domain: string;
+  /**
+   * What a new agent's address ends with: `@acme.agents.example.com`, or the workspace's own domain while its agents are
+   * on it. Null until its first agent has an address.
+   */
+  suffix: string | null;
+  newAgents: boolean;
+  /** The workspace may put its agents' addresses on a domain of its own (`emailDomain`); false: don't offer it. */
+  ownDomain: boolean;
 }
 
 /** Who a workspace is for (ADR 0159): the server's `WORKSPACE_MODES`. */
@@ -387,7 +736,8 @@ export interface AccountDeletionPlan {
   /** Others are in them: I leave. */
   leaves: { id: string; name: string; role: Role }[];
   /** I'm their only owner, others are in them and they aren't being deleted: the account can't go yet (`sole_owner`). */
-  soleOwner: { id: string; name: string }[];
+  /** `onlyOutside`: everyone else is an outside collaborator (ADR 0191); optional, an older server doesn't say. */
+  soleOwner: { id: string; name: string; onlyOutside?: boolean }[];
   /** Computers I connected in the workspaces I leave, not in system mode: removed with the account. */
   computers: { orgId: string; id: string; name: string }[];
   /** Keys, connections and mailboxes I added to the workspaces I leave: the workspace's, so they stay. */
@@ -404,9 +754,18 @@ export interface OrgOnboarding {
   generalChannelId: string;
 }
 
+/** An email invitation that waits for the signed-in person's confirmed address: `token` opens its page. */
+export interface WaitingInvitation {
+  orgId: string;
+  orgName: string;
+  token: string;
+}
+
 export interface Me {
   user: User;
   organizations: OrgSummary[];
+  /** Newest first; absent when none waits or the address isn't confirmed. */
+  invitations?: WaitingInvitation[];
 }
 
 /**
@@ -449,6 +808,11 @@ export interface Member {
   /** Their roles (`OrgRole` ids), not `everyone`. */
   roleIds?: string[];
   joinedAt: string;
+  /**
+   * Who the person works for, when they come from outside the workspace (ADR 0191): shown beside their name, and they
+   * never count toward its limit of people. Null (absent on a server from before it) for everyone else.
+   */
+  outsideOf?: string | null;
   /** `@ana`: unique in the organization; mentions resolve by it. */
   handle: string;
   /** IANA zone (the organization's if the person didn't pick one). */
@@ -595,6 +959,8 @@ export interface JoinStatus {
   orgId?: string;
   email: string;
   request: { status: "pending" | "approved" | "denied"; reason: string | null } | null;
+  /** Approved with an email invitation that still waits: its token, which this account accepts as it is. */
+  invitation?: string;
 }
 
 /** `invites.ask`: asking is all a link does; the admins answer. `emailed`: this server sends email. */
@@ -607,12 +973,14 @@ export interface AskToJoinResult {
 }
 
 /**
- * Where the request a page made stands (ADR 0090): waiting, in (once: `signIn` for the one-time sign-in), denied,
- * or closed (run out, turned off, or approved for an address that signs in as it always did).
+ * Where the request a page made stands (ADR 0090): waiting, in (once: `signIn` for the one-time sign-in), invited
+ * (once: an address that already had an account, the invitation's `token` and its email's `mail` proof), denied,
+ * or closed (run out, turned off, or joined another way).
  */
 export type JoinClaim =
   | { status: "pending" }
   | { status: "in"; orgId: string; signIn: string }
+  | { status: "invited"; token: string; mail: string }
   | { status: "denied"; reason: string | null }
   | { status: "closed" };
 
@@ -704,10 +1072,13 @@ export interface JoinRequest {
    * email, or for a request typed before codes: approving can't add anyone at once then.
    */
   verified: boolean;
-  /** @deprecated Read `verified`. Kept for phone builds from before it: approving lets an account in at once. */
-  confirmed: boolean;
   /** The member who suggested this person (their name, ADR 0090): it came through no link. */
   suggestedBy?: string | null;
+  /**
+   * Who the person works for, on a request the server's operator filed for an outside collaborator (ADR 0191):
+   * approving lets them in at once, even into a full workspace.
+   */
+  outsideOf?: string | null;
   /**
    * The link it came through (ADR 0184): who made it, and the cargos, channels and agents an approval starts on.
    * `full`: it took all its people, so approving is refused (`join.link_full_approval`) until its maximum grows.
@@ -772,6 +1143,8 @@ export interface EndpointModel {
   /** Absent: unpriced (its calls cost 0, so no budget limits them). */
   prices?: EndpointPrices;
   check?: EndpointCheckResult;
+  /** Tools' pictures go to it. Absent: as the endpoint's list says (none: they don't). */
+  images?: boolean;
 }
 
 export interface EndpointCheck {
@@ -783,6 +1156,12 @@ export interface EndpointCheck {
 
 /** Who can talk to an agent: everyone, some people, or only its owner. */
 export type AudienceMode = "everyone" | "people" | "owner";
+
+/** "Quem pode editar" (ADR 0085, addendum of 2026-11-17): who edits an agent besides its owner and who manages it. */
+export interface AgentEditors {
+  userIds: string[];
+  roleIds: string[];
+}
 
 export interface AgentAudience {
   mode: AudienceMode;
@@ -812,6 +1191,8 @@ export interface Agent {
   instructions: string;
   model: string;
   ownerUserId: string | null;
+  /** A role that answers for it instead of a person (ADR 0085, addendum of 2026-11-21); absent from older servers. */
+  ownerRoleId?: string | null;
   hasCredential: boolean;
   /** Admins only: its own monthly budget; null = the workspace default. Absent for members. */
   monthlyBudgetUsd?: number | null;
@@ -823,11 +1204,38 @@ export interface Agent {
   audienceMode?: AudienceMode;
   /** Whether I can talk to it (absent = yes). */
   canTalk?: boolean;
+  /** Whether I answer for it: its owner, or holding the role that owns it (absent: an older server, read `ownerUserId`). */
+  owns?: boolean;
+  /**
+   * Whether I manage it (ADR 0085, addendum of 2026-11-17): "Editar qualquer agente" where it reaches (owners and
+   * administrators every agent, anyone else the agents whose audience takes them and the ones with no owner).
+   * Everything about it, its apps, budget and owner included. Absent = no.
+   */
+  canManage?: boolean;
+  /** Whether I edit how it works: its instructions, role, skills and routines (its owner, who manages it, `editors`). */
+  canEdit?: boolean;
+  /** Whether I set up its routines: who edits it, and "Criar rotinas" where it reaches. */
+  canManageRoutines?: boolean;
+  /** "Quem pode editar": who edits it besides its owner and who manages it (empty for who doesn't see its details). */
+  editors?: AgentEditors;
   /**
    * Whether I see how it works (its owner, who manages agents, whoever it answers); absent = yes (an older server).
    * Without it `instructions` is empty and its tools, memory, usage and activity are refused: only its public card.
    */
   seesDetails?: boolean;
+  /**
+   * A teammate's private agent I see through "Editar agentes": listed on Equipe with a lock, its page its facts and
+   * this month's usage, never how it works, nothing to change. Absent = no (an older server).
+   */
+  factsOnly?: boolean;
+  /**
+   * Whether my lists and pickers name it; absent = yes (an older server). False for a private agent (it answers only its
+   * owner) to anyone but its owner, administrators and who its "Quem pode editar" names: its messages and its public
+   * card still show.
+   */
+  listed?: boolean;
+  /** Its own email address (ADR 0333). Absent: agents have none here, or this one's is still on the way. */
+  email?: { address: string; state: AgentEmailState };
   /** Its look (color, eyes, accessory), from the backend's allow-list. */
   appearance?: AgentLookInput;
   /** Who thinks for it (ADR 0032): the brain, a computer brain's model label, its computer (owner and admins). */
@@ -854,6 +1262,18 @@ export interface Agent {
    * person confirmed. Null or absent: an agent made before it (none shows).
    */
   setup?: AgentSetupChecklist | null;
+  /** Calls (ADR 0297): its voice (null until it gets one in its first call) and how much its face reacts. */
+  voiceId?: string | null;
+  callLook?: "calm" | "natural" | "expressive";
+  /** How fast it speaks in calls; absent from an older server (normal). */
+  callPace?: "slower" | "normal" | "faster";
+  /** The room its camera shows in calls (`CAMERA_SCENES`): the one in use, its default when nobody chose one. */
+  cameraScene?: string | null;
+  /**
+   * In a call, it sits in one office with the other agents of the call's channel or its team whose rooms are offices
+   * too. Absent from an older server: on.
+   */
+  shareOffice?: boolean;
 }
 
 /**
@@ -876,6 +1296,10 @@ export interface AgentSetupChecklist {
   starter?: string;
   /** The apps it was made to use (catalog connector ids) at their levels (ADR 0164): its checklist suggests them. */
   apps?: Record<string, "read" | "write">;
+  /** Closed on its page (its ×): the page shows it no more, whatever is left; its chat keeps its own. */
+  closed?: true;
+  /** It finished work once: in use, its checklist shows nowhere, to nobody. */
+  used?: true;
 }
 
 /** A costly step unrequested work needs a person's go for (ADR 0131 §3). */
@@ -899,6 +1323,8 @@ export interface AgentBrakes {
   callAgentIds: string[];
   project: string;
   otherProjects: boolean;
+  /** It may ring a person, in a call, when something is urgent. Off: only calls people ask for. */
+  callPeople: boolean;
 }
 
 /** The brakes an agent has when none were set (`autonomySettings`' defaults on the server). */
@@ -912,7 +1338,37 @@ export const BRAKES_DEFAULTS: AgentBrakes = {
   callAgentIds: [],
   project: "",
   otherProjects: false,
+  callPeople: true,
 };
+
+/** What depends on an agent, for its archive dialog: each group counted, a few names, and who may take over. */
+export interface ArchiveImpact {
+  routines: { count: number; names: string[] };
+  widgets: { count: number; boards: string[] };
+  tasks: { count: number; items: { number: number; title: string }[] };
+  channels: { count: number; leads: string[]; answers: string[] };
+  approvals: { count: number };
+  /** Telegram and WhatsApp: `plugin` its id, `account` the bot or number people know. */
+  surfaces: { plugin: string; account: string | null }[];
+  /** The agents I may hand these to, the suggested one first. */
+  successors: string[];
+  suggested: string | null;
+}
+
+/** Who takes over each group as an agent is archived; null leaves it paused or unassigned. */
+export interface ArchiveChoices {
+  routines?: string | null;
+  tasks?: string | null;
+  channels?: string | null;
+}
+
+/** What an archive handed over; `routinesKept`: routines the new agent couldn't run, left paused. */
+export interface ArchiveHandover {
+  routines: number;
+  routinesKept: number;
+  tasks: number;
+  channels: number;
+}
 
 /** An agent no longer in the team (archived or deleted): what its messages and reports still show. */
 export interface FormerAgent {
@@ -922,6 +1378,11 @@ export interface FormerAgent {
   appearance: AgentLookInput | null;
   /** Deleted for good; false: archived (an admin may still delete it). */
   deleted: boolean;
+  /**
+   * An archived one: whether I manage it (as `Agent.canManage`, ADR 0085 addendum of 2026-11-17), so I bring it back or
+   * delete it for good. Absent once deleted, and from an older server.
+   */
+  canManage?: boolean;
 }
 
 /**
@@ -961,6 +1422,8 @@ export interface TeamAgent {
   role: string;
   appearance: AgentLookInput | null;
   ownerUserId: string | null;
+  /** A role that answers for it instead of a person (absent from an older server). */
+  ownerRoleId?: string | null;
   /** Responde a: the agent it reports to (absent from an older server). */
   reportsToAgentId?: string | null;
   /** What it can do, as stable group keys (`drive`, `github`, `calendar`, `custom`…). */
@@ -972,6 +1435,10 @@ export interface TeamAgent {
   canTalk: boolean;
   /** Whether I see how it works (absent = yes); without it `capabilities` is empty. */
   seesDetails?: boolean;
+  /** A teammate's private agent I see by its facts alone (as `Agent.factsOnly`); absent = no. */
+  factsOnly?: boolean;
+  /** Whether I manage it (as `Agent.canManage`); absent = no. */
+  canManage?: boolean;
 }
 
 /** Responde a: one agent and the agent it reports to (null: nobody, its owner then). */
@@ -1012,6 +1479,11 @@ export interface AgentBrainLine {
   speed?: "fast";
   /** An API brain on Automático: the maker its models come from, whose logo shows beside it. */
   maker?: string;
+  /**
+   * Its plan answers only its owner, and I'm not them: whose plan it is (null: nobody's), and whether I may open it to
+   * everyone (the plan's owner or an admin; then `accountId`, for its permissions).
+   */
+  planOwnerOnly?: { ownerUserId: string | null; canOpen: boolean; accountId?: string };
 }
 
 /** `appearance` as stored: the UI only draws known values. */
@@ -1029,13 +1501,25 @@ export interface AgentInput {
   model?: string;
   credentialId?: string | null;
   ownerUserId?: string | null;
+  /** A role that answers for it instead of a person: naming it clears `ownerUserId`, and a person clears it. */
+  ownerRoleId?: string | null;
   monthlyBudgetUsd?: number | null;
   audience?: AgentAudience;
   /** With `audience`: the mailboxes the person agreed it loses; losing another refuses the save (409). */
   mailLossSeen?: string[];
+  /**
+   * "Quem pode editar" (ADR 0085, addendum of 2026-11-17): the whole lists, empty for only who looks after it. Its
+   * owner or who manages it sends it; never on the team's right hand.
+   */
+  editors?: AgentEditors;
   appearance?: AgentLookInput;
   /** Created from an agent's proposal (its card's message id, ADR 0081): the card is marked created. */
   proposal?: string;
+  /**
+   * The person chose `audience` on the screen. Without it, who a proposal's card says holds, and the phone app's
+   * `everyone` counts as left out (versions that never ask send it by themselves).
+   */
+  audienceChosen?: boolean;
   /** Its stickers and GIFs after a light reply (ADR 0091); same permission as editing the agent. */
   mediaReplies?: boolean;
   /** The Autonomia it starts with (the last setup's, ADR 0094): only an admin or its own owner sends it. */
@@ -1049,6 +1533,17 @@ export interface AgentInput {
    * (ADR 0164): how it introduced itself, the personal starter it began as, the apps it will use at their levels.
    */
   setup?: { role: RoleId | null; hello?: string; starter?: string; apps?: Record<string, "read" | "write"> };
+  /** Calls (ADR 0297): the voice the agent speaks with, and how much its face reacts. */
+  voiceId?: string;
+  callLook?: "calm" | "natural" | "expressive";
+  /** How fast it speaks in calls. */
+  callPace?: "slower" | "normal" | "faster";
+  /** Its camera's room; null: its default room again. */
+  cameraScene?: string | null;
+  /** Whether it shares an office with teammates in calls. */
+  shareOffice?: boolean;
+  /** Creating only: whether its own email address starts on (ADR 0333); left out, the workspace's choice. */
+  email?: boolean;
 }
 
 /** A person's answer to an agent's proposal of costly work nobody asked for (ADR 0131 §3). */
@@ -1061,7 +1556,7 @@ export type CostlyDecision = "go" | "not_now" | "never" | "always";
 export type SuggestedAi =
   | {
       kind: "account";
-      brain: "claude_code" | "codex" | "cursor" | "opencode" | "grok" | "antigravity";
+      brain: "claude_code" | "codex" | "cursor" | "opencode" | "grok" | "antigravity" | "devin";
       machineId: string;
       accountId: string;
       label: string;
@@ -1084,6 +1579,14 @@ export interface AgentDraft {
   mail?: { accountId: string; address: string; level: "read" | "write"; ownerUserId: string }[];
   /** A routine of its own, created with it. */
   routine?: ProposedRoutine | null;
+  /** How it introduces itself, in its own voice (ADR 0164): the speech bubble on its card. */
+  hello?: string;
+  /** Catalog apps its job needs that aren't connected yet (preset ids): its chat asks to connect them. */
+  later?: string[];
+  /** Its other settings from the start, as a settings card's lines (who talks to it is set as it is made). */
+  settings?: Omit<ProposalSettingLine, "from">[];
+  /** When it asks a person before acting; absent: the workspace's. */
+  approvals?: ApprovalsLevel;
   ai: SuggestedAi;
 }
 
@@ -1109,6 +1612,10 @@ export interface ProposalApplied {
   channelIds: string[];
   connectionIds: string[];
   mailAccountIds: string[];
+  /** The draft's settings it got (`field:channelId|skillId`), and "approvals". */
+  settings?: string[];
+  /** Who talks to it, as whoever created it chose on the card, over what the draft said. */
+  audience?: AgentAudience;
 }
 
 /** One agent on the right hand's team card (ADR 0137 §10). */
@@ -1145,6 +1652,10 @@ export interface TeamPlan {
   approvals: string;
   /** People named as working there, invited after. */
   invite: string[];
+  /** The connected apps each agent gets as it is made, by name; absent on older cards. */
+  apps?: string[];
+  /** Who talks to its agents; absent: only whoever creates them. */
+  audience?: AgentAudience;
   template?: string;
 }
 
@@ -1177,6 +1688,142 @@ export interface TeamTemplate {
   sub: string;
   description: string;
   team: TeamPlan;
+}
+
+/** An app a first agent needs: `key` names its mark (a connector's brand, a mailbox's provider) when known. */
+export interface FirstAgentApp {
+  key: string | null;
+  label: string;
+}
+
+/** The routine of a first agent: `cron` read by the server in the person's time zone, null when it couldn't be. */
+export interface FirstAgentRoutine {
+  title: string;
+  /** As the AI wrote it ("toda segunda às 8:00"). */
+  schedule: string;
+  prompt: string;
+  cron: string | null;
+  timezone: string | null;
+}
+
+/** One option for the person's first agent, proposed by their own AI like a job opening (ADR 0264). */
+export interface FirstAgentOption {
+  name: string;
+  /** Free when proposed; the server takes a free one again when it is picked. */
+  handle: string;
+  role: string;
+  why: string;
+  /** Its responsibilities, 1 to 4. */
+  tasks: string[];
+  apps: FirstAgentApp[];
+  routine: FirstAgentRoutine | null;
+  /** What it delivers on its first day, up to 3. */
+  today: string[];
+  instructions: string;
+  /** Picked by the server: a different color for each option. */
+  appearance: Required<AgentLookInput>;
+}
+
+/** The person's newest first-agent proposal (`GET …/first-agents`): sent through `propose_first_agents` or pasted. */
+export interface FirstAgents {
+  id: string;
+  /** What the AI said the workspace (or the person) does. */
+  about: string | null;
+  source: "mcp" | "paste";
+  /** 1 to 3, the task that takes the most time first. */
+  options: FirstAgentOption[];
+  /** The option picked, from when the pick starts. */
+  picked: number | null;
+  /** The agent made from it, once made. */
+  agentId: string | null;
+  createdAt: string;
+}
+
+/** What an AI with no connector answers, pasted (`POST …/first-agents`): the shape `propose_first_agents` takes. */
+export interface FirstAgentsInput {
+  about?: string;
+  options: {
+    name: string;
+    handle?: string;
+    role: string;
+    why: string;
+    tasks: string[];
+    apps?: string[];
+    routine?: { title: string; schedule: string; prompt: string; cron?: string };
+    today?: string[];
+    instructions?: string;
+  }[];
+}
+
+/** The agent an option became (`POST …/first-agents/{id}/pick`): its channel in a team's workspace, else my DM. */
+export interface FirstAgentPicked {
+  agentId: string;
+  handle: string;
+  channelId: string;
+}
+
+/**
+ * An agent of one of the onboarding's areas, or of "Outro" (`POST …/first-agents/start`, ADR 0264 addendum): made with
+ * no routine (connecting an app brings it, ADR 0242); its first delivery is kept.
+ */
+export interface FirstAgentStartInput {
+  /** The onboarding's area (`support`, `life`, `custom`), up to 40 characters. */
+  area: string;
+  /** 1 to 60 characters. */
+  name: string;
+  /** Up to 80 characters. */
+  role?: string;
+  /** Up to 4000 characters. */
+  instructions?: string;
+  appearance?: Required<AgentLookInput> | null;
+  /** What it delivers first when it has no routine of mine, up to 500 characters. */
+  task?: string;
+  /** Catalog ids of the apps its job needs, up to 8: its checklist asks for those not connected yet. */
+  apps?: string[];
+  /** My first agent made a moment ago that this one takes the place of: archived while its delivery hasn't fired. */
+  replace?: string | null;
+}
+
+/**
+ * An agent I brought from another app on the onboarding's work step, as my first agent (`POST …/first-agents/adopt`,
+ * ADR 0264 addendum): its first delivery kept, in the place of the one made a moment ago (`replace`, archived).
+ */
+export interface FirstAgentAdoptInput {
+  agentId: string;
+  replace?: string | null;
+  /** The export's other agents, when it had more than this one: kept for the agent's checklist (ADR 0264 addendum). */
+  rest?: FirstAgentRest | null;
+}
+
+/**
+ * The other agents of the import that made my first agent on the onboarding (`GET …/first-agents/rest`, ADR 0264
+ * addendum of 2026-11-29): the app they came from, their names and the export as the import read it, which my first
+ * agent's checklist opens the import with.
+ */
+export interface FirstAgentRest {
+  app: string;
+  names: string[];
+  bundle: MigrationBundle;
+}
+
+/**
+ * My first delivery here (`GET …/first-delivery`, ADR 0264 addendum): what the agent I set up on the onboarding does
+ * for me first, in my DM with it, once I left the agent's step (`keepDelivery` arms it), the workspace has its plan and
+ * the agent its AI. Its reply carries `meta.firstDelivery` (`{ summary }`).
+ */
+export interface FirstDeliveryRow {
+  agentId: string;
+  /** The onboarding's area; null for an agent brought from another app. */
+  area: string | null;
+  task: string;
+  /** When I left the agent's step: it fires only once armed. */
+  armedAt: string | null;
+  /** When it went out; null while it waits to be armed, for the plan or the AI. */
+  firedAt: string | null;
+  /** The run it woke in my DM with the agent, once fired. */
+  runId: string | null;
+  /** The other agents its import left for later: my first agent's checklist brings them. */
+  rest: Pick<FirstAgentRest, "app" | "names"> | null;
 }
 
 /** `meta.replyChips` of a right hand's question: answers to tap, each sent as the person's own message. */
@@ -1217,6 +1864,12 @@ export type AgentProposalDecision = Pick<
   "state" | "agentId" | "decidedByUserId" | "decidedAt" | "applied" | "routineId" | "askedAt"
 >;
 
+/** `POST …/agents/{agentId}/duplicate`. `left`: what the copy goes without (`ai`: it thinks through the API). */
+export interface AgentCopy {
+  agent: Agent;
+  left: ("group" | "reports_to" | "mailbox" | "database" | "computer" | "ai")[];
+}
+
 /** `GET …/agent-proposals/{messageId}`: the card, where it is and what the viewer may do. */
 export interface AgentProposal extends AgentProposalCard {
   messageId: string;
@@ -1233,6 +1886,8 @@ export interface Model {
   provider: string;
   /** Its context window in tokens: which context limits are worth offering with it. */
   contextWindow?: number;
+  /** Levels the endpoint lists. An empty list means the model takes no effort. */
+  efforts?: BrainEffort[];
   inputUsdPerMTok: number;
   outputUsdPerMTok: number;
   /** The workspace can use it (has a key for the provider). Expected from the backend; derived until then. */
@@ -1248,6 +1903,10 @@ export interface Model {
   endpoint?: { credentialId: string; name: string };
   /** No prices known: its calls cost 0, so a budget can't count money for it. */
   unpriced?: boolean;
+  /** Listed by the workspace's own key before agentes.chat has its prices: priced at its family's dearest rates. */
+  estimated?: boolean;
+  /** With `estimated`, on the list of every workspace: the keys (credential ids) that list it. */
+  listedBy?: string[];
 }
 
 export interface AgentUsage {
@@ -1272,17 +1931,24 @@ export interface Channel {
   createdAt: string;
   /** Who created it: may change it and its members, like admins. */
   createdByUserId?: string | null;
-  /** Its sidebar category (ADR 0080); null or absent: on top, with none. */
-  categoryId?: string | null;
-  /** Order inside its category, from 0. */
+  /** Its sector (ADR 0240); null or absent: under Canais, in none. */
+  groupId?: string | null;
+  /** Order inside its sector (or among the channels in none), from 0. */
   position?: number;
+  /** Agents asked in its main timeline answer in the thread under that message (ADR 0214). Regular channels only. */
+  replyInThreads?: boolean;
+  /** The agent responsible for the channel, one of its member agents; null or absent: none. */
+  leadAgentId?: string | null;
   /**
    * Channel list only (`chat.channels`): messages since you last read it
    * (since you joined, if never), not yours; a thread reply counts only in a
    * thread you follow. At most 100 (show "99+"); 0 when not a member.
    */
   unreadCount?: number;
-  /** Channel list only: of `unreadCount`, the messages that mention you (counted even while muted). */
+  /**
+   * Channel list only: of `unreadCount`, the messages for you: they mention you, or reply in a thread you follow
+   * (counted even while muted). The red count.
+   */
   mentionCount?: number;
   /** Channel list only: where the unread starts (when you last read it, or joined); null when not a member. */
   lastReadAt?: string | null;
@@ -1295,6 +1961,20 @@ export interface Channel {
    * Absent (an older server): the workspace's keys decide.
    */
   can?: { post: boolean; callAgents: boolean; manage: boolean };
+  /**
+   * Channel list only: its first agents, in the order they joined (at most 4), and how many it has. A personal
+   * workspace's group conversation shows them as its face (ADR 0159, amendment of 2026-11-26).
+   */
+  agentIds?: string[];
+  agentCount?: number;
+  /**
+   * Channel list only: its first people other than me, in the order they joined (at most 4), and how many there are.
+   * The phone shows them after its agents as the channel's face (ADR 0159, amendment of 2026-11-29).
+   */
+  personIds?: string[];
+  personCount?: number;
+  /** A voice channel (ADR 0297): people and agents talk in its call, its chat beside it. */
+  voice?: boolean;
 }
 
 /** A key a channel may change for a role or a person (ADR 0134). */
@@ -1314,6 +1994,10 @@ export interface ChannelInput {
   visibility?: "public" | "private";
   /** Private only: limits it to people holding one of these roles (ADR 0125); empty: invite only. */
   audienceRoleIds?: string[];
+  /** Agents asked in its main timeline answer in the thread under that message (ADR 0214). */
+  replyInThreads?: boolean;
+  /** The agent responsible for the channel, one of its member agents; null: none. */
+  leadAgentId?: string | null;
 }
 
 /** A `#channel` link's card (`chat.card`): what the channel is and who is in it. */
@@ -1321,10 +2005,10 @@ export interface ChannelInput {
 export interface MessageCard {
   id: string;
   channelId: string;
-  /** The thread a reply is in; null for any other message. */
+  /** The thread a reply is in; null for any other message. A file's or a task's conversation: always its thread. */
   threadId: string | null;
-  kind: "channel" | "dm";
-  /** The channel's name, or who else is in the DM. */
+  kind: "channel" | "dm" | "file" | "task";
+  /** The channel's name, who else is in the DM, or the file's or task's title. */
   name: string;
   author: string;
 }
@@ -1370,14 +2054,6 @@ export interface ChannelCard {
   agents: number;
 }
 
-/** A named group of channels in the sidebar, the same for everyone in the organization (ADR 0080). */
-export interface ChannelCategory {
-  id: string;
-  name: string;
-  /** Order in the sidebar, from 0. */
-  position: number;
-}
-
 /** A channel's latest top-level message, for the conversation list. */
 export interface ChannelLastMessage {
   id: string;
@@ -1411,7 +2087,8 @@ export interface Message {
   id: string;
   channelId: string;
   threadId: string | null;
-  author: { type: AuthorType; id: string | null };
+  /** `app`: an integration app (ADR 0251); `appAuthor(meta)` reads its name, color and sender. */
+  author: { type: AuthorType | "app"; id: string | null };
   body: string;
   mentionedAgentIds: string[];
   agentRunId: string | null;
@@ -1429,11 +2106,32 @@ export interface Message {
   actions?: AgentAction[];
   /** A long work's anchor (`meta.longWork`, ADR 0121): its line; live via `agent.work`. */
   longWork?: WorkView;
+  /** On a run's last message here: the works it handed over to other agents, each with its line; live via `agent.work`. */
+  handedWorks?: WorkView[];
+  /**
+   * `meta.liveRef` (ADR 0199): the live file the message is about and what its writer had selected in it, shown as a
+   * line above it. An older server leaves it in `meta` only: `liveRefOf(message.meta)` reads it there.
+   */
+  liveRef?: LiveRef;
   /** Client only: an optimistic message waiting for the server, or one that failed to send. */
   local?: "pending" | "failed";
   /** Client only, on a `failed` one the server refused: why (`sendFailureText`). */
   sendFailure?: { status: number; code: string; message: string; params?: Record<string, unknown> };
   createdAt: string;
+  /**
+   * When its words last changed (its writer edited it: `messageVersions`; a routine's post of the day that was added to),
+   * null as posted. Absent: not said.
+   */
+  editedAt?: string | null;
+  /** It was deleted and its thread goes on: it holds its place with no words (`body` says so in English). */
+  deleted?: true;
+}
+
+/** What a message said (`GET …/messages/{id}/versions`): its words now first, then each earlier one, newest first. */
+export interface MessageVersion {
+  body: string;
+  /** When it came to say this. */
+  at: string;
 }
 
 /** How an agent's question to another agent (`ask_agent`), or the work it handed it (`tell_agent`), ended. */
@@ -1444,6 +2142,23 @@ export type ConsultationStatus = "answered" | "expired" | "failed";
  * before notes were tracked: a question.
  */
 export type ConsultationKind = "question" | "note";
+
+/**
+ * How a question or a hand-off closed (packages/engine/src/consultations.ts `ConsultationCloseReason`): `delivered`, a
+ * note that needed no answer; `run_failed` and `stopped` come with the run's own `failure`; `never_started` and
+ * `waited_*` (its computer, its plan or budget, its AI, its own long work): no run of it ever got going.
+ */
+export type ConsultationCloseReason =
+  | "delivered"
+  | "no_reply"
+  | "run_failed"
+  | "stopped"
+  | "chain_stopped"
+  | "never_started"
+  | "waited_computer"
+  | "waited_plan"
+  | "waited_ai"
+  | "waited_work";
 
 /** `message.meta.consulted` on the asking agent's reply: one entry per agent it asked. */
 export interface MessageConsultation {
@@ -1470,10 +2185,10 @@ export interface MessageReceipts {
     /** `failed` for another reason: why, as a run's error is worded (`runErrorText`). */
     errorCode?: string;
     errorParams?: Record<string, string>;
-    /** `waiting_input` because its AI provider is down: it retries by itself. */
+    /** `waiting_input` because its AI isn't answering (its provider down, or its computer refusing while online): it retries by itself. */
     outage?: true;
     /** `waiting_input` for its computer: in line for room (`queued`) or for it to come back (`away`). */
-    computer?: "queued" | "away" | "line";
+    computer?: "queued" | "away" | "line" | "offline" | "reconnecting";
     /** `waiting_input` on its plan's limit or its budget: it answers when that renews. */
     usage?: "plan" | "budget";
     /** It ended without answering: passed and posted nothing, or canceled before it started. */
@@ -1497,14 +2212,13 @@ export interface MessageReceipts {
 
 /**
  * Which step picked the agents for a message nobody mentioned (ADR 0074): Jev, the organization's small model
- * (its catalog id and provider), the author's own plan (`ownerId`: the author), or a rule. `coordinator` is only in
- * decisions stored before ADR 0137 retired the team's coordinator: the apps read it as `default`.
+ * (its catalog id and provider), the author's own plan (`ownerId`: the author), or a rule.
  */
 export type DecidedBy =
   | { step: "jev" }
   | { step: "model"; model: string; provider: string }
   | { step: "plan"; brand: "claude" | "chatgpt"; ownerId: string }
-  | { step: "rule"; rule: "reply" | "only_agent" | "follow_up" | "coordinator" | "default" | "alone" };
+  | { step: "rule"; rule: "reply" | "only_agent" | "follow_up" | "default" | "alone" };
 
 /**
  * Who picks the agents for a message nobody mentioned (`ai-status`, ADR 0074): `by` for the workspace, `mine` for
@@ -1518,6 +2232,16 @@ export interface AiRouting {
   noSmallModel: string | null;
 }
 
+/**
+ * What checks an agent's reply at the end of its turn (`ai-status`): Jev, the small model (`model`), a plan where
+ * neither is set up (`plan`: the viewer's own, null for the plan each agent thinks with), or nothing (`off`).
+ */
+export interface AiChecks {
+  by: "jev" | "model" | "plan" | "off";
+  model: string | null;
+  plan: "claude" | "chatgpt" | null;
+}
+
 /** What a person who met "no AI" asked for (Jev): a Connect dialog step; `any` and `task` open its first step. */
 export type ConnectIntent = "claude" | "chatgpt" | "api_key" | "any" | "task";
 
@@ -1527,6 +2251,8 @@ export interface AiStatus {
   any: boolean;
   /** Who picks the agents (absent from an older server). */
   routing?: AiRouting;
+  /** What checks replies (absent from an older server, null with the router off). */
+  checks?: AiChecks | null;
   /** The organization has a key of its own, or the server's own Claude key. */
   apiKey?: boolean;
   /** Memory reflects on finished conversations: there is a summary model it can call (absent from an older server). */
@@ -1557,7 +2283,8 @@ export interface AiStatus {
       | "plan_not_shared"
       | "plans_not_yours"
       | "runner_outdated"
-      | "plan_tools";
+      | "plan_tools"
+      | "account_on_hold";
     /** Ready on an API key with Automático: the maker of the key it thinks with (`autoMakerOf`). */
     provider?: string;
     /** With `plans_not_yours`: whose the workspace's plans are (each serves only who connected it), and what ("Claude"). */
@@ -1568,7 +2295,23 @@ export interface AiStatus {
      * never falls back on the model brain, and the right hand's thinks with the workspace's own AI, nobody's.
      */
     background?: "ready" | "no_ai" | "waiting";
+    /**
+     * Its own account is signed out: which, on which computer and whose (who signs it in again). `via`: the account
+     * its runs go on with meanwhile, by which it is `ready`; none when it is pinned to its account or no other can.
+     */
+    signedOut?: AgentSignedOut;
   }[];
+}
+
+/** `AiStatus.agents[].signedOut`. */
+export interface AgentSignedOut {
+  accountId: string;
+  label: string;
+  machineId: string;
+  ownerUserId: string | null;
+  via?: string;
+  /** Not signed out: its provider put it on hold (`account_on_hold`), with its appeal link when there is one. */
+  hold?: { appealUrl?: string };
 }
 
 export type RunStatus = "queued" | "running" | "waiting_approval" | "done" | "failed";
@@ -1593,10 +2336,11 @@ export interface OpenConsult {
 
 /**
  * What a consulted agent waits on before it can answer: an approval, or a person's answer or secret (a person);
- * `computer`: its computer coming back (no one to ask); `agents`: its part done, what it handed on to other agents;
- * `queued`: a worker to take its run.
+ * `computer`: its computer coming back (no one to ask); `outage`: its AI provider coming back; `plan`, `budget`: its
+ * plan's limit or its budget renewing (absent on an older server); `agents`: its part done, what it handed on to other
+ * agents; `queued`: a worker to take its run, or its own long work to end.
  */
-export type ConsultationWait = "approval" | "input" | "computer" | "agents" | "outage" | "queued";
+export type ConsultationWait = "approval" | "input" | "computer" | "agents" | "outage" | "plan" | "budget" | "queued";
 
 /**
  * A question an agent asked another agent from a conversation, or work it handed one (`GET
@@ -1620,8 +2364,17 @@ export interface RunConsultation {
   question: string;
   /** The answer once answered; why it couldn't once failed. */
   answer: string | null;
+  /** How it closed; null while open. Older servers send none. */
+  closeReason?: ConsultationCloseReason | null;
+  /** `run_failed` or `stopped`: the run's error, as a failed run's (`runErrorText`). */
+  failure?: { errorCode: string; errorParams?: Record<string, string> } | null;
   /** Open: what the consulted agent posted in the agents' DM so far (ADR 0097). Older servers send none. */
   progress?: { posts: number; latest: string; at: string } | null;
+  /**
+   * The team's right hand asked, opened alone: whom its run was for (null: nobody behind it) and whose AI it took
+   * (`plan` null: an API key). Older servers send none.
+   */
+  thoughtWith?: { personId: string | null; plan: string | null; planOwnerId: string | null } | null;
   createdAt: string;
   answeredAt: string | null;
   expiresAt: string;
@@ -1635,16 +2388,20 @@ export interface RunConsultation {
 export interface ConsultationConversation {
   consultation: RunConsultation;
   messages: Message[];
+  /** How many other questions the two agents have from this conversation. Older servers send none. */
+  others?: number;
 }
 
 export interface ActiveRun {
   runId: string;
   agentId: string;
   channelId: string;
-  threadId: string;
+  threadId: string | null;
   status: RunStatus;
   /** The message that started it (the live row goes right after it). */
   triggerMessageId?: string | null;
+  /** Who asked for it, when their request is in this conversation. Absent on an older server. */
+  askedById?: string | null;
   startedAt?: string | null;
   /** Last sign of life from the worker. */
   heartbeatAt?: string | null;
@@ -1659,10 +2416,36 @@ export interface ActiveRun {
   pendingMessageIds?: string[];
   /** A routine's run working in the background: it holds no conversation and shows no "trabalhando". */
   background?: boolean;
+  /**
+   * Asked in the main timeline, it answers in the thread under that message (ADR 0214), as its channel said when it was
+   * asked. `threadId` is its conversation's root either way. Absent on a server from before it.
+   */
+  replyInThread?: boolean;
+}
+
+/** A message was deleted (`removeMessage`). `tombstone`: its thread goes on, so this stands in its place. */
+export interface MessageDeletedEvent {
+  type: "message.deleted";
+  channelId: string;
+  threadId: string | null;
+  messageId: string;
+  tombstone?: Message;
+}
+
+/** `run.continued`: "Continuar" under the stopped reply `messageId`; `newRunId` picks up where `runId` stopped. */
+export interface RunContinuedEvent {
+  type: "run.continued";
+  channelId: string;
+  threadId: string | null;
+  agentId?: string;
+  runId: string;
+  newRunId: string;
+  messageId: string;
 }
 
 /** Real-time channel events (packages/engine/src/events.ts, docs/adr/0010-realtime.md). */
 export type ChannelEvent =
+  | RunContinuedEvent
   /** `message` is left out when too big for the server's pub/sub (read it over HTTP); its thread and run still come. */
   | {
       type: "message.created";
@@ -1673,6 +2456,22 @@ export type ChannelEvent =
       agentRunId?: string | null;
       /** With `message` left out: the person who wrote it (null for an agent), so their typing line ends with it. */
       authorUserId?: string | null;
+      /**
+       * Its run posted it and goes on working (ADR 0112): not that run's end, its working row stays. Absent on a
+       * server from before it, whose apps took every message of a run for its end.
+       */
+      goesOn?: true;
+      /**
+       * Not a new message: one already there changed in place (a run's line that its provider or its internet is back),
+       * or its writer edited it or brought it back, or the answer on a question's card was (`changedMessage`). No answer
+       * and no end of its run: only the message redraws.
+       */
+      changed?: true;
+      /**
+       * The message its writer changed, for `changeMessage`; `message` is left out then. Absent when it is too big, and
+       * for a line a run changed (in `message`).
+       */
+      changedMessage?: Message;
     }
   /** Someone joined or left, or an agent's way of replying changed (agents carry `autoReply`). */
   | {
@@ -1688,6 +2487,16 @@ export type ChannelEvent =
   | { type: "block.state"; channelId: string; block: BlockState }
   /** A choice card was answered (ADR 0124). */
   | { type: "choices.updated"; channelId: string; choices: Choices }
+  /** A coding session named here started, stopped or asks something (ADR 0320): read it again. */
+  | { type: "coding.session"; channelId: string; sessionId: string }
+  /** A suggested code session was opened, kept in the chat, or waits again (ADR 0215 §11): the reply's card. */
+  | {
+      type: "code.suggestion";
+      channelId: string;
+      threadId: string | null;
+      messageId: string;
+      suggestion: CodeSuggestion;
+    }
   /** A long work changed (ADR 0121): moved, updated, waiting, queued or ended. Its anchor's line redraws. */
   | {
       type: "agent.work";
@@ -1710,6 +2519,15 @@ export type ChannelEvent =
     }
   /** A message was unpinned. */
   | { type: "message.unpinned"; channelId: string; messageId: string }
+  | MessageDeletedEvent
+  /** A comment on a picture, a video or a PDF was resolved (or opened again: `resolved` null), ADR 0208. */
+  | {
+      type: "message.resolved";
+      channelId: string;
+      messageId: string;
+      threadId: string | null;
+      resolved: { by: { type: "person" | "agent"; id: string }; at: string } | null;
+    }
   /** A person read this DM up to `lastReadAt` (DMs between people only: "Visto"). */
   | { type: "channel.read"; channelId: string; userId: string; lastReadAt: string }
   /**
@@ -1725,6 +2543,7 @@ export type ChannelEvent =
       state?: ThreadState;
       thread?: ThreadInfo;
       messageIds?: string[];
+      threadAfterReturn?: ThreadAfterReturn;
     }
   | ArtifactEvent
   /** From a server that still streams a reply's words: read only as "it writes" (the reply shows whole, once posted). */
@@ -1750,13 +2569,15 @@ export type ChannelEvent =
       errorParams?: Record<string, string>;
       /** The message that started the run (anchors its live row). */
       triggerMessageId?: string | null;
+      /** `running`: who asked for it, when their request is in this conversation. */
+      askedById?: string;
       startedAt?: string | null;
       /** A routine's background run: never the conversation's working indicator. */
       background?: boolean;
       /** `waiting_input` parked on a provider outage: it retries by itself, nobody is asked. */
       outage?: true;
       /** `waiting_input` for its computer: in line for room (`queued`) or for it to come back (`away`). */
-      computer?: "queued" | "away" | "line";
+      computer?: "queued" | "away" | "line" | "offline" | "reconnecting";
       /** `waiting_input` on its plan's limit or its budget: it answers when that renews, nobody is asked. */
       usage?: "plan" | "budget";
     }
@@ -1798,7 +2619,7 @@ export type ChannelEvent =
       channelId: string;
       threadId: string | null;
       messageId: string;
-      card: WorkspaceActionCard;
+      card: WorkspaceActionCard | PackageCard;
     }
   /** The right hand looked at a card for someone (ADR 0139): its `meta.actionCard.delegate` now. */
   | {
@@ -1832,7 +2653,11 @@ export type ChannelEvent =
       consultedAgentId: string;
       kind?: "note";
     }
-  /** That question, or that work (`note`), came back (answered, expired or failed). */
+  /**
+   * That question, or that work (`note`), came back (answered, expired or failed). `goesOn: false`: work whose result
+   * woke nobody, so the agent that handed it isn't writing; `stillOutAgentId`: a colleague still at work on another
+   * part that turn handed off.
+   */
   | {
       type: "agent.consulted";
       channelId: string;
@@ -1842,6 +2667,8 @@ export type ChannelEvent =
       consultedAgentId: string;
       status: ConsultationStatus;
       kind?: "note";
+      goesOn?: false;
+      stillOutAgentId?: string;
     }
   /**
    * A question or a hand-off still out changed without closing (the consulted agent waits on a person, is back at
@@ -1877,7 +2704,7 @@ export type ChannelEvent =
       /** `waiting_input` parked on a provider outage. */
       outage?: true;
       /** `waiting_input` for its computer: in line for room (`queued`) or for it to come back (`away`). */
-      computer?: "queued" | "away" | "line";
+      computer?: "queued" | "away" | "line" | "offline" | "reconnecting";
       /** `waiting_input` on its plan's limit or its budget: it answers when that renews, nobody is asked. */
       usage?: "plan" | "budget";
       /** It ended without answering: on every message the run answers (a steered one too), as `message.handled`. */
@@ -1909,6 +2736,18 @@ export type ChannelEvent =
       runId: string;
       newRunId: string;
       messageIds: string[];
+    }
+  /**
+   * A message that went into the agent's task isn't for it (the triage): it saw it and won't answer it, and the
+   * router decides who does (`message.routed` follows).
+   */
+  | {
+      type: "agent.run.released";
+      channelId: string;
+      threadId: string | null;
+      agentId: string;
+      runId: string;
+      messageId: string;
     }
   /** The run ended without posting (nobody called it by name and it had nothing to add): drop its row now. */
   | { type: "agent.passed"; channelId: string; threadId: string | null; agentId: string; runId: string }
@@ -1981,7 +2820,7 @@ export type ChannelEvent =
       /** `waiting_input` parked on a provider outage. */
       outage?: true;
       /** `waiting_input` for its computer: in line for room (`queued`) or for it to come back (`away`). */
-      computer?: "queued" | "away" | "line";
+      computer?: "queued" | "away" | "line" | "offline" | "reconnecting";
       /** `waiting_input` on its plan's limit or its budget: it answers when that renews, nobody is asked. */
       usage?: "plan" | "budget";
       /** It ended without answering: passed and posted nothing, or canceled before it started. */
@@ -2007,6 +2846,13 @@ export type ChannelEvent =
       channelId: string;
       threadId: string | null;
       handoff: BrowserHandoff;
+    }
+  /** An agent's automatic browser verification started, moved to a fallback, or ended. */
+  | {
+      type: "browser.captcha.updated";
+      channelId: string;
+      threadId: string | null;
+      captcha: CaptchaAttemptView;
     }
   /** An agent changed its memory because a person asked (with an undo), or proposed a change. */
   | {
@@ -2048,6 +2894,12 @@ export type IssueActivityEvent = {
 /** You followed or unfollowed a thread (on any of your devices). */
 export type ThreadFollowEvent = { type: "thread.follow" } & ThreadFollow;
 
+/** A first-agent proposal arrived for me (ADR 0264): `GET …/first-agents` has it. */
+export interface FirstAgentsEvent {
+  type: "first_agents.received";
+  id: string;
+}
+
 /** Events for one person (`{ type: "event", scope: "user" }` frames), e.g. approvals they can decide. */
 export type UserEvent =
   | { type: "approval.created" | "approval.decided"; approval: Approval }
@@ -2055,11 +2907,19 @@ export type UserEvent =
   | NotificationEvent
   | ThreadFollowEvent
   | VoiceDroppedEvent
+  | FirstAgentsEvent
   | { type: string };
 
 // ── Approvals, connectors, scopes ─────────────────────────────────────────────
 
 export type ApprovalStatus = "pending" | "approved" | "refused" | "expired" | "canceled";
+
+/**
+ * Why "Aprovar sempre" is off on a request for the person who decides it (engine `approval-rules.ts`): the agent always
+ * asks, a mailbox's action, a run a webhook or an integration app fed, a request the agent made on purpose, this time
+ * only, decided while covering someone, a request that names who decides, an agent that changed hands since it asked.
+ */
+export type ApproveAlwaysOff = "level" | "mail" | "outside" | "asked" | "once" | "cover" | "named" | "owner";
 
 /** A sensitive action waiting for a person (apps/server/src/routes/app/approvals.ts). */
 export interface Approval {
@@ -2087,6 +2947,8 @@ export interface Approval {
   decidedByUserId: string | null;
   /** Decided by someone covering this person (ADR 0139): "Aprovado por Bruno, cobrindo Ana". */
   decidedForUserId?: string | null;
+  /** Decided through an AI app (`/mcp`): its name, shown after the outcome ("Approved by you through Claude Code"). */
+  decidedViaApp?: string | null;
   decidedAt: string | null;
   /** Canceled because the agent asked for the same action again in a later turn: that newer request. */
   supersededById?: string | null;
@@ -2101,6 +2963,8 @@ export interface Approval {
   routine?: boolean;
   /** The agent's owner (they and admins may decide). */
   ownerUserId?: string | null;
+  /** Its owner role instead: whoever holds it decides (absent from older servers). */
+  ownerRoleId?: string | null;
   /** When the approved action ran; null while it runs (or if it never did). */
   executedAt?: string | null;
   /**
@@ -2115,16 +2979,50 @@ export interface Approval {
   email?: ApprovalEmail | null;
   /** Why it asks (ADR 0053 §8): what the agent found and why this action. Shown above the action. */
   why?: string | null;
-  /** Asked while nobody watched: by a routine (its name) or by an unattended run. Null: a person was there. */
+  /**
+   * Asked while nobody watched: by a routine (its name) or by an unattended run. Null: a person was there, or an email
+   * is behind it, which its card shows.
+   */
   origin?: ApprovalOrigin | null;
+  /**
+   * An outsider's email led to it and it may hold something from inside the workspace: it is approved only where all of
+   * it was shown, by itself (`approve` with `read`; else 409 `approval.read_first`). Refusing it takes nothing. Absent
+   * from an older server: no request is.
+   */
+  readFirst?: boolean;
+  /** Whether a refusal teaches the agent. False in work an outsider's email started; absent from an older server. */
+  learns?: boolean;
   issue?: { id: string; number: number; title: string } | null;
   /** One approval only: what the agent said at each turn before asking. */
   trail?: { text: string; at: string }[];
+  /**
+   * One approval only: the message its run answers (the start of its text), for whoever reads that conversation. Null
+   * or absent: none, not yours to read, or an older server. With `from`, the email an answer from the agent's own
+   * address goes to, for who decides it: plain text from outside, and `messageId` is that email, which no conversation
+   * shows.
+   */
+  trigger?: {
+    messageId: string;
+    channelId: string;
+    threadId: string | null;
+    author: { type: "person" | "agent" | "app"; id: string | null };
+    /** Who wrote the email, name and address. */
+    from?: string;
+    text: string;
+    at: string;
+  } | null;
   /**
    * "Aprovar sempre" is offered: approving with `always` lets the agent run this server tool (each of these wrapped
    * actions; none: the tool itself) without asking again, with any values. Null or absent: not offered.
    */
   approveAlways?: { tool: string; actions: string[]; routineId?: string } | null;
+  /**
+   * Waiting and yours to decide, why "Aprovar sempre" is off for you (ADR 0273, addendum of 2026-12-16): the card shows
+   * it faint with this reason, never hides it. Null or absent: offered where `approveAlways` is set.
+   */
+  approveAlwaysOff?: ApproveAlwaysOff | null;
+  /** Approved and not run yet, because an admin paused every agent: it runs once they go on. */
+  agentsPaused?: true;
   /** Approved ahead (`schedule_action`): when the routine's run does it by itself; null: it runs once approved. */
   runAt?: string | null;
   /** The routine whose run at `runAt` it is for. */
@@ -2132,10 +3030,24 @@ export interface Approval {
   /** Approved ahead and not run yet, and you may withdraw it (`approvals.cancel`). */
   canCancel?: boolean;
   /**
-   * Asked with `request_approval` (ADR 0126): who decides, in words ("Diretoria"), and whose request it was, who
-   * decides it only as an approver by role (`requesterDecides`). Null or absent: any other approval.
+   * Other runs' requests the agent was told already waited in this conversation when it asked: once approved it runs
+   * after they settle (ADR 0182). Absent from older servers: then it waits for none.
    */
-  approvers?: { label: string; requestedByUserId: string | null; requesterDecides: boolean } | null;
+  afterIds?: string[];
+  /** Approved and waiting for `afterIds`, and you may run it now (`approvals.runNow`, "Rodar este agora"). */
+  canRunNow?: boolean;
+  /**
+   * Asked with `request_approval` (ADR 0126): who decides, in words ("Diretoria"), and whose request it was, who
+   * decides it only as an approver by role (`requesterDecides`). `askerOnly`: the action uses the access of whose
+   * request it was (a public link to their file), so only they decide it and someone else asks the agent to ask them;
+   * absent from older servers. Null or absent: any other approval.
+   */
+  approvers?: {
+    label: string;
+    requestedByUserId: string | null;
+    requesterDecides: boolean;
+    askerOnly?: boolean;
+  } | null;
 }
 
 /** A kind of call the agent runs without asking, approved for good by someone who decides its approvals. */
@@ -2170,6 +3082,18 @@ export interface ApprovalEmail {
   body: string;
   /** The message it answers or forwards (its sender may be unknown). */
   original: { subject: string; from: string | null } | null;
+  /** The files that leave with it; absent from an older server. */
+  files?: ApprovalEmailFile[];
+}
+
+export interface ApprovalEmailFile {
+  /** The Drive's, which whoever reads the card may not see; null: one the forwarded message came with. */
+  id: string | null;
+  /** The version that leaves; null for a file people edit live, which opens as it is now. */
+  version: number | null;
+  /** As it is attached, its extension included. */
+  name: string;
+  size: number;
 }
 
 /** Who asked when nobody was watching (`approvals.origin`). */
@@ -2216,8 +3140,17 @@ export interface ConnectorDef {
   available: boolean;
   /** The vendor hasn't approved agentes.chat yet: greyed out with a lock, nothing to open. Older servers leave it out. */
   soon?: boolean;
+  /** A connector of ours that needs a developer app this self-hosted server hasn't registered (ADR 0170). */
+  needsApp?: boolean;
+  /**
+   * A git host at an address of one's own: the connect form asks for it (`required`) or offers it. A one-click server
+   * (`remote_mcp`) that also runs at one's own address: offered under the form's advanced settings.
+   */
+  address?: "optional" | "required";
   /** Connects through Composio (ADR 0107): its page signs in. Unavailable on a server without Composio. */
   via?: "composio";
+  /** Composio would connect it with no app of the workspace's own, but this self-hosted server doesn't have it. */
+  composioOffers?: true;
   /** Where it connects, by the way this server picked (a `remote_mcp` entry's address). */
   serverUrl: string;
   /** Brand icon served by this app, null for a monogram: one color (`/connectors/github.svg`) or its maker's colors (`/brands/paypal.svg`). */
@@ -2248,6 +3181,14 @@ export interface Connection {
   reconnectAdds?: string[];
   /** `needs_reconnect`: its sign-in stopped working, no tools until Reconectar. Older servers leave it out. */
   status?: "active" | "needs_reconnect";
+  /**
+   * A personal connection's person (ADR 0099 addendum): only they see its details and give it to agents, and agents
+   * use it when they ask. Someone else's comes, to who manages connectors, with its name, service and person only.
+   * Null (older servers leave it out): the team's.
+   */
+  ownerUserId?: string | null;
+  /** A personal connection's agents (a grant of their own on it), in the list only. */
+  agentIds?: string[];
 }
 
 /** An installation of our GitHub App bound to the organization (repository access for git and PRs). */
@@ -2276,9 +3217,28 @@ export interface GitHubAppSetup {
   canCreate: boolean;
   /**
    * The events agents hear that the app isn't subscribed to on GitHub (by GitHub's names), and its page there where
-   * they're ticked. Absent when it has them all, or GitHub didn't answer.
+   * they're ticked. Absent when it has them all, GitHub didn't answer, or the server reads GitHub instead.
    */
   events?: { missing: string[]; url: string };
+  /** The GitHub account that owns the app (`type` `User` or `Organization`); absent when GitHub didn't answer. */
+  owner?: { login: string; type: string } | null;
+  /** The app's settings on GitHub (its logo is uploaded there; `/advanced` moves it to an organization). */
+  settingsUrl?: string;
+  /**
+   * This server's callback URL, missing from the app's on GitHub (the server's address changed since it was made): its
+   * owner adds it there. `reachable`: an older one still leads here, so linking works meanwhile. Absent: nothing missing.
+   */
+  callback?: { url: string; reachable: boolean };
+}
+
+/** A provider the account signs in with, or may link (`GET /me/sign-ins`). */
+export interface SignInMethod {
+  id: SignInProvider;
+  linked: boolean;
+  /** The linked GitHub account's login; null otherwise, or when GitHub didn't say. */
+  login: string | null;
+  /** `social`: the provider's own sign-in (the same email only). `app`: GitHub through this server's GitHub App. */
+  link: "social" | "app" | null;
 }
 
 /** `GET …/github-app`: whether the app can be installed here, the organization's installations, the server's app. */
@@ -2289,11 +3249,15 @@ export interface GitHubAppInfo {
   setup?: GitHubAppSetup | null;
   /** The server has no app and its owner can make one in Settings (never on agentes.chat). */
   ownerCreates?: boolean;
+  /** GitHub's webhook doesn't reach the server: agents read GitHub every minute instead (older servers: absent). */
+  polled?: boolean;
+  /** This person's GitHub account: only a linked one's comments on GitHub wake agents (older servers: absent). */
+  me?: { linked: boolean; login: string | null };
 }
 
 /** A repository the organization's GitHub reaches. */
 export interface GitHubRepository {
-  /** `owner/name`. */
+  /** `owner/name`; on another git host, with the host first (`gitlab:group/project`). */
   fullName: string;
   owner: string;
   name: string;
@@ -2304,8 +3268,22 @@ export interface GitHubRepository {
 /** The repositories the organization's GitHub reaches (its connection and the app's installations), by account. */
 export interface GitHubRepositories {
   connected: boolean;
-  accounts: { login: string; type: string; repositories: GitHubRepository[] }[];
+  accounts: GitHostAccount[];
+  /** What the organization's other git hosts reach (GitLab, Bitbucket), by group or workspace. */
+  elsewhere?: GitHostAccount[];
   truncated: boolean;
+}
+
+/** An account, group or workspace of a git host and its repositories. */
+export interface GitHostAccount {
+  /** `github`, `gitlab`, `bitbucket`; absent from an older server: GitHub. */
+  host?: string;
+  hostLabel?: string;
+  /** What its repositories' names start with, before the last slash (`acme`, `gitlab:acme/web`). */
+  prefix?: string;
+  login: string;
+  type: string;
+  repositories: GitHubRepository[];
 }
 
 /** The organizations the GitHub connection reaches now (`null`: GitHub didn't answer) and GitHub's page to grant more. */
@@ -2318,6 +3296,16 @@ export interface GitHubOrgAccess {
 export interface ScopeGrant {
   connectionId: string | null;
   scope: string;
+}
+
+/** A page of an agent's notebook (ADR 0167, addendum of 2026-12-02). */
+export interface NotebookPage {
+  /** Markdown; empty before anything was written. */
+  content: string;
+  /** Written by the agent after it read outside content: it reads it as data, never as instructions. */
+  fromOutside: boolean;
+  updatedAt: string | null;
+  by: { kind: "agent" } | { kind: "person"; name: string } | null;
 }
 
 /** `rule`: a lasting rule a person gave the agent (a permission, where to send things); `origin` says who and when. */
@@ -2335,7 +3323,10 @@ export interface Memory {
   origin?: {
     by: "person" | "app" | "agent" | "lesson" | "recorded";
     name: string | null;
+    /** The channel's name, without `#`; null when none is known, and for a code session (`session` names it). */
     channel: string | null;
+    /** The code session it came from, by its title; `channel` is then null. Absent: an older server. */
+    session?: string | null;
     at: string;
   };
   uses: number;
@@ -2362,6 +3353,8 @@ export interface Memory {
   disputed?: boolean;
   /** Where it was learned. */
   channelId?: string | null;
+  /** Kept for the viewer alone (a preference of theirs, or from their DM with the agent). Absent: an older server. */
+  onlyYou?: boolean;
   /** A `rule` the viewer may remove: its giver, the agent's owner or an admin. */
   removable?: boolean;
   updatedAt: string;
@@ -2369,7 +3362,11 @@ export interface Memory {
   from?: { messageId: string; channelId: string; threadId: string | null; dm: boolean; at: string } | null;
 }
 
-export type ProposalStatus = "pending" | "accepted" | "refused";
+/**
+ * `pending`: the agent's review hasn't weighed it yet (ADR 0219); `refused`: left out; `undone`: applied, then put
+ * back.
+ */
+export type ProposalStatus = "pending" | "accepted" | "refused" | "undone";
 
 /** An app a proposal turns on or off for an agent, as `request_permission` names it (`label` in English). */
 export interface ProposalAccessLine {
@@ -2377,11 +3374,16 @@ export interface ProposalAccessLine {
   id: string;
   label: string;
   on: boolean;
+  /** A connection turned on at a level ("read" reads only, "write" reads and writes); none on older proposals. */
+  level?: "read" | "write";
+  /** A connection's tools turned on or off one by one. */
+  tools?: { name: string; on: boolean }[];
 }
 
 /** A setting the right hand's card changes on an agent (ADR 0137). */
 export type ProposalSettingField =
   | "model"
+  | "effort"
   | "ai_account"
   | "budget"
   | "owner"
@@ -2394,11 +3396,16 @@ export type ProposalSettingField =
   | "look"
   | "group"
   | "reports_to"
+  | "handle"
+  | "owner_role"
+  | "editors"
+  | "media_replies"
+  | "learns_skills"
   | "archive"
   | "delete";
 
 /**
- * One line of a settings card: `model` a model id; `ai_account` `{ brain, accountId }`; `budget` nano-USD a month or
+ * One line of a settings card: `model` a model id; `effort` an effort as stored or null (its default); `ai_account` `{ brain, accountId }`; `budget` nano-USD a month or
  * null (the workspace's default); `owner` a user id; `audience` `{ mode, userIds, roleIds }`; `channel_add` /
  * `channel_remove` / `reply_mode` its seat in `channelId` (null: not in it, else whether it answers without a
  * mention); `skill` whether it has the skill in `skillId` on (its name in `label.to`); `name` its name; `look`
@@ -2412,6 +3419,8 @@ export interface ProposalSettingLine {
   channelId?: string;
   skillId?: string;
   label?: { from?: string; to?: string };
+  /** `budget`: at or below the agent's spend this month, so applying it stops the agent at once. */
+  pausesNow?: boolean;
 }
 
 export interface Proposal {
@@ -2445,6 +3454,7 @@ export interface Proposal {
     | "corrected"
     | "seen"
     | "skill"
+    | "outside"
     | "asked"
     | "budget"
     | "no_channel"
@@ -2470,6 +3480,26 @@ export interface Proposal {
   decider: { type: "user"; userId: string; name: string } | { type: "admins" } | { type: "account_owner" };
   createdAt: string;
   decidedBy: { userId: string; name: string } | null;
+  /** The agent whose review applied it or left it out (ADR 0219); null when a person did. */
+  decidedByAgent: { agentId: string; name: string } | null;
+  /**
+   * The review's line: why it was applied or left out, in `reviewLocale`; null when a person decided. People read it
+   * through `reviewWords`, never as it is.
+   */
+  review: string | null;
+  /**
+   * The app language the review wrote `review` in for people (ADR 0219). Null or absent (an older row, an older
+   * server): written for the agent, in English or in the language of the text it changed.
+   */
+  reviewLocale?: string | null;
+  /** Decided by the review, not a person (`decidedByAgent` is null for a workspace-wide lesson). */
+  reviewed: boolean;
+  /** Applied, and the viewer may put it back (`proposals.undo`). */
+  undoable: boolean;
+  /** Not made yet, and the viewer makes it with one tap (`proposals.accept`); older servers: absent. */
+  applicable?: boolean;
+  undoneBy: { userId: string; name: string } | null;
+  undoneAt: string | null;
   decidedAt: string | null;
 }
 
@@ -2498,14 +3528,23 @@ export interface OrgSettings {
   agentStickers: boolean;
   /** How often agents follow a light reply with a sticker or a GIF. */
   agentMedia: AgentMediaLevel;
-  /** People can send voice messages (ADR 0100); only with `voiceAvailable` too. On by default. */
+  /** People can send voice messages (ADR 0100): the microphone shows with it. On by default. */
   voiceMessages: boolean;
   /** The right hand watches for what stops the team and tells who can fix it. Absent from an older server: on. */
   teamWatch?: boolean;
   /** The right hand greets each person who joins, once. Absent from an older server: on. */
   welcomePeople?: boolean;
+  /** The right hand learns from conversations on its own. Absent from an older server: off (it didn't). */
+  rightHandLearns?: boolean;
   /** Read only: this server has a speech engine. */
   voiceAvailable: boolean;
+  /**
+   * Read only: whether voice becomes text here. Without `ready` a voice message goes as audio people play. Absent from
+   * an older server, whose microphone shows only with an engine (`voiceAvailable`).
+   */
+  speechState?: SpeechState;
+  /** Read only: who chooses what turns voice into text (the server's owner), when they are in this workspace. */
+  speechOwner?: { userId: string; name: string } | null;
   /** Read only: this server can search GIFs (it has a GIF provider). */
   gifsAvailable: boolean;
   /** Read only: this server can decide when agents send one (agents send none on their own without it). */
@@ -2517,7 +3556,16 @@ export interface OrgSettings {
 }
 
 /** `OrgSettings` the server works out itself, or sets through its own call: never in a PATCH. */
-export type ReadOnlyOrgSettings = "gifsAvailable" | "agentMediaAvailable" | "voiceAvailable" | "approvalsLevel";
+export type ReadOnlyOrgSettings =
+  | "gifsAvailable"
+  | "agentMediaAvailable"
+  | "voiceAvailable"
+  | "speechState"
+  | "speechOwner"
+  | "approvalsLevel";
+
+/** Whether voice becomes text on this server (`OrgSettings.speechState`). */
+export type SpeechState = "ready" | "installing" | "none" | "failed";
 
 /** Automático's sizes: quick tasks, everyday work, hard work. */
 export type ModelTier = "small" | "medium" | "large";
@@ -2533,6 +3581,8 @@ export interface OrgOverview {
   approvalsWaitingForMe: number;
   /** Open proposals the viewer can see and decide. */
   proposalsWaitingForMe?: number;
+  /** The viewer can reach a coding agent on a computer or participates in an open Code session. */
+  code?: boolean;
 }
 
 export interface Person {
@@ -2547,6 +3597,8 @@ export interface Person {
   roleIds?: string[];
   joinedAt: string;
   lastSeenAt: string | null;
+  /** Who an outside collaborator works for (ADR 0191), as on `Member`. */
+  outsideOf?: string | null;
   /** Seen as connected: `presence` is online, away or busy. */
   online: boolean;
   /** `hidden` only for yourself; everyone else sees a hidden person as `offline` (ADR 0084). */
@@ -2619,7 +3671,10 @@ export interface AgentStatusLine {
   kind: AgentStatusKind | null;
   /** The task's title, the routine's name, the public channel, the connector… */
   subject: string | null;
+  /** Older servers' emoji, kept null for the apps that still read it. */
   emoji: string | null;
+  /** The icon the agent picked with `set_status`, one of `AGENT_STATUS_ICONS` (ADR 0084, 2026-12-13). Absent from older servers. */
+  icon?: string | null;
   /** ISO; null = until the run ends. */
   until: string | null;
   /** Background work: since when. */
@@ -2632,6 +3687,15 @@ export interface AgentStatusLine {
   wait?: "approval" | "answer" | "plan" | "computer" | "line";
 }
 
+/** Null when the work left no thread to list. An idle thread has no other run or pending decision. */
+export type ThreadAfterReturn = { replyCount: number; idle: boolean } | null;
+
+export interface WorkThreadResult {
+  work: WorkView;
+  messageIds: string[];
+  threadAfterReturn?: ThreadAfterReturn;
+}
+
 /** A long work (ADR 0121): the line under its anchor, its card's block and its agent's status. */
 export interface WorkView {
   id: string;
@@ -2640,8 +3704,16 @@ export interface WorkView {
   title: string;
   status: "queued" | "live" | "done" | "failed" | "canceled";
   /** While live: what its run does now. */
-  state: "working" | "waiting_approval" | "waiting_input" | "paused" | "waiting_computer" | "queued" | null;
-  how: "agent" | "auto";
+  state:
+    | "working"
+    | "waiting_approval"
+    | "waiting_input"
+    | "paused"
+    | "agents_paused"
+    | "waiting_computer"
+    | "queued"
+    | null;
+  how: "agent" | "auto" | "handed";
   anchorMessageId: string;
   /** Where its updates are. */
   threadId: string | null;
@@ -2655,6 +3727,8 @@ export interface WorkView {
   lastUpdate: { text: string; at: string; seq: number } | null;
   /** Waiting on an answer: what its run asked, the message that holds the card, and who it is for. */
   question?: { text: string; messageId: string | null; requestedForUserId?: string | null } | null;
+  /** Waiting on an approval: who it was asked of. Absent: an older server. */
+  approval?: { askedOf: string[]; messageId?: string } | null;
   plan: { id: string; text: string; state: "todo" | "doing" | "done" }[];
   issue: { id: string; number: number } | null;
   resultMessageId: string | null;
@@ -2664,6 +3738,14 @@ export interface WorkView {
   /** The right hand that made that stop at their word. */
   canceledByAgentId?: string | null;
   errorCode: string | null;
+  /** Handed over by another agent (absent: an older server). */
+  handedBy?: { agentId: string; consultationId: string } | null;
+  /** A handed work: the run that handed it; its line goes under that run's last message. */
+  askerRunId?: string | null;
+  /** The first step of its plan not done, 1-based, never past the last. */
+  planStep?: { current: number; total: number } | null;
+  /** Done: the first line of its report. */
+  result?: { text: string; messageId: string } | null;
 }
 
 /** `GET …/agent-status`: one agent's presence and its line. */
@@ -2677,6 +3759,8 @@ export interface AgentStatus {
   working?: boolean;
   /** Its most important work for you, with where it shows when you read it (ADR 0084). Absent from older servers. */
   work?: AgentWork | null;
+  /** Work of its waits on its monthly budget: #general's team-stalled line names it. */
+  budgetPaused?: true;
 }
 
 /**
@@ -2696,7 +3780,7 @@ export interface AgentWork {
   runId: string;
   /** Where it shows, when you read that conversation: null otherwise. */
   channelId: string | null;
-  channelKind: "channel" | "dm" | "task" | null;
+  channelKind: "channel" | "dm" | "task" | "file" | "code" | null;
   channelName: string | null;
   threadId: string | null;
   /** The reply that handed it off, once posted. */
@@ -2709,6 +3793,8 @@ export interface AgentWork {
   count: number;
   /** With `later`: when it comes back to that conversation (ISO). */
   at?: string;
+  /** Its conversation is one you don't read (someone else's DM, a private channel): nowhere to open. */
+  private?: true;
 }
 
 /**
@@ -2720,7 +3806,7 @@ export interface PendingReturn {
   messageId: string;
   agentId: string;
   channelId: string;
-  channelKind: "channel" | "dm" | "task";
+  channelKind: "channel" | "dm" | "task" | "file" | "code";
   channelName: string | null;
   /** Null: the conversation's main timeline. */
   threadId: string | null;
@@ -2741,7 +3827,7 @@ export interface CanceledReturn {
   messageId: string;
   agentId: string;
   channelId: string;
-  channelKind: "channel" | "dm" | "task";
+  channelKind: "channel" | "dm" | "task" | "file" | "code";
   channelName: string | null;
   threadId: string | null;
   at: string;
@@ -2750,6 +3836,12 @@ export interface CanceledReturn {
   /** Null: its time found it couldn't come (the agent or the person left). */
   canceledBy: { kind: "person"; userId: string; name: string } | { kind: "agent"; agentId: string } | null;
 }
+
+/**
+ * Why an email could never reach its address: `suppressed`, the mail provider stopped mailing it after an earlier
+ * bounce; `rejected`, the address itself was refused.
+ */
+export type EmailUndelivered = "suppressed" | "rejected";
 
 export interface InvitationWithStatus {
   id: string;
@@ -2761,6 +3853,11 @@ export interface InvitationWithStatus {
   /** Agents they start with (ADR 0184). */
   agentIds?: string[];
   status: "pending" | "expired";
+  /**
+   * Its last email could never be delivered: `suppressed`, the mail provider stopped mailing the address after an
+   * earlier bounce (sending it again asks the provider to mail it again); `rejected`, the address was refused.
+   */
+  undelivered?: EmailUndelivered | null;
   expiresAt: string;
   createdAt: string;
   /** Who sent it (their name). */
@@ -2801,6 +3898,8 @@ export interface AgentDetail {
   instructions: string;
   model: string;
   ownerUserId: string | null;
+  /** A role that answers for it instead of a person (absent from older servers). */
+  ownerRoleId?: string | null;
   /** Null = platform key (Cloud). */
   credentialId: string | null;
   /** This month's spend over its budget (its own, else the workspace default), in %. */
@@ -2817,6 +3916,14 @@ export interface AgentDetail {
   pendingApprovals: number;
   channels: AgentChannel[];
   createdAt: string;
+  /** "Quem pode editar", for who sees its details or its facts (absent from older servers). */
+  editors?: AgentEditors;
+  /** Its facts alone (as `Agent.factsOnly`); absent = no. */
+  factsOnly?: boolean;
+  /** Who made it, for who sees its details or facts (absent from older servers). */
+  createdByUserId?: string | null;
+  /** When its last run started, for who sees its details or facts (absent from older servers). */
+  lastActivityAt?: string | null;
 }
 
 export interface Run {
@@ -2826,6 +3933,8 @@ export interface Run {
   threadId: string;
   trigger: string;
   status: string;
+  /** `waiting_input` because an admin paused every agent: it waits on nobody's answer (older servers: absent). */
+  paused?: boolean;
   error: string | null;
   /** The error as a code (`run.budget_exceeded`…) and its values, to say it in the person's language. */
   errorCode?: string;
@@ -2848,6 +3957,27 @@ export interface Run {
   repo?: string | null;
   /** A GitHub repository it was refused (not in the agent's repositories). */
   deniedRepo?: string | null;
+  /** It went on with another account than its agent's own, and why (absent: an older server). */
+  accountSwitch?: RunAccountSwitch | null;
+}
+
+/** An account a run thought with: its id, and the name it went by then (with its owner's when not the agent owner's). */
+export interface RunAccount {
+  /** `OWN_SIGN_IN` (`@agenteschat/providers/plans`) for the computer's own sign-in, which goes by its computer's name. */
+  id: string;
+  name: string;
+}
+
+export interface RunAccountSwitch {
+  /** The first account it left. */
+  from: RunAccount;
+  /** The last one it moved to. */
+  to: RunAccount;
+  /**
+   * Its plan's limit, the pause line (99%) of long work, the paid extra usage `from` would go into, `from` busy with all
+   * the runs it takes at once, `from` signed out, or `from` not answering the person who asked.
+   */
+  cause: "limit" | "line" | "extra" | "busy" | "signed_out" | "not_shared";
 }
 
 export interface RunStep {
@@ -2863,7 +3993,7 @@ export interface UsageReport {
   defaultAgentBudgetUsd: number;
   totalUsd: number;
   byKind: {
-    kind: "agent" | "router" | "embedding" | "summary";
+    kind: "agent" | "router" | "embedding" | "summary" | "image" | "video" | "voice";
     calls: number;
     partialCalls: number;
     inputTokens: number;
@@ -2905,7 +4035,7 @@ export interface BudgetEvent {
 
 // ── Custom MCP servers (apps/server/src/routes/app/connectors-custom.ts) ─────
 
-/** How a tool of a custom server may be used. `null` = not classified yet (hidden from agents). */
+/** How a tool of a custom server may be used. A tool comes in with one (ADR 0016 addendum of 2026-12-09). */
 export type ToolAccess = "read" | "write" | "approval";
 /** An admin's decision on a tool: how it may be used, or `off` (never offered, not asked again). */
 export type ToolDecision = ToolAccess | "off";
@@ -2927,7 +4057,7 @@ export interface CustomTool {
   suggestionReason?: string | null;
   /** Deletes, sends, pays…: only "Pede aprovação" or "Desligada". */
   sensitive?: boolean;
-  /** The name couldn't decide it and no one confirmed the suggestion yet ("Precisam da sua decisão"). */
+  /** Its level was a guess (it came in asking for approval) and no one set it yet: the apps mark it "Nova". */
   pending?: boolean;
   off?: boolean;
   /** The readable name's parts (English words; the web says them in the person's language). */
@@ -2956,6 +4086,8 @@ export interface CustomServer {
   iconUrl?: string | null;
   /** A service through Composio (ADR 0107): its address means nothing to people. */
   via?: "composio";
+  /** The catalog id of the one-click server it is at an address of one's own, or of its service through Composio. */
+  preset?: string;
   /** `needs_reconnect`: its Composio account stopped working; no tools until Reconectar. Older servers leave it out. */
   status?: "active" | "needs_reconnect";
   /** Why its tools couldn't be read the last time they were listed (short); null or absent when they were. */
@@ -2963,9 +4095,29 @@ export interface CustomServer {
   tools: CustomTool[];
   /** What routines can wait on from it (ADR 0130). Older servers leave it out. */
   events?: RoutineConnectorTrigger["event"][];
-  /** Last time an admin saved the classification; null = never (nothing exposed). */
+  /**
+   * What the server says on how to use its tools (MCP's `instructions`), as agents read it: `cut` when it said more
+   * than `maxChars`. Null when it says nothing, and for who doesn't manage connectors. Older servers leave it out.
+   */
+  instructions?: { text: string; cut: boolean; maxChars: number } | null;
+  /** Agents granted its tools get `instructions` after their own. Older servers leave it out (on). */
+  useInstructions?: boolean;
+  /**
+   * A coding app's connection (ADR 0320 addendum of 2026-12-26): how much the app does on its own in a session an
+   * agent starts through it. Older servers leave it out: the row isn't shown.
+   */
+  codingMode?: CodingMode;
+  /** Last time someone saved the tools' levels; null = never (the tools still work as they came in). */
   reviewedAt: string | null;
   createdAt: string;
+  /**
+   * A personal connection's person (ADR 0099 addendum): only they see its details and give it to agents, and agents
+   * use it when they ask. Someone else's comes, to who manages connectors, with its name, service and person only.
+   * Null (older servers leave it out): the team's.
+   */
+  ownerUserId?: string | null;
+  /** A personal connection's agents (a grant of their own on it), in the list only. */
+  agentIds?: string[];
 }
 
 /** The workspace's Composio calls this month (UTC): connectors and mailboxes together (ADR 0107 §7). */
@@ -2986,16 +4138,62 @@ export interface RequestHeader {
 /** What connecting did: a new account, a new sign-in for one ("Reconectar"), or the same account again. */
 export type ConnectOutcome = "connected" | "reconnected" | "same_account";
 
+/**
+ * A sign-in's page to open. `via: "computer"`: its vendor sends the sign-in back only to an app on the person's
+ * computer, so it returns through the agentes.chat desktop app (ADR 0299); `pendingId` names it for `relayOpen` and
+ * the `connector.relay.*` events.
+ */
+export interface OAuthStart {
+  authorizeUrl: string;
+  via?: "computer";
+  pendingId?: string;
+  /**
+   * What is left to try should the server's own page refuse this sign-in: the workspace's own app there, which it
+   * went with, or the computer's way. Absent: only the same sign-in again.
+   */
+  ifRefused?: "own_app" | "computer";
+}
+
+/**
+ * A sign-in through the computer, as the person's screens hear it (ADR 0299): `arm`, the desktop apps listen for this
+ * state's return (its SHA-256, hex); `ready`, one did on `device` (`busy`: another program holds its port there);
+ * `open`, the one that answered `deviceId` opens the page in its computer's browser; `done`, it ended.
+ */
+export type RelayEvent =
+  | { type: "connector.relay.arm"; pendingId: string; stateHash: string; expiresAt: string; name: string }
+  | { type: "connector.relay.ready"; pendingId: string; device: string; deviceId: string; busy?: true }
+  | { type: "connector.relay.open"; pendingId: string; deviceId: string; stateHash: string; authorizeUrl: string }
+  | {
+      type: "connector.relay.done";
+      pendingId: string;
+      connectionId?: string;
+      outcome?: ConnectOutcome;
+      /** Why it ended without connecting: a `connector_error` reason (`cancelled`, `connector.wrong_issuer`…). */
+      error?: string;
+    };
+
 /** What connecting to a URL needs: OAuth (discovery + dynamic client registration) or an API key. */
 export type CustomConnectStart =
   /** `outcome`: absent from an older server. */
   | { status: "connected"; server: CustomServer; outcome?: ConnectOutcome }
-  | { status: "oauth"; authorizeUrl: string }
+  | ({ status: "oauth" } & OAuthStart)
   /**
    * `not_approved`: it has OAuth but only lets in apps it approved, and agentes.chat isn't one yet. `detail`: how it
-   * refused our registration, in its own words (`error: error_description`, short).
+   * refused our registration, in its own words (`error: error_description`, short). `cimdUnreachable`: it would let in
+   * this server's client ID metadata document, but `PUBLIC_URL` isn't a public https address it can fetch.
    */
-  | { status: "needs_key"; reason?: "not_approved"; detail?: string };
+  | { status: "needs_key"; reason?: "not_approved"; detail?: string; cimdUnreachable?: true };
+
+/**
+ * A workspace's own OAuth client (its app at the provider) for an MCP server that takes only clients it approved: one
+ * per authorization server (`issuer`). Its secret is never returned.
+ */
+export interface OwnOAuthClient {
+  /** The redirect URI to register in that app. */
+  redirectUri: string;
+  issuer: string;
+  client: { clientId: string; hasSecret: boolean; scopes: string | null } | null;
+}
 
 // ── Knowledge (phase 5: apps/server/src/routes/app/knowledge.ts) ─────────────
 
@@ -3066,13 +4264,17 @@ export interface ReplyRef {
   messageId: string;
   /** Its thread (null = the main timeline). */
   threadId: string | null;
-  author: { type: AuthorType; id: string | null };
+  author: { type: AuthorType | "app"; id: string | null };
   authorName: string;
   excerpt: string;
   /** What it quotes was a GIF or a sticker (ADR 0091): the quote says so where its excerpt is empty. */
   media?: MediaKind;
   /** The original is gone: the server keeps nothing of it here. */
   deleted?: boolean;
+  /** An outside post's address on its surface (`outsideQuotesOf`). */
+  url?: string;
+  /** Its author's profile there, read off `url`. */
+  authorUrl?: string;
 }
 
 // ── GIFs and stickers in chat (ADR 0091) ──────────────────────────────────────
@@ -3174,6 +4376,23 @@ export interface GifPage {
   next: number | null;
 }
 
+/**
+ * What a page says about itself (Open Graph / oEmbed), read by the server for a link in a message (ADR 0278): the
+ * reader's app never opens the page to show its card. Outside text: shown as words, never as markup.
+ */
+export interface LinkPreview {
+  /** The address asked for. */
+  url: string;
+  title: string | null;
+  description: string | null;
+  /** `og:site_name`, or the oEmbed provider's name. */
+  siteName: string | null;
+  /** https only, absolute: loaded from its site (ADR 0278 §7). */
+  image: string | null;
+  /** The page's declared icon, https only, absolute; null: none declared. The apps show `SiteIcon` (§9), never this. */
+  icon: string | null;
+}
+
 /** A GIF search: free text, a category, or neither (what is trending); `lang` is the person's (two letters). */
 export interface GifQuery {
   q?: string;
@@ -3200,6 +4419,7 @@ export const AGENT_ACTION_KINDS = [
   "routine.updated",
   "routine.deleted",
   "channel.agent_added",
+  "channel.lead_changed",
   "channel.created",
   "wiki.page_created",
   "wiki.page_edited",
@@ -3207,8 +4427,10 @@ export const AGENT_ACTION_KINDS = [
   "thread.closed",
   "skill.created",
   "skill.updated",
+  "skill.scope_changed",
   "agent.settings_changed",
   "pr.merged",
+  "approval.unasked",
   "workspace.changed",
 ] as const;
 export type AgentActionKind = (typeof AGENT_ACTION_KINDS)[number];
@@ -3240,8 +4462,50 @@ export const WORKSPACE_ACTION_IDS = [
   "continue_work",
   "update_workspace",
   "set_action_check",
+  "set_computer_help",
+  "set_approvals_level",
+  "set_agent_approvals_level",
+  "approve_always",
+  "approve_always_off",
   "invite_people",
   "remove_ai_key",
+  "track_kpi",
+  "stop_kpi",
+  "department",
+  "duplicate_channel",
+  "my_channel",
+  "follow_thread",
+  "routine_run",
+  "routine_webhook",
+  "update_connection",
+  "disconnect",
+  "set_connector_tools",
+  "mailbox",
+  "browser_profile",
+  "database",
+  "integration_app",
+  "remove_oauth_client",
+  "ai_key",
+  "plan_settings",
+  "approval",
+  "my_cover",
+  "right_hand_approvals",
+  "invite_link",
+  "suggest_person",
+  "workspace_accent",
+  "usage_limits",
+  "sandbox_settings",
+  "set_email_domain",
+  "computer",
+  "set_my_profile",
+  "wiki_page",
+  "drive_file",
+  "skill_admin",
+  "dashboard",
+  "delete_issue",
+  "calendar_event",
+  "set_agent_email",
+  "set_workspace_email",
 ] as const;
 
 /** What the change was made to (link it: issue → Issues, wiki_page → Wiki, routine → Rotinas…). */
@@ -3280,11 +4544,14 @@ export interface AgentActionTarget {
  * - `memory.saved`: `text` (and `previousText` when it replaced one); `memory.updated`: `text`, `previousText`;
  *   `memory.forgotten`: `text`
  * - `routine.created`: `name`, `rule` (an `ApiRule`, said in the person's language), `schedule` (the server's
- *   English words, never shown), `active`; `routine.updated`: `name`,
- *   `fields` (name, prompt, target, schedule, active), `active`, `schedule`
+ *   English words, never shown), `active`; `scheduledFor` (ISO 8601): one action set for that time; `routine.updated`: `name`,
+ *   `fields` (name, prompt, target, schedule, active, model), `active`, `schedule`
  * - `channel.agent_added`: `agentId`, `agentName`, `agentHandle`, `channel`
+ * - `channel.lead_changed` (ADR 0095): `channel`, `agentId`, `agentName`, `agentHandle` (null: the channel has no
+ *   responsible agent now), `self` (the agent made itself responsible), `previousAgentId`, `previousAgentName`
  * - `channel.created`: `name` (undo archives it)
  * - `pr.merged`: `repo`, and `number` (a pull request) or `ref` (a branch); nothing undoes it
+ * - `approval.unasked`: `summary`, `people` (who it would have asked: they get Undo and "Ask me next time")
  * - `wiki.page_created` / `wiki.page_edited`: `title`, `slug`
  * - `thread.renamed`: `from`, `to`; `thread.closed`: `title`
  * - `agent.settings_changed` (ADR 0137): `agentName`, `fields`, `proposalId` (the right hand's card, applied by the
@@ -3360,6 +4627,8 @@ export interface WorkspaceActionCard {
     refused?: boolean;
     /** It changes whoever applies it (their own status…): only the person it was for may. */
     self?: boolean;
+    /** Dismissed because what it changes already was that way when someone applied it: nothing was done. */
+    stale?: boolean;
   };
   state: "pending" | "applied" | "dismissed";
   decidedByUserId: string | null;
@@ -3427,11 +4696,17 @@ export interface DirectMessage {
   /** `meta`: a body the server wrote, shown in the reader's language (`previewBody`); `mediaKind`: a GIF or a sticker. */
   lastMessage: {
     id: string;
+    /** A reply in the DM's thread. Absent for the main timeline and on older servers. */
+    threadId?: string;
     body: string;
     meta?: PreviewMeta | null;
     mediaKind?: MediaKind | null;
     createdAt: string;
     authorType: string;
+    /** I wrote it: the lists say "You:" before it. Absent from an older server and from a line heard live. */
+    mine?: boolean;
+    /** Who wrote it, on a line heard live (`channel.activity`), where `mine` is unknown. */
+    authorId?: string | null;
   } | null;
   unread: number;
   /** Where the unread starts: when I last read it; null when I never did. Absent from an older server. */
@@ -3470,6 +4745,30 @@ export interface AgentQuestion {
   withdrawn?: true;
   /** A person (`answeredByUserId`) skipped it: the agent went on without an answer. */
   dismissed?: true;
+  /**
+   * `location`: the agent asked for the person's location (`ask_location`). Share sends it once
+   * (`questions.shareLocation`), Decline skips it (`questions.dismiss`); `text` is what the agent said. Absent: a
+   * question to answer.
+   */
+  kind?: "location";
+  /**
+   * A location question once shared: the place as the person's device named it, and whether the device gave only an
+   * approximate point. `address` is null when the device named none (the web) or others read this conversation: the
+   * place is the asker's alone, and `answer` is never sent for a location question.
+   */
+  sharedLocation?: { address: string | null; approximate: boolean } | null;
+}
+
+/** What a device sends to share its location once (`questions.shareLocation`). */
+export interface SharedLocationInput {
+  latitude: number;
+  longitude: number;
+  /** The point's accuracy radius, in meters. */
+  accuracy: number;
+  /** The place as the device's own geocoder named it (street and number, neighborhood, city); none on the web. */
+  address?: string | null;
+  /** The person allowed only an approximate location (iOS Precise off, Android coarse only). */
+  approximate?: boolean;
 }
 
 /**
@@ -3522,6 +4821,23 @@ export interface SecretRequest {
   username?: string | null;
   /** A verification code: how many digits (one box each). Never saved to the Vault. Null or absent otherwise. */
   codeDigits?: number | null;
+  /** Several logins and keys in one card, each answered into the Vault (`secrets.answerItem`). Absent for one secret. */
+  items?: SecretRequestItem[];
+}
+
+/** One of a request's `items`: what the card asks, step by step, and how the person answered it. */
+export interface SecretRequestItem {
+  name: string;
+  kind: "login" | "key";
+  label: string | null;
+  /** A login's site (`https://host`). */
+  site: string | null;
+  username: string | null;
+  purpose: string;
+  /** Where the person gets it (the provider's page). */
+  help: string | null;
+  /** `shared`: the Vault already shared it with the agent, so the card leaves it out. */
+  state: "saved" | "skipped" | "shared" | null;
 }
 
 /** A secret on an agent's computer, by name (the agent page). */
@@ -3541,6 +4857,61 @@ export interface SecretBox {
   epk: string;
   iv: string;
   ct: string;
+}
+
+// ── Automatic browser verification (`GET/PUT …/captcha`, `POST …/captcha/{id}/cancel`) ──
+
+/** Workspace policy facts only. Provider configuration and response bodies stay on the server. */
+export interface CaptchaPolicy {
+  enabled: boolean;
+  fallback: boolean;
+  /** Empty means every HTTPS site. A non-empty list is the workspace's optional restriction. */
+  domains: string[];
+  disclosures: string[];
+  providerConfigured: boolean;
+  monthlyCapNanoUsd: number;
+  dailyCapNanoUsd: number;
+  maxAttemptsPerChallenge: number;
+  maxAttemptsPerRun: number;
+  concurrency: number;
+  minimumScore: number;
+  version: number;
+}
+
+export type CaptchaPolicyPatch = Partial<Omit<CaptchaPolicy, "providerConfigured" | "version">> & {
+  providerConfigId?: string | null;
+};
+
+export interface CaptchaUsage {
+  capNanoUsd: number;
+  spentNanoUsd: number;
+  reservedNanoUsd: number;
+  remainingNanoUsd: number;
+  attempts: number;
+  accepted: number;
+  rejected: number;
+  pending: number;
+}
+
+export interface CaptchaSettings {
+  policy: CaptchaPolicy;
+  usage: CaptchaUsage;
+}
+
+/** Where one automatic verification stands, as its run's conversation hears it. Never its provider, token or charge. */
+export interface CaptchaAttemptView {
+  attemptId: string;
+  runId: string;
+  agentId: string;
+  /** `solving` while it is open; then how it ended. */
+  phase: "solving" | "passed" | "needs_person" | "cancelled" | "failed";
+  /** Still `solving`, but its form went: the site's answer is awaited. */
+  sent?: true;
+}
+
+export interface CaptchaCancellation {
+  state: string;
+  cancellationRequested: boolean;
 }
 
 // ── File storage (expected: `GET/PUT …/storage`, `POST …/storage/test`, `…/storage/migrate`) ──
@@ -3612,7 +4983,20 @@ export interface StorageMigration {
 
 // ── Artifacts (expected: `…/artifacts`, events `artifact.created` / `artifact.updated`, `meta.artifacts`) ──
 
-export type ArtifactKind = "document" | "table" | "diff" | "diagram" | "html" | "file" | "block" | "poll" | "choices";
+export type ArtifactKind =
+  | "document"
+  | "table"
+  | "diff"
+  | "diagram"
+  | "html"
+  | "file"
+  | "block"
+  | "poll"
+  | "choices"
+  /** Live files people and agents edit together (ADR 0196): their content here is a small preview. */
+  | "spreadsheet"
+  | "slides"
+  | "canvas";
 
 /**
  * An uploaded file as is (ADR 0025): metadata only; the bytes come from the
@@ -3629,6 +5013,14 @@ export interface ArtifactFileContent {
   /** A picture's own size (pixels), when the server read it: its box has its proportions before it loads. */
   width?: number;
   height?: number;
+  /** An audio file's wave and length, once an app measured it. */
+  wave?: FileWave;
+}
+
+/** An audio file's wave (0–1 per bar) and its length. */
+export interface FileWave {
+  peaks: number[];
+  durationMs: number;
 }
 
 export interface ArtifactAuthor {
@@ -3643,7 +5035,11 @@ export interface ArtifactDiffFile {
 }
 
 export type ArtifactContent =
-  | { kind: "document"; markdown: string }
+  /**
+   * A document (ADR 0200): a live file, sent as its whole text in Markdown (what the apps show until they edit it
+   * live) and its card's preview.
+   */
+  | { kind: "document"; markdown: string; preview?: DocumentPreview }
   | { kind: "table"; columns: string[]; rows: string[][] }
   | { kind: "diff"; files: ArtifactDiffFile[] }
   | { kind: "diagram"; mermaid: string }
@@ -3654,13 +5050,25 @@ export type ArtifactContent =
    */
   | { kind: "block"; spec?: Record<string, unknown>; html?: string; subtitle?: string }
   | { kind: "poll"; question: string; options: string[]; multiple: boolean }
-  | { kind: "choices"; questions: ChoiceQuestion[] }
-  | ArtifactFileContent;
+  /** `goOn`: the agent went on with the recommended options; another pick redoes the work. */
+  | { kind: "choices"; questions: ChoiceQuestion[]; goOn?: true }
+  | ArtifactFileContent
+  | ArtifactLiveContent;
 
-/** One question of a choice card (ADR 0124): its options show as A, B, C…, then "Outra resposta". */
+/**
+ * A live file's content (ADR 0196 §7): the small preview cards and the Drive draw (the top-left cells, the first slide,
+ * the canvas's first shapes), never the whole document, which only the room (`useLiveRoom`) holds.
+ */
+export type ArtifactLiveContent =
+  | { kind: "spreadsheet"; preview: SheetPreview }
+  | { kind: "slides"; preview: SlidesPreview }
+  | { kind: "canvas"; preview: CanvasPreview };
+
+/** One question of a choice card (ADR 0124): its options show as 1, 2, 3…, then "Outra resposta". */
 export interface ChoiceQuestion {
   question: string;
-  options: { label: string; description?: string }[];
+  /** `recommended`: the agent's pick, at most one per question. */
+  options: { label: string; description?: string; recommended?: true }[];
 }
 
 /**
@@ -3736,18 +5144,139 @@ export interface Artifact {
   audience: ArtifactAudience;
   /** Who sees it on top of that conversation (ADR 0157); absent from an older server. */
   sharing?: ArtifactSharing;
-  /** I may change `sharing`: it lives in a conversation not everyone reads, and I read it there. */
+  /** Who sees and who edits it, people, roles and agents (ADR 0202); absent from an older server. */
+  access?: ArtifactAccess;
+  /** What its access lets me do (ADR 0202): `view` is read only; absent from an older server (edit). */
+  myAccess?: "view" | "edit";
+  /**
+   * I may change `sharing`: it lives in a conversation not everyone reads, and I read it there; or it is a file of the
+   * Drive itself (ADR 0157, amendment 2026-11-17), and I made it or I'm an administrator.
+   */
   canShare?: boolean;
+  /** The Drive folder it is in; null = the top level. Absent from an older server. */
+  folderId?: string | null;
+  /** A live file's conversation (ADR 0199), once someone opened or wrote in it; null until then and for other kinds. */
+  conversation?: FileConversation | null;
+}
+
+/** Where a live file's conversation lives (ADR 0199): the chat's routes read and post to this thread. */
+export interface FileConversationRef {
+  channelId: string;
+  rootId: string;
+}
+
+/** A live file's conversation as its page shows it: its messages, who took part, an agent at work now. */
+export interface FileConversation extends FileConversationRef {
+  count: number;
+  lastAt: string | null;
+  /** The first ones to write, oldest first (at most 5). */
+  participants: Actor[];
+  working: boolean;
+}
+
+/** A live file's conversation with something I haven't read (`GET …/unread-files`, ADR 0199). */
+export interface UnreadFile {
+  artifactId: string;
+  /** Replies I haven't read: every one where I follow the conversation, else only those that mention me. */
+  unread: number;
+  mentions: number;
+}
+
+/**
+ * A place I was (`GET …/recents`), on any device, by my own last action: a channel, a DM, a thread, or the chat of a
+ * task, a file or a code session.
+ */
+export interface RecentPlace {
+  kind: "channel" | "dm" | "thread" | "task" | "file" | "code";
+  channelId: string;
+  /** A thread's root message; null for every other kind. */
+  threadId: string | null;
+  /** The thread's, task's, file's or session's title, or the channel's name; null for a DM (`with` names it). */
+  title: string | null;
+  /** Where a thread lives; null in a DM. */
+  channelName: string | null;
+  /** The other one of a DM, or of the DM a thread lives in. */
+  with: { type: "person" | "agent"; id: string; name: string } | null;
+  issueNumber: number | null;
+  artifactId: string | null;
+  codeSessionId: string | null;
+  at: string;
+  did: "wrote" | "read";
+  lastMessage: {
+    author: { type: "person" | "agent" | "app"; id: string | null };
+    excerpt: string;
+    meta: PreviewMeta | null;
+    mediaKind: string | null;
+    createdAt: string;
+    mine: boolean;
+  } | null;
+  /** Someone wrote there after my last action. */
+  unread: boolean;
+}
+
+/** A bearer link is returned only to someone who can change sharing. */
+export interface DriveLink {
+  id: string;
+  url: string;
+  /** Dedicated signed-out viewer. Older servers only provide the short address. */
+  viewUrl?: string;
+  expiresAt: string | null;
+}
+export type DriveLinkTarget = { artifactId: string };
+export interface DriveLinkInspection {
+  title: string;
+  count: number;
+  snapshot: string;
+  link: DriveLink | null;
+  /** Whoever runs the server ended the file's link: it can't get another (`restrictionLine`). Absent: older servers. */
+  ended?: { reason: string | null; cloud?: true } | null;
+}
+
+/** A Drive folder: every one in the workspace sees it; a file in it keeps its own visibility. */
+export interface DriveFolder {
+  id: string;
+  name: string;
+  /** Null: at the Drive's top level. */
+  parentId: string | null;
+  createdBy: ArtifactAuthor;
+  createdAt: string;
+  updatedAt: string;
 }
 
 /**
  * Who sees a file past where it lives (ADR 0157): nobody more (`conversation`), the people and roles listed and
- * administrators (`people`), or the whole workspace (`everyone`).
+ * administrators (`people`), or the whole workspace (`everyone`). A file of the Drive itself lives with its maker, so
+ * `conversation` is its maker alone (and administrators).
  */
 export interface ArtifactSharing {
   mode: "conversation" | "people" | "everyone";
   userIds: string[];
   roleIds: string[];
+}
+
+/** What someone may do with a file (ADR 0202). */
+export type AccessLevel = "none" | "view" | "edit";
+
+/** Someone named on a file's access: a person, a role or an agent by id. */
+export interface ArtifactAccessRow {
+  id: string;
+  level: "view" | "edit";
+}
+
+/**
+ * Who sees and who edits a file (ADR 0202), row by row as Compartilhar shows it: who reads it where it lives (`place`:
+ * a conversation's readers; a file of the Drive itself has its maker, who always edits), the whole workspace, people,
+ * roles, every agent (a file of the Drive) or the agents where it lives, and agents by name. Administrators always see
+ * and edit. `limited`: someone who sees it only reads it.
+ */
+export interface ArtifactAccess {
+  place: "view" | "edit";
+  workspace: AccessLevel;
+  users: ArtifactAccessRow[];
+  roles: ArtifactAccessRow[];
+  agents: AccessLevel;
+  agentRows: ArtifactAccessRow[];
+  limited: boolean;
 }
 
 export type ArtifactAudience =
@@ -3797,6 +5326,58 @@ export interface ArtifactRef {
   /** A picture's size (pixels), when the server knew it: its card has its box before the file's details load. */
   width?: number;
   height?: number;
+  /**
+   * An uploaded file's name, type and bytes (servers from 2026-11 on): a picture or a video shows from these alone,
+   * with no request for the file's details first.
+   */
+  name?: string;
+  contentType?: string;
+  size?: number;
+  /** A phone's recording or screenshot an agent took (ADR 0215 §18): in a code session it opens as a session tab. */
+  capture?: ArtifactCapture;
+}
+
+/** A phone's capture (`ArtifactRef.capture`): a recording, `seconds` long, or a screenshot, and of which phone. */
+export interface ArtifactCapture {
+  kind: "video" | "screenshot";
+  phoneId: string;
+  /** The phone's name when it was taken. */
+  device: string;
+  seconds?: number;
+}
+
+/** A file's capture, when it is a phone's recording or screenshot with every part it needs; null otherwise. */
+export function captureOf(ref: ArtifactRef): ArtifactCapture | null {
+  const c: unknown = ref.capture;
+  if (!c || typeof c !== "object") return null;
+  const { kind, phoneId, device, seconds } = c as Record<string, unknown>;
+  if (kind !== "video" && kind !== "screenshot") return null;
+  if (typeof phoneId !== "string" || !phoneId || typeof device !== "string") return null;
+  const capture: ArtifactCapture = { kind, phoneId, device };
+  if (typeof seconds === "number" && Number.isFinite(seconds) && seconds >= 0) capture.seconds = seconds;
+  return capture;
+}
+
+/**
+ * What a page of messages carries for its cards (`include=cards`): each live block, vote and question card at the
+ * version shown, with its state, so the cards draw whole on the first paint.
+ */
+export interface MessageCards {
+  /** The cards' files, and the files the messages attach (the newest 40), each as its own read gives it. */
+  artifacts: ArtifactDetail[];
+  polls: Poll[];
+  choices: Choices[];
+  blocks: BlockState[];
+  /** The approvals the messages' cards ask for, each as its own read gives it. Absent from an older server. */
+  approvals?: Approval[];
+}
+
+/** What was edited, deleted or brought back in a channel in the last two minutes (`include=changes`). */
+export interface MessageChanges {
+  /** Its top-level messages as they are now. */
+  messages: Message[];
+  /** The ids of those no longer there. */
+  gone: string[];
 }
 
 export interface ArtifactFilters {
@@ -3817,6 +5398,12 @@ export interface ArtifactFilters {
   who?: "agents" | "people";
   /** Newest update first (default), by name, or by kind. */
   sort?: "recent" | "name" | "kind";
+  /** In this Drive folder; null = the top level; absent = anywhere. */
+  folderId?: string | null;
+  /** Page size override (defaults to 100 on the server). */
+  limit?: number;
+  /** Pass false to omit kind counts on the first page when only the rows are shown (e.g. recent files). */
+  counts?: boolean;
 }
 
 /** A page of the Drive: the next one starts at `nextCursor`; the first also counts the files per kind. */
@@ -3858,6 +5445,8 @@ export interface IssueWork {
   agentId: string;
   runId: string | null;
   state: "running" | "waiting_approval" | "waiting_input" | "stalled";
+  /** The live run is a routine's: stopped, it can't be continued. */
+  background?: boolean;
   since: string;
   /** The run's last tool calls, oldest first; a computer command's check says when it was refused or waits. */
   steps: { tool: string; detail?: string; at: string; outcome?: "refused" | "waiting" }[];
@@ -3889,7 +5478,7 @@ export interface Issue {
   source:
     | { type: "manual" }
     | { type: "message"; channelId: string; messageId: string }
-    | { type: "agent"; agentId: string }
+    | { type: "agent"; agentId: string; workId?: string; channelId?: string; messageId?: string }
     | { type: "webhook"; provider: string };
   /** The channel it lives in (from a message, or chosen). */
   channelId: string | null;
@@ -3902,6 +5491,13 @@ export interface Issue {
   /** The GitHub issue or pull request it is about: only a link, nothing syncs. */
   githubUrl: string | null;
   artifacts: { id: string; title: string; createdBy: Actor }[];
+  /** Visible open work linked to this task by a handoff or a child assignment. */
+  downstream?: {
+    number: number;
+    title: string;
+    agentId: string;
+    state: "running" | "waiting_approval" | "waiting_input" | "in_review";
+  }[];
   work?: IssueWork | null;
   /** Background work stopped on something (ADR 0121): a badge, the card stays in its stage. */
   blocked?: { reason: string; since: string; text?: string } | null;
@@ -3911,8 +5507,15 @@ export interface Issue {
   conversation?: IssueConversation | null;
   /** The issue this one is a sub-issue of. */
   parentIssueId?: string | null;
+  /**
+   * "Depois de": the task this one waits on; its first agent starts on its own when that one is done. `title` is null
+   * when that task reaches fewer people. Absent on an older server.
+   */
+  after?: { id: string; number: number; title: string | null; status: IssueStatus } | null;
   /** On the detail: its sub-issues. */
   subIssues?: { id: string; number: number; title: string; status: IssueStatus; assignees: Actor[] }[];
+  /** When it last changed, once nobody touched it for a month and nothing holds it. Absent on an older server. */
+  idleSince?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -3942,7 +5545,10 @@ export interface IssueActivity {
   event?: string;
   /** An `assigned` event: who was put on the task, or taken off it (`textCode` `unassigned`). */
   assignee?: Actor;
-  /** The event in the app's words: `issues.event.{textCode}` with `textParams`. */
+  /**
+   * The event in the app's words: `issues.event.{textCode}` with `textParams`. `textParams.login`: the GitHub account
+   * that did it, nobody's here: its name goes where the author's would.
+   */
   textCode?: string;
   textParams?: Record<string, string>;
   /** The system moved it on its own (the agent's runs, a linked PR). */
@@ -3983,6 +5589,10 @@ export type IssuePatch = Partial<
    * one without is new, one left out is removed.
    */
   criteria?: { id?: string; text: string }[];
+  /** Files to take off the task ("Anexos" ×): they stay in the Drive. */
+  removeFiles?: string[];
+  /** "Depois de": the task this one waits on; null takes the order off. */
+  afterIssueId?: string | null;
 };
 
 /** A task's project as its card shows it: a name and one of the roles' colors. Archived: offered to no new task. */
@@ -4012,7 +5622,36 @@ export interface IssueColumn {
   position: number;
 }
 
-export type RoutineEvent = "sentry.issue_created" | "github.pr_opened" | "issue.created" | "deploy.succeeded";
+export type RoutineEvent =
+  | "sentry.issue_created"
+  | "github.pr_opened"
+  | "github.pr_updated"
+  | "github.pr_comment"
+  | "github.pr_closed"
+  | "issue.created"
+  | "issue.updated"
+  | "deploy.succeeded"
+  | "telegram.message";
+
+/** Which pull requests and comments fire a GitHub pull request routine (the engine's `GitHubRoutineFilter`). */
+export interface GitHubRoutineFilter {
+  /** `owner/name` or `owner/*`; empty: every repository the agent may use. */
+  repos: string[];
+  /** Pull requests our agents opened (with `prAuthors`: either). */
+  byOurAgents: boolean;
+  /** GitHub usernames whose pull requests count; empty: anyone's. */
+  prAuthors: string[];
+  /** Members (user ids) whose comments count, by their GitHub sign-in; empty: people with write access to the repository. */
+  commentAuthors: string[];
+  /** At least one changed file matches one of these; empty: any file. */
+  paths: string[];
+  /** Changed files that don't count. */
+  ignorePaths: string[];
+  /** A fork's pull requests are left out. */
+  sameRepoOnly: boolean;
+  /** Runs per pull request a day, at most. */
+  maxRunsPerPr: number;
+}
 
 /**
  * The rule as the API sends it: monthly/yearly positions are in `byWeekday`
@@ -4024,7 +5663,8 @@ export interface ApiRule {
   byWeekday?: string[];
   byMonthDay?: number[];
   byMonth?: number[];
-  bySetPos?: number | null;
+  /** Which of the days it names: the server keeps a list, also of one (`[-1]`). */
+  bySetPos?: number | number[] | null;
   times?: string[];
   timezone: string;
   start?: string | null;
@@ -4048,7 +5688,11 @@ export type RoutineTrigger =
       timezone: string;
       description: string;
     }
-  | { type: "event"; event: RoutineEvent }
+  /**
+   * `github`: a pull request event's filters, the defaults filled in. `lacks`: what keeps a Telegram one from starting,
+   * no `bot` its creator may use or its agent's `access` to one. Null (older servers leave it out): nothing.
+   */
+  | { type: "event"; event: RoutineEvent; github?: GitHubRoutineFilter; lacks?: "bot" | "access" | null }
   /** A one-off (reminders, "amanhã às 9h"): fires once at `at`, then the routine is inactive. */
   | { type: "once"; at: string; timezone: string; description: string }
   | RoutineEmailTrigger
@@ -4079,6 +5723,10 @@ export interface RoutineWebhookTrigger {
   signed: boolean;
   /** The HTTP methods its address answers (POST by default; GET passes its query string as the run's data). */
   methods: RoutineHookMethod[];
+  /** "Group calls by": a dot path into each call's data; the same value runs in order, others side by side. */
+  groupBy: string | null;
+  /** The workspace's own systems call it: its runs act as any routine's, not for nobody as a webhook's do. */
+  trusted: boolean;
 }
 
 export const ROUTINE_HOOK_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
@@ -4105,6 +5753,8 @@ export interface RoutineHook {
   url: string;
   signed: boolean;
   methods: RoutineHookMethod[];
+  groupBy: string | null;
+  trusted: boolean;
   calls: RoutineHookCall[];
 }
 
@@ -4185,14 +5835,16 @@ export type RoutineState =
   | "failing"
   | "needs_webhook";
 
-/** Why the server paused a routine (the app says it, with its one-tap fix); null: a person paused it. */
+/** Why a routine paused with no person pausing it (the app says it, with its one-tap fix); null: a person did. */
 export type RoutinePausedReason =
   | "creator_left"
   | "creator_no_access"
   | "agent_archived"
   | "agent_not_in_channel"
   | "audience"
-  | "failing";
+  | "failing"
+  /** Its agent ended it: the one thing it waited for happened. */
+  | "done";
 
 export interface Routine {
   id: string;
@@ -4214,12 +5866,16 @@ export interface Routine {
   pausedReason: string | null;
   failuresInRow: number;
   state: RoutineState;
-  /** Its run waits for this computer since `since` (state `waiting_computer`). */
-  waitingFor: { machineId: string; machineName: string; since: string } | null;
+  /**
+   * Its run waits for this computer since `since` (state `waiting_computer`). `ai`: the computer is there and the
+   * agent's AI can't run on it; absent from older servers.
+   */
+  waitingFor: { machineId: string; machineName: string; since: string; ai?: boolean } | null;
   /**
    * Its run waits on its plan or budget (state `usage_paused`, ADR 0118): paused near the limit, or stopped at it
-   * (`limit`: nothing to continue). It picks up at `resetsAt` (null: not known yet); `plan` is the plan's name. `extraOff`: the plan's window is used up and the agent's long work may not use paid
-   * extra usage, so Continuar agora is refused; `extraUsedUp`: the same with the switch on but no extra usage left.
+   * (`limit`: nothing to continue). It picks up at `resetsAt` (null: not known yet); `plan` is the plan's name. `extraOff`: the plan's window is used up and the agent's long work never uses paid
+   * extra usage (a plan lent to it, the team's right hand), so Continuar agora is refused; `extraUsedUp`: the same with
+   * no extra usage left.
    * Who may press it: `canManage`.
    */
   usagePause?: {
@@ -4232,6 +5888,11 @@ export interface Routine {
   } | null;
   /** Who thinks for it, and on which computer (`machineName` null for the API). */
   brain: { kind: BrainKind; machineName: string | null };
+  /**
+   * The model its runs think with (ADR 0331), by its name (null on Automático); null: its agent's. Absent from older
+   * servers.
+   */
+  model?: { value: string; label: string | null } | null;
   /**
    * The last 7 days: `ok` counts runs that reported; `skipped` slots that didn't run (replaced ones too);
    * `total` their sum, without the runs a person stopped.
@@ -4255,6 +5916,63 @@ export interface Routine {
    * (its schedule and instructions are changed there). Absent for any other routine and from older servers.
    */
   widget?: { id: string; dashboardId: string; title: string } | null;
+  /**
+   * Its agent's proven script can do scheduled runs and ask a model for individual choices (ADR 0317).
+   * Null without one and absent from older servers.
+   */
+  script?: RoutineScript | null;
+  /**
+   * Whether its agent may make it a habit (off by default): off, its habit retired and its agent does every run, never
+   * asked for one. Absent from older servers.
+   */
+  scriptsAllowed?: boolean;
+  /** A habit fits it, allowed or not: its page shows the switch then. Absent from older servers. */
+  scriptable?: boolean;
+  /**
+   * The viewer's own chat on an outside app its message also goes to, as they asked the assistant (ADR 0187 §17). Null
+   * for anyone else's routine and absent from older servers.
+   */
+  toldThere?: { name: string } | null;
+}
+
+/** Why a routine's script was retired; an unknown code reads as a plain retirement. */
+export type RoutineScriptRetired = "failing" | "disagreed" | "edited" | "agent_changed" | "replaced" | "undone" | "off";
+
+/** A routine's script (ADR 0317), as its page shows it. */
+export interface RoutineScript {
+  id: string;
+  /** `shadow`: tested beside the agent; `active`: does the scheduled runs; `retired`: runs no more (shown a week). */
+  status: "shadow" | "active" | "retired";
+  /** What it does, in its agent's words; null when you may not read the routine's prompt. */
+  summary: string | null;
+  /** Runs it matched the agent on while tested, of `needed`. */
+  agreements: number;
+  needed: number;
+  /** While active: runs it did alone, and runs it passed to the agent. */
+  finished: number;
+  escalated: number;
+  createdAt: string;
+  promotedAt: string | null;
+  lastRunAt: string | null;
+  /** Why and when it went back to the agent, and who sent it back when a person did. */
+  retired: { reason: RoutineScriptRetired | (string & {}); at: string; byUserId: string | null } | null;
+}
+
+/** The script with its code, for who reads the routine's prompt. */
+export interface RoutineScriptDetail extends RoutineScript {
+  code: string;
+  /** The reads its code names: the only tools it may call. */
+  tools: string[];
+}
+
+/** What a run's script did: alone or passed to the agent (`active`), or tested beside the agent. */
+export interface RoutineRunScript {
+  mode: "shadow" | "recheck" | "active";
+  outcome: "report" | "silent" | "escalate" | "error";
+  /** Questions this habit asked the AI while it worked. */
+  choices?: number;
+  /** Tested: whether it matched what the agent did. */
+  verdict?: "agreed" | "disagreed";
 }
 
 /** An action prepared ahead for one of a routine's runs (`schedule_action`): its approval, in short. */
@@ -4304,11 +6022,34 @@ export interface RoutineRun {
   weight?: number;
   /** The brain that ran it (`claude_code`, `codex`, `model`). */
   brain: string | null;
+  /** Actual agent models recorded for this run, only with current model and record access. */
+  models?: string[];
   /** The agent's message people saw ("Abrir na conversa"). */
   link: { channelId: string; threadId: string | null; messageId: string } | null;
   /** Waiting for this approval ("Esperando sua aprovação"). */
   approvalId?: string | null;
+  /** A webhook routine's run: how many calls it carried (`routines.runCalls` reads them, for who manages it). */
+  calls?: number;
+  /** What its script did (ADR 0317); absent when it has none. */
+  script?: RoutineRunScript;
   finishedAt: string | null;
+}
+
+/** One call a webhook routine's run carried, as it was kept. */
+export interface RoutineRunCall {
+  /** Its number in the run, as its model read it ("call 2 of 5"). */
+  n: number;
+  at: string;
+  method: string;
+  /** The headers kept: its type, sender and event or delivery ids, never a signature. */
+  headers: Record<string, string>;
+  bytes: number;
+  /** Up to 16,000 characters: a longer JSON body has its longest strings shortened, any other is cut (`cut`). */
+  body: string;
+  cut: boolean;
+  /** Not text: nothing of its body was kept. */
+  binary: boolean;
+  test: boolean;
 }
 
 export interface RoutineInput {
@@ -4319,10 +6060,10 @@ export interface RoutineInput {
   trigger:
     | { type: "schedule"; phrase: string; timezone?: string }
     | { type: "schedule"; rule: ApiRule }
-    | { type: "event"; event: RoutineEvent }
+    | { type: "event"; event: RoutineEvent; github?: GitHubRoutineFilter }
     | { type: "once"; at: string; timezone?: string }
     | Omit<RoutineEmailTrigger, "status">
-    | { type: "webhook"; methods?: RoutineHookMethod[] }
+    | { type: "webhook"; methods?: RoutineHookMethod[]; groupBy?: string | null; trusted?: boolean }
     | Omit<RoutineConnectorTrigger, "status" | "lastError">;
   /** Ignored: every routine acts (ADR 0109). */
   access?: RoutineAccess;
@@ -4336,7 +6077,26 @@ export type RoutinePatch = Partial<Omit<RoutineInput, "name">> & {
   active?: boolean;
   /** Replaces its own actions: taking one away is what undoes "Sempre nesta rotina". */
   ownActions?: string[];
+  /** "Pode virar hábito" (ADR 0317): on, its agent may be asked for one; off retires its habit at once. */
+  scriptsAllowed?: boolean;
+  /** The model its runs think with (ADR 0331): `auto` or one its agent's AI offers; null: its agent's. */
+  model?: string | null;
+  /** `false` stops telling its person on their outside chat; `true` takes that back, and never starts it. */
+  toldThere?: boolean;
 };
+
+/** `GET …/routines/{id}/model`: what it may think with, for who may change it. */
+export interface RoutineModelView {
+  brain: BrainKind;
+  /** Its agent's model: `auto`, one, or null for its brain's default. */
+  agentModel: string | null;
+  /** Its computer brain with its models; empty on the API, whose models are the catalog's. */
+  options: BrainOption[];
+  /** The coding plan of its agent's account; on the API, whose models its key calls. */
+  provider: string | null;
+  /** On the API through an endpoint of the workspace: the key its models belong to. */
+  endpointKey: string | null;
+}
 
 /** Natural language → cron, in the workspace time zone (the backend decides). */
 export type ScheduleParse =
@@ -4357,7 +6117,14 @@ export interface CalendarEvent {
   participants: Actor[];
   /** Each invited person's answer. */
   rsvp: (Actor & { status: "needs_action" | "accepted" | "declined" })[];
+  /** Null too for a channel the viewer may not see. */
   channelId: string | null;
+  /** Held as a call in `channelId`: Join opens that channel's call (absent on an older server). */
+  call?: boolean;
+  /** Who is in that call, from 5 minutes before the event starts until it ends. */
+  inCall?: Actor[];
+  /** Why Lodi couldn't join this date's outside meeting: an error's code (`errorText`). */
+  joinError?: string | null;
   issueId: string | null;
   createdBy: Actor;
   /** Structured recurrence (`freq` once = a single event); day and time come from the event. */
@@ -4390,6 +6157,8 @@ export type CalendarEventPatch = Partial<
     | "participants"
     | "rule"
     | "location"
+    | "channelId"
+    | "call"
   >
 >;
 
@@ -4406,6 +6175,12 @@ export interface CalendarProposal {
   /** "livre para todos". */
   note: string | null;
   status: "pending" | "confirmed" | "dismissed";
+  /** Its place; null when it holds a meeting's link, which the card never shows (absent on an older server). */
+  location?: string | null;
+  /** The outside meeting it would be held in. */
+  meeting?: "meet" | "teams" | null;
+  /** The channel it would be held in as a call. */
+  callChannelId?: string | null;
 }
 
 export interface CalendarReminder {
@@ -4433,6 +6208,30 @@ export interface CalendarRange {
   proposals: CalendarProposal[];
 }
 
+/** An event of the viewer's own Google Calendar: only shown, and changed at Google. */
+export interface ExternalEvent {
+  id: string;
+  /** "" when it has none. */
+  title: string;
+  start: string;
+  end: string;
+  allDay: boolean;
+  /** All-day events: `YYYY-MM-DD`, the end inclusive. */
+  startDate: string | null;
+  endDate: string | null;
+  location: string | null;
+  /** The Google Meet it is held in, where its location names no meeting. */
+  meetUrl: string | null;
+  /** Its page at Google. */
+  url: string | null;
+}
+
+export interface ExternalCalendar {
+  events: ExternalEvent[];
+  /** The connection to sign in to again: until then there is nothing to show. */
+  reconnectId: string | null;
+}
+
 export interface CalendarEventInput {
   title: string;
   description?: string;
@@ -4444,6 +6243,8 @@ export interface CalendarEventInput {
   recurrence: Recurrence;
   participants: Actor[];
   channelId?: string | null;
+  /** Hold it as a call in `channelId`. */
+  call?: boolean;
   issueId?: string | null;
   rule?: ApiRule | null;
   location?: string | null;
@@ -4469,6 +6270,11 @@ export interface AccessTool {
   scope: string;
   /** Always asks a person, whatever the grant. */
   sensitive: boolean;
+  /**
+   * What an "Aprovar sempre" rule keeps it by (`ApprovalRule.tool`), and what `approvals.addRule` takes. Absent: it never
+   * asks, each action it runs is approved on its own card, or the server is older.
+   */
+  rule?: string;
   state: AccessState;
 }
 
@@ -4492,6 +6298,11 @@ export interface AgentAccess {
     custom: boolean;
     state: AccessState;
     scopes: AccessScope[];
+    /**
+     * A personal connection's person; null or absent: the team's. Someone else's comes (with `others`) only while the
+     * agent holds some of it, with no scopes: it can only be taken off (`connectors[id]: false`).
+     */
+    ownerUserId?: string | null;
   }[];
 }
 
@@ -4568,11 +6379,85 @@ export interface Skill {
     agentId?: string | null;
     /** A person chose this update while it waited: Desfazer makes it wait again. */
     waited?: boolean;
+    /** A change a person asked for in words: who asked. */
+    byUserId?: string | null;
   } | null;
   /** "Agentes melhoram as skills sozinhos" set for this skill; null: the workspace's setting. */
   agentsImprove?: boolean | null;
+  /** Its name for people, written when installed or made; null until then (older servers leave it out): show `name`. */
+  title?: string | null;
+  /** When to use it, one line for people; null until written. */
+  summary?: string | null;
+  /** One of the app's icons that fits it. */
+  icon?: string | null;
+  /** A person named it. */
+  titleByPerson?: boolean;
+  /** The library's list: the active agents with it on, by name. */
+  agentIds?: string[];
+  /** The library's list: how many times agents loaded it in the last 7 days. */
+  weekUses?: number;
   createdAt: string;
   updatedAt: string;
+}
+
+/** One time a skill was used: where (null where the viewer isn't in that conversation), by which agent and when. */
+export interface SkillUse {
+  at: string;
+  agentId: string;
+  channelId: string | null;
+  channelKind: string | null;
+  channelName: string | null;
+  threadId: string | null;
+  messageId: string | null;
+  excerpt: string | null;
+}
+
+/** A line of a skill's history, newest first. */
+export interface SkillEvent {
+  id: string;
+  at: string;
+  kind: "created" | "installed" | "edited" | "rewritten" | "link" | "agent" | "restored" | "undone";
+  by: { type: "person" | "agent"; id: string } | null;
+  words: string | null;
+  before: string | null;
+  after: string | null;
+  /** The newest change still in place: `undoUpdate` takes it back. */
+  undoable: boolean;
+  undone: boolean;
+}
+
+/** A change Lodi wrote for a skill, nothing saved: applied with `saveText` on `version`, the one it was written on. */
+export interface SkillProposal {
+  description: string;
+  body: string;
+  version: number;
+}
+
+/** A skill written from a person's words, to read before saving it. */
+export interface SkillDraft {
+  name: string;
+  title: string;
+  summary: string;
+  icon: string;
+  description: string;
+  body: string;
+  /** The workspace's apps it uses, and which of the chosen agents don't use each yet. */
+  apps: { id: string; label: string; missing: string[] }[];
+}
+
+export interface SkillDraftInput {
+  words: string;
+  agentIds?: string[];
+  personal?: boolean;
+  /** With `change`: the draft to change. */
+  draft?: Pick<SkillDraft, "name" | "description" | "body">;
+  change?: string;
+}
+
+/** A library skill that would help an agent, and why. */
+export interface SkillSuggestion {
+  skillId: string;
+  why: string;
 }
 
 /**
@@ -4628,6 +6513,9 @@ export interface SkillDetail extends Skill {
   pending?: SkillPending | null;
   /** The agents' changes to its text, the last 20 (older servers leave it out). */
   changes?: SkillAgentChange[];
+  /** Its page: its last uses and what changed (older servers leave them out). */
+  uses?: SkillUse[];
+  history?: SkillEvent[];
 }
 
 /** A skill a GitHub link holds, offered to pick when it holds several. */
@@ -4638,6 +6526,8 @@ export interface SkillChoice {
   description: string;
   /** A skill of this name is installed (it becomes a new version of it) or was removed (it comes back, on for nobody). */
   replaces?: "installed" | "removed";
+  /** Another skill the link holds has this name: only one of them may be picked. */
+  sameName?: true;
 }
 
 /** A skill a GitHub link holds that can't be installed: its folder and the server's refusal. */
@@ -4663,6 +6553,9 @@ export type SkillVia = "github_app" | "github";
 /** `GET …/agents/{id}/skills`: every skill of the library, with whether this agent has it. */
 export interface AgentSkill extends Skill {
   enabled: boolean;
+  /** How many times this agent loaded it in the last 7 days (older servers leave it out). */
+  agentWeekUses?: number;
+  agentLastUsedAt?: string | null;
 }
 
 /** "Escrever": a skill made here. */
@@ -4686,6 +6579,8 @@ export interface SkillPatch {
   autoUpdate?: boolean;
   /** Agents improve it by themselves; null follows the workspace. */
   agentsImprove?: boolean | null;
+  /** Its name for people; empty gives it back to the summary model. */
+  title?: string;
 }
 
 /** The workspace's skill settings: "Agentes melhoram as skills sozinhos" (on by default). */
@@ -4703,27 +6598,81 @@ export interface LearnedSkill extends Skill {
   canRevert: boolean;
 }
 
-// ── Agent computer and Run code settings: apps/server/src/routes/app/sandboxes.ts ──
-
-export interface SandboxSettings {
-  enabled: boolean;
-  execTimeoutSeconds: number;
-  maxTimeoutSeconds: number;
-  /** Ask a person before running code. */
-  requireApproval: boolean;
-}
-
-export type SandboxSettingsInput = Partial<Pick<SandboxSettings, "enabled" | "execTimeoutSeconds" | "requireApproval">>;
-
 /** `GET …/agents/{id}/computer`: which computer the agent uses (ADR 0025). */
 export interface AgentComputer {
   target: ComputerTarget;
+  /** For whoever owns or manages the agent on a connected computer; absent from an older server. */
+  ownMcp?: AgentOwnMcp | null;
 }
+
+/** One MCP server of whoever connected the agent's computer (runner protocol 100), as the agent page shows it. */
+export interface AgentOwnMcpServer {
+  name: string;
+  type: "stdio" | "http" | "sse";
+  /** Variables its config leaves empty or as `${VAR}`: what a Vault key could fill. */
+  needs?: string[];
+  /** Variables it names only as `${VAR:-default}`: nothing is missing (absent from an older server or runner). */
+  optional?: string[];
+  /** Its tools, as a turn that loaded it last listed them (runner protocol 103); absent until one did. */
+  tools?: string[];
+  on: boolean;
+  /** The Vault keys (variable names) picked for it by hand. */
+  keys: string[];
+  /** Variables it waits for that a Vault key of the same name fills by itself (absent from an older server). */
+  auto?: string[];
+  /** Variables it waits for that no Vault key fills yet. */
+  missing?: string[];
+  /** Its tools this agent doesn't get. */
+  hidden?: string[];
+}
+
+/**
+ * "Use this computer's own MCP servers": the agent's Claude Code loads them, picked one by one where the computer
+ * reports them (`servers`), else all or none (`on`). `blocked`: why it can't now (not Claude Code, agents work as
+ * their own users there, a saved sign-in on an older program, an older agentes.chat program there). The fields after
+ * `blocked` are absent from an older server.
+ */
+export interface AgentOwnMcp {
+  on: boolean;
+  blocked: "brain" | "system" | "sign_in" | "runner" | null;
+  servers?: AgentOwnMcpServer[];
+  /** The viewer connected the computer: they add servers and keys; anyone who manages the agent removes. */
+  canAdd?: boolean;
+  /** Vault keys shared with the agent the viewer may pick; null when the agent may not see the Vault. */
+  vaultKeys?: string[] | null;
+  /** The saved sign-in it thinks with (whose plan these servers' data reaches); null: the computer's own. */
+  plan?: { label: string; owner: string | null } | null;
+}
+
+/** One server as `PUT …/computer/own-mcp` takes it: its hand-picked keys and the tools it hides from the agent. */
+export type AgentOwnMcpPick = { name: string; keys?: string[]; hidden?: string[] };
+
+/** `PUT …/computer/own-mcp`: every server or none, or these servers with their keys and hidden tools. */
+export type AgentOwnMcpChange = { on: boolean } | { servers: AgentOwnMcpPick[] };
 
 // ── Connected computers (ADR 0025; apps/server/src/routes/machines.ts) ──────
 
 /** No computer, or a machine someone connected with the runner. */
 export type ComputerTarget = { kind: "none" } | { kind: "machine"; machineId: string; name: string; online: boolean };
+
+/**
+ * Where the viewer's own right hand works (ADR 0175, amendment of 2026-12-02): the workspace's computer, or one they
+ * connected. `fallback`: back on the workspace's because the one picked is `gone` or their `role` lost the key.
+ */
+export interface RightHandPlace {
+  current: { machineId: string; own: boolean } | null;
+  fallback: { reason: "gone" | "role"; name: string | null } | null;
+  workspace: { machineId: string; name: string; online: boolean } | null;
+  canPick: boolean;
+  computers: {
+    machineId: string;
+    name: string;
+    os: string;
+    online: boolean;
+    /** Who besides the viewer may use it. */
+    audience: "owner" | "people" | "everyone";
+  }[];
+}
 
 export type MachineOs = "linux" | "darwin" | "windows" | "other";
 
@@ -4731,11 +6680,42 @@ export type MachineOs = "linux" | "darwin" | "windows" | "other";
 export type MachineKind = "connected" | "host" | "managed";
 
 /** `GET …/machines`: a computer connected with `agentes-runner`. */
+export type MachineOfflineCause = "unresponsive" | "stopped" | "dropped";
+
 export interface Machine {
   id: string;
   /** The public address measured through an agent process, absent on older runners. */
   egress?: { ip: string; country?: string; at: string } | null;
   networkTransition?: { state: "draining" | "restart_required"; deadline: string; agents: string[] } | null;
+  /**
+   * ADR 0237, a computer that borrows (the workspace's own; on a self-hosted server, its own computer too): the
+   * person's computer whose internet its agents' web traffic uses now, and who connected it. Null or absent: its usual
+   * way out.
+   */
+  egressVia?: { machineId: string; name: string; userName: string | null } | null;
+  /**
+   * ADR 0237 amendment 2026-11-27 c, the workspace's own computer: its agents use only this person's computer's
+   * internet, and it is offline, or online passing nothing on (`stalled`), so they have none now. Null or absent: they
+   * have internet.
+   */
+  egressOffline?: {
+    machineId: string;
+    name: string;
+    userName: string | null;
+    stalled?: boolean;
+    /** Who connected it: they, and who configures the workspace, may go back to the usual connection. */
+    userId?: string | null;
+  } | null;
+  /**
+   * A computer that borrows: the person's computer its agents used only the internet of was removed lately, which ended
+   * that. Null, or absent from an older server: nothing to say.
+   */
+  egressOnlyEnded?: { name: string; at: string } | null;
+  /**
+   * Its agents wait for its internet now (`agentsReach`): `own` its own connection is down (a person's computer or a
+   * server), `ours` our side reconnects the workspace's computer. Null or absent: nothing waits on it.
+   */
+  noInternet?: "own" | "ours" | null;
   /**
    * The workspace's own computer, online, has its agents waiting for their way out: none of the proxies its network
    * requires works now, so their connections are refused for a while. Absent from an older server: they don't wait.
@@ -4747,21 +6727,45 @@ export interface Machine {
    * OS and arch are blank.
    */
   kind?: MachineKind;
-  /** Runner connected now (`machine.status` events). */
+  /** Runner connected now (`machine.status` events), or asleep in standby: people never see it sleep. */
   online: boolean;
   /**
-   * ADR 0161: the workspace's own computer is asleep in standby, offline by design: it wakes when something wants it,
-   * and opens as it does. Absent from an older server: not in standby.
+   * ADR 0161: the workspace's own computer is asleep in standby: it wakes when something wants it, and its screen
+   * opens as it does. False again (and `online` the runner's) once a wake failed to bring it back in time. Absent
+   * from an older server: not in standby.
    */
   standby?: boolean;
+  /** The workspace's own computer is away for what we do to it (`maintenance` says what). Absent: it isn't. */
+  moving?: boolean;
+  /** What we do to the workspace's own computer now, said instead of offline (ADR 0257). Absent: nothing. */
+  maintenance?: ComputerMaintenance | null;
+  /**
+   * Why it is offline, from its runner's last close: `unresponsive` (no network, or too busy to answer), `stopped`
+   * (its runner stopped), `dropped` (the link dropped). Null or absent: online, the workspace's own, or unknown.
+   */
+  offlineCause?: MachineOfflineCause | null;
+  /** Offline because the computer was connected to another workspace, never named (absent: an older server). */
+  movedAway?: boolean;
   lastSeenAt: string | null;
   hostname: string;
   /** `linux`, `darwin`, `windows` or `other` (`MachineOs`). */
   os: string;
   arch: string;
+  /** Its maker's model (`Mac mini`) and kind of box, which its portrait is drawn by. Null or absent: unknown. */
+  model?: string | null;
+  formFactor?: FormFactor | null;
   /** `system`: each agent works as its own OS user, in its own folder (ADR 0057). Absent on older servers: `single`. */
   mode?: "system" | "single";
   runnerVersion: string;
+  /** Its runner's machine protocol (`MACHINE_PROTOCOL_VERSION` of the runner it runs). Absent on older servers. */
+  protocol?: number;
+  /**
+   * Its runner is behind this server: `command`, its owner runs `agentes-runner update` there; `installer`, the
+   * install command again, as root. Null or absent (an older server): nothing to update from here.
+   */
+  update?: "command" | "installer" | null;
+  /** The agentes.chat app runs it; `false`: installed from the Terminal. Absent from an older server. */
+  app?: boolean;
   /** ADR 0110: its runner can hold browser profiles; `false`: update the computer. */
   browserProfiles?: boolean;
   /** `false`: started with `--no-exec` (files and uploads only). */
@@ -4784,6 +6788,8 @@ export interface Machine {
   remotePause?: boolean;
   /** Who paired it turns its tools on from the apps (`POST …/access/allow`); `false` or absent: its app is too old. */
   accessAllow?: boolean;
+  /** A folder can be asked for from here (`POST …/access/pick`): the agentes.chat app runs it and the person there picks it. */
+  folderPick?: boolean;
   /**
    * Its coding CLIs are looked for again from the apps (`POST …/clis/check`) and installed there by who paired it
    * (`…/cli-install`); `false` or absent: its app is too old, or it is the workspace's own computer.
@@ -4794,10 +6800,33 @@ export interface Machine {
    * `CLI_GIT_MISSING`; null or absent for people who don't manage it.
    */
   cliErrors?: Partial<Record<string, string>> | null;
+  /**
+   * ADR 0228 §6: the coding CLIs its runner fetches by itself there (`claude`, `codex`, `cursor`, `opencode`, `grok`,
+   * `antigravity`), so one not installed or too old is no reason to refuse it; absent or empty from an older runner.
+   */
+  cliFetchable?: string[];
+  /** Where each fetch of a coding CLI stands there (`CliFetch`), by CLI; live as `machine.updated` with `cliFetch`. */
+  cliFetch?: Partial<Record<string, CliFetch>> | null;
+  /**
+   * Windows: what holds Codex's commands there: `mxc`, `unelevated` (Codex's own sandbox where MXC is missing: writes
+   * held to the agent's folders, the internet only partly blocked) or `none` (nothing could). Null or absent elsewhere,
+   * until its runner knows, or from an older server.
+   */
+  codexSandbox?: "mxc" | "unelevated" | "none" | null;
+  /**
+   * Linux: Gemini's own commands don't run there, since its CLI's sandbox doesn't start. `program`: what an AppArmor
+   * profile has to let through, where that is what holds it. Null or absent where they run, or until its runner knows.
+   */
+  geminiHeld?: { program: string | null } | null;
   /** ADR 0036 §8 (protocol 10): what the machine allows, as last reported. Absent until the machine reports it. */
   access?: MachineAccess | null;
   /** ADR 0040 (protocol 12): whether the agent browser can run there; null or absent when its runner doesn't say. */
   browser?: MachineBrowser | null;
+  /**
+   * ADR 0058 (protocol 18): whether the agents' desktops can run there; `reason`, in the runner's words, says what to
+   * install. Null or absent when its runner doesn't say.
+   */
+  desktop?: { available: boolean; reason: string | null; code?: string | null } | null;
   /**
    * ADR 0062 (protocol 21): whether agents can use their own desktops there (only where each agent is its own OS
    * user); `reason`, in the runner's words, says what is missing. Null or absent when its runner doesn't say.
@@ -4807,7 +6836,26 @@ export interface Machine {
    * ADR 0115: its workspace disk (free GB, share in use) and the shared folder's size (GB, measured hourly), as its
    * runner last said; null or absent for people who don't manage it, or when its runner doesn't say.
    */
-  disk?: { freeGb: number; use: number | null; sharedGb: number | null } | null;
+  disk?: {
+    freeGb: number;
+    use: number | null;
+    sharedGb: number | null;
+    /** The disk's size; null or absent from an older runner. */
+    sizeGb?: number | null;
+    /** What takes it by kind (GB), measured every few hours on the workspace's own computer; null elsewhere. */
+    parts?: DiskParts | null;
+    /** What each agent's home holds (GB by agent id, the largest few hundred), measured with `parts`; null elsewhere. */
+    agents?: Record<string, number> | null;
+  } | null;
+}
+
+/** What takes a computer's disk, by kind, in GB (`Machine.disk.parts`). */
+export interface DiskParts {
+  projects: number;
+  apps: number;
+  agents: number;
+  caches: number;
+  system: number;
 }
 
 /** Whether the organization uses the server's own computer (`GET …/machines/host`). */
@@ -4863,6 +6911,10 @@ export interface MachineBrowser {
   reason: string | null;
   /** That reason as a code the apps word (`machineReasonText`); absent from older servers, null from older runners. */
   code?: string | null;
+  /** No Google Chrome there, nor the runner's own Chrome for Testing: its agents' browsers fail. Absent from older servers. */
+  chromeMissing?: boolean;
+  /** `chrome` is the runner's own Chrome for Testing, since the computer has no browser of its own. */
+  chromeForTesting?: boolean;
 }
 
 /**
@@ -4877,7 +6929,15 @@ export interface MachinePause {
 }
 
 /** A tool the person turns on or off on the machine. */
-export type MachineToolName = "claude" | "codex" | "cursor" | "opencode" | "grok" | "antigravity" | "commands";
+export type MachineToolName =
+  | "claude"
+  | "codex"
+  | "cursor"
+  | "opencode"
+  | "grok"
+  | "antigravity"
+  | "devin"
+  | "commands";
 
 /** A folder allowed on the machine and the agents (ids) that may use it; empty: allowed, no agent yet. */
 export interface MachineFolderGrant {
@@ -4892,7 +6952,7 @@ export interface MachineAccess {
    * `browser` (ADR 0040): the agent browser; absent on runners before protocol 12 (off). `desktop` and
    * `terminal` (ADR 0058): the agents' desktops and terminals; absent before protocol 18 (off).
    */
-  tools: Record<Exclude<MachineToolName, "cursor" | "opencode" | "grok" | "antigravity">, boolean> & {
+  tools: Record<Exclude<MachineToolName, "cursor" | "opencode" | "grok" | "antigravity" | "devin">, boolean> & {
     /** Protocol 36 (ADR 0114): Cursor's CLI; absent on older runners, where it follows Codex's. */
     cursor?: boolean;
     /** Protocol 39 (ADR 0132): OpenCode's CLI; absent on older runners, where it follows Codex's. */
@@ -4901,6 +6961,8 @@ export interface MachineAccess {
     grok?: boolean;
     /** Protocol 44 (ADR 0143): the Antigravity CLI; absent on older runners, where it follows Codex's. */
     antigravity?: boolean;
+    /** Protocol 89 (ADR 0253): the Devin CLI; absent on older runners, where it is off. */
+    devin?: boolean;
     browser?: boolean;
     desktop?: boolean;
     terminal?: boolean;
@@ -4914,14 +6976,114 @@ export interface MachineAccessReduce {
   disableTool?: MachineToolName | "browser" | "desktop" | "terminal";
 }
 
+/** A proxy for agents as the apps see it (ADR 0262): never its user or password. */
+export interface AgentProxyView {
+  /** `socks5://host:1080`. */
+  label: string;
+  scheme: "http" | "https" | "socks5";
+  host: string;
+  port: number;
+  hasAuth: boolean;
+  updatedAt: string;
+}
+
+/** The workspace's proxy for agents and each computer's own, by its id. */
+export interface AgentProxies {
+  workspace: AgentProxyView | null;
+  computers: Record<string, AgentProxyView>;
+}
+
+/** Where agents come out through a proxy, or why the test didn't get through. */
+export type AgentProxyTest =
+  | { ok: true; ip: string; country: string | null }
+  | { ok: false; reason: "unreachable" | "auth" | "refused" };
+
+/** One DNS record of the workspace's own domain, to add where the domain is managed. */
+export interface EmailDomainRecord {
+  type: "TXT" | "MX";
+  /** The whole name. */
+  name: string;
+  /** `name` without the zone, as most DNS providers want it typed; `@` for the zone itself. */
+  host: string;
+  value: string;
+  /** An MX record's. */
+  priority: number | null;
+  purpose: "sign" | "return" | "receive" | "policy" | "proof";
+  /** Recommended, and never waited for. */
+  optional: boolean;
+  /** As of `checkedAt`. */
+  found: boolean;
+  /**
+   * On the one for receiving: another mail server that gets the domain's email first, or as often, so its MX record has
+   * to be removed. `.` is a record that says the domain takes no email. `found` says whether ours is there beside it.
+   */
+  conflict?: string;
+}
+
+/** The workspace's own domain for its agents' email (ADR 0333). */
+export interface EmailDomain {
+  domain: string;
+  /**
+   * `broken`: its records are gone, so emails from it wait. `expired`: never finished, or broken for 30 days, and its
+   * agents are off it; adding it again gives new records.
+   */
+  state: "pending" | "ready" | "broken" | "expired";
+  /** The agents' addresses are on it. */
+  inUse: boolean;
+  /** Agents whose address is still on its way. */
+  moving: number;
+  /** The DNS zone it is managed in. */
+  zone: string;
+  /** The zone's name servers, which tell where it is managed (`dnsHost`); null or absent when they couldn't be read. */
+  nameServers?: string[] | null;
+  /**
+   * Null while they are being made, and once it expired. Null on a `ready` or `broken` one: the email provider lost the
+   * domain, and no record brings it back. It has to be removed and added again.
+   */
+  records: EmailDomainRecord[] | null;
+  checkedAt: string | null;
+  /** When a pending one is given up. */
+  expiresAt: string | null;
+  /** Its records were all there once: an `expired` one was let go for losing them, not never finished. */
+  wasReady: boolean;
+}
+
+/**
+ * "Pedir para falar" (`talk_request`): a person asked to talk to an agent their message named that doesn't answer them
+ * yet. `once` let the agent answer that message, `always` added them to its "Quem pode falar", `denied` kept it quiet.
+ */
+export interface TalkAsk {
+  id: string;
+  agentId: string;
+  channelId: string;
+  messageId: string;
+  requesterUserId: string;
+  status: "pending" | "once" | "always" | "denied";
+  decidedByUserId: string | null;
+  /** On my own asks: whom it went to (the agent's owner, else who manages it). */
+  sentTo: string[];
+  /** I may decide it here. */
+  canDecide: boolean;
+  createdAt: string;
+}
+
 /** "Pedir a um admin" (`POST …/admin-asks`): what the asker can't do here themselves. */
 export type AdminAsk =
   | { what: "channel_agent"; channelId: string; agentId: string }
   | { what: "create_agents" }
-  | { what: "webhook"; provider: "github" | "sentry" };
+  | { what: "webhook"; provider: "github" | "sentry" }
+  /** The server's owner, to choose what turns voice into text. */
+  | { what: "voice" }
+  /** Who manages connectors, to connect what an agent's Connect card (its message) names. */
+  | { what: "connector"; messageId: string }
+  /** The same, for a service by its id in the catalog, or a server by its address. */
+  | { what: "connector"; connector: string };
 
 /** A switch on a computer (`RunnerTools`' keys): `POST …/access/allow` turns one on, `…/access/reduce` off. */
 export type MachineTool = MachineToolName | "browser" | "desktop" | "terminal";
+
+/** What kind of box a computer is, as its runner read it. */
+export type FormFactor = "laptop" | "desktop" | "server";
 
 /** Approximate location of the computer that asked for a code (best effort, from its IP). */
 export type DeviceLocation = string | { city?: string | null; region?: string | null; country?: string | null };
@@ -4932,12 +7094,19 @@ export interface DeviceRequest {
   os: string;
   arch: string;
   hostname: string;
+  /** Its maker's model (`Mac mini`), which its portrait is drawn by. Null or absent (an older server): unknown. */
+  model?: string | null;
   version: string;
   approxLocation?: DeviceLocation | null;
   createdAt: string;
   expiresAt: string;
   /** The code brings back this machine (same name, permissions and agents); only for people who may manage it. */
   reconnect?: { machineId: string; name: string; orgId: string; orgName: string };
+  /**
+   * The computer is connected to a workspace now: confirming it in another takes it from there. `orgId` only when the
+   * person is a member of that one (absent: an older server, or not connected).
+   */
+  connected?: { orgId: string | null };
 }
 
 /** `GET /api/desktop/latest?target=&arch=` (ADR 0036 §9): the newest app build. */
@@ -4956,7 +7125,7 @@ export interface DesktopRelease {
 }
 
 /** A computer brain that runs on a connected machine. */
-export type ComputerBrain = "claude_code" | "codex" | "cursor" | "opencode" | "grok" | "antigravity";
+export type ComputerBrain = "claude_code" | "codex" | "cursor" | "opencode" | "grok" | "antigravity" | "devin";
 
 /** An agent waiting for an offline computer, and what it has waiting. */
 export interface OutageAgent {
@@ -4975,6 +7144,9 @@ export interface MachineOutage {
   /** The workspace's own computer (ADR 0056 §10). */
   managed?: boolean;
   offlineSince: string;
+  /** The workspace's own computer is away for what we do to it: it comes back by itself. Absent: it isn't. */
+  moving?: boolean;
+  maintenance?: ComputerMaintenance | null;
   agents: OutageAgent[];
   /** Runs parked until the computer (or another one) can take them. */
   waitingRuns: number;
@@ -5040,6 +7212,8 @@ export interface QueueWaiting extends QueueAccess {
   estimatedStartAt: string | null;
   /** Who it waits for: for the head, the running turn expected to end first; behind it, the agents ahead in line. */
   after: string[];
+  /** When it started waiting for room; null or absent (an older server): not known. */
+  since?: string | null;
 }
 
 /** `GET …/machines/{machineId}/queue`: a computer's line; `computer.queue` org events say it changed. */
@@ -5075,6 +7249,13 @@ export interface UsageQueue {
   resetsAt: string | null;
   /** A plan's line: when its plan was last read or asked about (absent: an older server). */
   checkedAt?: string | null;
+  /**
+   * A plan's line: the account it waits on, another than the agent's own when its run went on with the next account
+   * (ADR 0041 §6); null: the computer's own sign-in, or a budget (absent: an older server).
+   */
+  account?: { id: string; label: string } | null;
+  /** Every account of the order is at its limit: how many (`resetsAt`: when the first resets); null otherwise. */
+  chain?: number | null;
   /** Other agents in the same plan's line. */
   sharedWith: string[];
   rows: UsageQueueRow[];
@@ -5112,14 +7293,27 @@ export interface UsageQueueClosedRow {
 export interface ComputerQueue {
   machineId: string;
   name: string;
+  /** It is away for what we do to it: the line waits for it. Absent: it isn't. */
+  moving?: boolean;
+  maintenance?: ComputerMaintenance | null;
   working: QueueWorking[];
   waiting: QueueWaiting[];
+  /** A provider's computer where a run waits because its memory is short: a bigger one would help. Absent: no. */
+  full?: boolean;
 }
 
 /** `GET …/machines/outages`. */
+/** Why a computer's agents have no internet (`agentsReach`). */
+export type NoInternetCause = "lent_offline" | "lent_stalled" | "ours" | "own";
+
 export interface MachineOutages {
   outages: MachineOutage[];
   targets: OutageTarget[];
+  /**
+   * Computers online whose agents wait for the internet, with those agents: never outages (no banner, no "went
+   * offline"), only the agents' presence reads them. Absent from an older server.
+   */
+  noInternet?: { machineId: string; cause: NoInternetCause; agentIds: string[] }[];
 }
 
 /** `POST …/machines/{machineId}/move-agents`. */
@@ -5135,6 +7329,28 @@ export interface MoveAgentsResult {
   resumed: number;
   /** Runs that keep waiting for the old computer (they already changed files there). */
   stillWaiting: number;
+  /** Moved agents whose plan is signed in only on the old computer (`kind`, a coding plan's `provider`). */
+  planDropped?: PlanDropped[];
+}
+
+/** An agent moved without its plan: it stays signed in on the computer it left. */
+export interface PlanDropped {
+  agentId: string;
+  kind: MachineAccountKind;
+  provider: string | null;
+}
+
+/**
+ * A runner's fetch of a coding CLI's pinned build (ADR 0228 §6): `fetching` (`done` bytes of `total`, null while
+ * unknown), `ready`, or `failed` with why: `offline`, `hash_mismatch` (not the vendor's build, so never used),
+ * `no_build` (none for that system), `disk_full`, or `failed`.
+ */
+export interface CliFetch {
+  state: "fetching" | "ready" | "failed";
+  version: string;
+  done?: number;
+  total?: number | null;
+  reason?: "offline" | "hash_mismatch" | "no_build" | "disk_full" | "failed";
 }
 
 /** Org events about connected computers. */
@@ -5152,6 +7368,8 @@ export type MachineEvent =
       accounts?: true;
       /** `true`: the coding CLIs it found changed (protocol 41); refetch the agents' brain settings. */
       executors?: true;
+      /** ADR 0228 §6: a fetch of a coding CLI moved on, ended or failed there (by CLI), patched in place. */
+      cliFetch?: Partial<Record<string, CliFetch>>;
     }
   /** ADR 0036: a new pause state or access reported by the machine (also accepted inside `machine.updated`). */
   | { type: "machine.state"; machineId: string; paused?: MachinePause | null }
@@ -5276,6 +7494,53 @@ export interface WikiImportResult {
   failed: { title: string; reason: "title" | "too_long" }[];
 }
 
+export type WikiGitHost = "github" | "gitlab" | "bitbucket" | "git";
+export interface WikiGitConflict {
+  id: string;
+  path: string;
+  pageId: string;
+  kind: string;
+  at: string;
+}
+export interface WikiGitConflictDetail extends WikiGitConflict {
+  revision: string;
+  wikiBody: string;
+  gitBody: string;
+  baseBody: string | null;
+}
+export type WikiGitResolution = { revision: string } & ({ choice: "wiki" | "git" } | { choice: "merge"; body: string });
+export interface WikiGitSync {
+  id: string;
+  connectionId: string;
+  host: WikiGitHost;
+  repoPath: string;
+  branch: string;
+  directory: string;
+  enabled: boolean;
+  intervalMinutes: number;
+  lastSyncedAt: string | null;
+  lastCommit: string | null;
+  lastError: string | null;
+  running: boolean;
+  pendingCount: number;
+  pending: { id: string; title: string; folder: string }[];
+  conflicts: WikiGitConflict[];
+}
+export interface WikiGitSyncInput {
+  connectionId: string;
+  repoPath: string;
+  branch: string;
+  directory?: string;
+  intervalMinutes?: number;
+  enabled?: boolean;
+}
+export interface WikiGitSyncResult {
+  pulled: number;
+  pushed: number;
+  conflicts: number;
+  lastCommit: string | null;
+}
+
 /**
  * Everything an import can create, in one shape for every source (ADR 0055).
  * The app parses another product's files into it where the person is (their
@@ -5303,12 +7568,14 @@ export interface MigrationBundle {
   notes: BundleNote[];
   /** What the person does afterwards: connect an app, add a key, sign in. */
   todo: BundleTodo[];
-  /** What doesn't come along, as labels only. */
-  leftOut: { kind: string; label: string }[];
+  /** What doesn't come along: labels, with why when our export knows (`reason`, a code such as `private_or_archived_channel`). */
+  leftOut: { kind: string; label: string; reason?: string }[];
 }
 
 export interface BundleAgent {
   key: string;
+  /** The workspace's right hand (ADR 0137): an import never makes one, what it brings lands on the importer's own. */
+  builtin?: "right_hand";
   name: string;
   handle: string;
   role: string;
@@ -5318,6 +7585,13 @@ export interface BundleAgent {
   appearance: { color?: string; eyes?: string; accessory?: string };
   /** Keys in `skills` this agent had on. */
   skills: string[];
+  /**
+   * How much it asks, from the source's approval mode, when it is made. `never` only from a team file the person
+   * exported themselves, and the server sets it only for who manages agents.
+   */
+  approvals?: "always" | "never";
+  /** Its department's name there, when it is made: the plan says which one it goes to (`ImportItemResult.department`). */
+  department?: string;
 }
 
 export interface BundleSkill {
@@ -5341,7 +7615,15 @@ export interface BundleRoutine {
   prompt: string;
   /** Key of a channel in the bundle; null posts in the importer's DM with the agent. */
   channel: string | null;
-  trigger: { cron: string; timezone: string | null } | { rule: ApiRule } | { at: string };
+  /** A schedule, a call to an address of its own (made new here), or an event this server has. */
+  trigger:
+    | { cron: string; timezone: string | null }
+    | { rule: ApiRule }
+    | { at: string }
+    | { webhook: true }
+    | { event: "github.pr_opened" };
+  /** It was off where it comes from, so it arrives off. Only when it is made: an update keeps it as the person left it. */
+  paused?: boolean;
 }
 
 export interface BundleNote {
@@ -5354,7 +7636,12 @@ export interface BundleNote {
 }
 
 export interface BundleTodo {
-  kind: "connection" | "app" | "secret" | "model" | "file";
+  /**
+   * `webhook`: a routine that now has an address of its own here, to give the app that called the old one. `path`: a
+   * file or folder an agent's instructions point at that the import didn't bring. `computer`: something to set up on
+   * the agent's computer: a folder it worked in (`label` an absolute path) or a local MCP server (`label` its name).
+   */
+  kind: "connection" | "app" | "secret" | "model" | "file" | "path" | "webhook" | "computer";
   label: string;
   url?: string;
   /** Keys of the agents it matters to. */
@@ -5394,6 +7681,10 @@ export interface ImportItemResult {
   renamedTo?: string;
   /** The row created or updated (after an apply). */
   targetId?: string;
+  /** A new agent's own approvals level from the bundle; none: it follows the workspace's. */
+  approvals?: "always" | "never";
+  /** The department a new agent goes to: the workspace's own of that name (as it writes it), else one made with it. */
+  department?: string;
 }
 
 export interface ImportInput {
@@ -5513,8 +7804,14 @@ export interface WikiGraph {
     tags: string[];
     agentId?: string | null;
     sourceType?: string | null;
+    /** Absent from a server older than the wiki's views. */
+    updatedAt?: string;
+    /** The agent that saved it last; null: a person. */
+    editorAgentId?: string | null;
   }[];
   edges: { from: string; to: string }[];
+  /** Pages agents opened lately, the newest first; absent from a server older than the wiki's views. */
+  reads?: { agentId: string; slug: string; at: string }[];
 }
 
 // ── Threads (ADR 0029; apps/server/src/routes/app/threads.ts) ──────────────────
@@ -5538,7 +7835,8 @@ export type ThreadChange =
 
 /** A person or an agent in a thread (`id` null: someone who left). */
 export interface ThreadActor {
-  type: AuthorType;
+  /** `app`: an integration app (ADR 0251). */
+  type: AuthorType | "app";
   id: string | null;
 }
 
@@ -5557,6 +7855,9 @@ export interface ThreadContext {
 /** A task's conversation with something I haven't read (`GET …/unread-tasks`, ADR 0145). */
 export interface UnreadTask {
   issueId: string;
+  /** What names and opens it where the task isn't loaded; a server from before it sends neither. */
+  number?: number;
+  title?: string;
   /** Replies I haven't read: every one where I follow the conversation, else only those that mention me. */
   unread: number;
   mentions: number;
@@ -5567,10 +7868,12 @@ export interface ThreadInfo {
   id: string;
   channelId: string;
   channelName: string;
-  channelKind: "channel" | "dm" | "task";
+  channelKind: "channel" | "dm" | "task" | "file" | "code";
   /** Null: show `rootText`. */
   title: string | null;
   rootText: string;
+  /** Its first message was deleted and the thread goes on: `rootText` says so in English, for apps from before. */
+  rootDeleted?: true;
   rootAuthor: ThreadActor;
   state: ThreadState;
   createdBy: string | null;
@@ -5619,8 +7922,8 @@ export interface ThreadInfo {
    */
   following?: boolean;
   /**
-   * Replies you haven't read in a thread you follow (0 otherwise), at most 100. Always sent by the API; absent in
-   * `thread.updated` events (it is per person).
+   * Replies you haven't read in a thread you follow, else those that mention you, at most 100. Always sent by the API;
+   * absent in `thread.updated` events (it is per person).
    */
   unread?: number;
   /** The thread's mission, in short (details: `GET …/threads/{id}/mission`). */
@@ -5732,6 +8035,8 @@ export interface Mission {
   /** The `decision` finding's text: the one question left for the person (null: none). */
   openQuestion: string | null;
   status: MissionStatus;
+  /** In a list, active with nothing running: an admin paused every agent, so nobody works on it now. */
+  agentsPaused?: true;
   repoDir: string;
   resumeTasks: boolean;
   /** Autonomia: when the mission stops to ask a person before a command. */
@@ -5768,8 +8073,6 @@ export interface Mission {
     lentBy: string | null;
     /** Who can program on that computer (the plan card switches before Start). */
     executors: MissionExecutor[];
-    /** Codex is installed but too old for missions. */
-    codexTooOld: boolean;
   } | null;
   /** Handed over without a computer: the owner sets one. */
   needsComputer: boolean;
@@ -5866,7 +8169,6 @@ export interface MissionEligibleAgent {
   /** Who can program on its computer ("Quem programa"), and the default. */
   executors: MissionExecutor[];
   defaultExecutor: MissionExecutor | null;
-  codexTooOld: boolean;
   /** The autonomy its new missions start with ("Usar como padrão"); absent on older servers. */
   commandApproval?: CommandApproval;
 }
@@ -5892,7 +8194,7 @@ export interface MissionSettings {
 }
 
 /** "Quem pensa" (ADR 0032): the API, or Claude Code / Codex on the agent's computer with a person's plan. */
-export type BrainKind = "model" | "claude_code" | "codex" | "cursor" | "opencode" | "grok" | "antigravity";
+export type BrainKind = "model" | "claude_code" | "codex" | "cursor" | "opencode" | "grok" | "antigravity" | "devin";
 
 /** Why a computer brain can't be chosen now. */
 export type BrainUnavailable =
@@ -5901,16 +8203,19 @@ export type BrainUnavailable =
   | "runner_old"
   | "tool_off"
   | "not_installed"
-  | "outdated"
   /** Its runner hasn't said which CLIs it has yet. */
   | "not_reported"
   /** Its runner doesn't run this CLI on the computer's system (Cursor on Windows, for one). */
   | "system"
   /** It is there and can't start: the computer's row has its error (`Machine.cliErrors`). */
-  | "cant_start";
+  | "cant_start"
+  /** It is there at a version agentes.chat holds back: too old, or a blocked one (`BrainOption.outdated`). */
+  | "cli_outdated"
+  /** Codex on a Windows computer where no sandbox could hold its commands. */
+  | "windows_sandbox";
 
 export interface BrainModelOption {
-  /** What is stored (`opus`, `sonnet`, `haiku`, a Codex model). */
+  /** What is stored (`fable`, `opus`, `sonnet`, `haiku`, a Codex model). */
   value: string;
   label: string;
   modelId?: string;
@@ -5919,22 +8224,35 @@ export interface BrainModelOption {
   contextWindow?: number;
   /** Cursor (ADR 0114): its CLI said the person's plan includes it; absent: it didn't say. */
   inPlan?: boolean;
-  /** OpenCode (ADR 0132): a model of OpenCode's free tier (no key, no cost). */
+  /** OpenCode (ADR 0132): a model of OpenCode's free tier (no key, no cost). Devin (ADR 0253): one the plan serves at no cost. */
   free?: boolean;
-}
-
-export interface CodexVersionRequirement {
-  detected: string;
-  minimum: string;
+  /** The effort levels its CLI lists for it: Devin (absent: every level the apps offer), Codex (absent: up to high). */
+  efforts?: BrainEffort[];
+  /** Devin: it has a faster variant, which Velocidade's "Rápida" runs. */
+  fast?: boolean;
 }
 
 export interface BrainOption {
   kind: BrainKind;
   available: boolean;
   reason?: BrainUnavailable;
-  codexVersion?: CodexVersionRequirement;
   models: BrainModelOption[];
   defaultModel: string | null;
+  /**
+   * `partial`: Codex on a Windows computer without MXC, in Codex's own sandbox: its commands write only in the agent's
+   * folders, but the internet is kept from them only in part. `held`: Gemini on a Linux computer where its CLI's own
+   * commands don't run (`Machine.geminiHeld`), which its page says how to allow; `blocked`: the same, with no command
+   * that allows them. Absent from an older server.
+   */
+  sandbox?: "partial" | "held" | "blocked";
+  /**
+   * Antigravity: the newest Gemini isn't among its models, and why: the computer's agentes.chat is too old to bring a
+   * CLI that runs it (`app_old`), its CLI predates it where the computer's setup installs it (`cli_old`), or no
+   * account there has a plan that includes it (`plan`).
+   */
+  missing?: { modelId: string; label: string; why: "app_old" | "cli_old" | "plan" };
+  /** With `cli_outdated`: the version reported, the oldest one that runs (absent: blocked), and the command that updates it. */
+  outdated?: { version: string; min?: string; command?: string };
 }
 
 /** A computer the caller may give an agent, with what it offers. */
@@ -5965,17 +8283,19 @@ export interface AgentBrain {
   /** As stored; null = the brain's default. */
   model: string | null;
   effectiveModel: string | null;
-  /** If the computer isn't available, answer through the API (counts against the budget). */
-  fallback: boolean;
-  /** Long work may go on into the plan's paid extra usage where the provider reports it on (ADR 0118). */
-  extraUsage: boolean;
-  computer: { machineId: string; name: string; online: boolean } | null;
+  /** `os`: its system, where a plan doesn't run there (absent: an older server). */
+  computer: { machineId: string; name: string; online: boolean; os?: string } | null;
   options: BrainOption[];
   /** Every computer the caller may give the agent, with what each offers ("Vai para o Mac mini"). */
   machines: BrainMachine[];
   canEdit: boolean;
   /** ADR 0041: the account on the agent's computer it thinks with; null = "Conta deste computador". */
   account: string | null;
+  /**
+   * "Só esta conta" (ADR 0041 §6): at its plan's limit it waits for `account`. Off: the run goes on with the next
+   * account of the order (`nextAccounts`). Absent: an older server, which never moves.
+   */
+  accountPinned?: boolean;
   /** How much it thinks before answering; `auto` = picked per task; null = the brain's default. */
   effort: BrainEffortSetting | null;
   /** How fast it answers in conversations; kept whatever it thinks with, applied only where `speedFits`. */
@@ -5987,19 +8307,21 @@ export interface AgentBrain {
    * computador" isn't listed. A plan thinks only for its owner's agents (ADR 0059).
    */
   accounts: MachineAccount[];
-  /** The viewer may add an account there for this agent: its owner, on a computer where they add accounts. */
+  /** The viewer may add an account there for this agent: its owner or who manages it, on a computer where they add accounts. */
   canManageAccounts: boolean;
   /** False while the app on the computer is too old for accounts (nothing about them shows). */
   accountsSupported: boolean;
   /** Nobody but the agent's owner talks to it ("Atende outras pessoas" off). */
   onlyOwner: boolean;
-  /** The viewer owns the agent: only they connect its plan and turn its paid extra usage on or off. */
+  /** The viewer owns the agent: only they connect its plan. */
   canUsePlans: boolean;
   /**
    * True since plans serve the whole workspace (ADR 0059 §3): `accounts` has every plan on its computer that serves
    * everyone, and the viewer may give it any of them. Absent on older servers.
    */
   canUseOthersPlans?: boolean;
+  /** It may go on past the plan's windows into what the plan's owner pays; false: a lent plan. Absent: an older server. */
+  extraUsage?: boolean;
   /** "Conta deste computador" can think for it: whoever connected the computer owns the agent. */
   ownSignIn: boolean;
   /** "Conta deste computador"'s plan usage, by brain (absent: not known). */
@@ -6008,6 +8330,16 @@ export interface AgentBrain {
   autonomy?: CommandApproval;
   /** The workspace's live API keys, id and provider only: what its owner may move it onto (absent: an older server). */
   keys?: { id: string; provider: string }[];
+  /**
+   * On the API: the workspace's key its calls take now (its own, else its provider's), the one the picker shows chosen
+   * even when it isn't the default; null with none or on a plan (absent: an older server).
+   */
+  keyId?: string | null;
+  /**
+   * On the API: the agent's stored model (`auto`, a catalog id, or `custom:<credentialId>:<model>`), the one the picker
+   * shows chosen when reopened; null on a plan (absent: an older server).
+   */
+  apiModel?: string | null;
 }
 
 /** The team's right hand's AIs: the viewer's own, or the workspace's (admins). */
@@ -6020,13 +8352,15 @@ export type BrainEffortSetting = BrainEffort | "auto";
 
 export type BrainSpeed = "standard" | "fast";
 
-export type MachineAccountKind = "claude_code" | "codex" | "cursor" | "opencode" | "grok" | "antigravity";
+export type MachineAccountKind = "claude_code" | "codex" | "cursor" | "opencode" | "grok" | "antigravity" | "devin";
 
 /** ADR 0041 §3, ADR 0059: a Claude Code or Codex account signed in on a connected computer (metadata only). */
 export interface MachineAccount {
   id: string;
   kind: MachineAccountKind;
   label: string;
+  /** Its owner gave it its name; false or absent (an older server): the automatic one ("Claude 2"), so the apps show the account by its email. */
+  named?: boolean;
   /** Only for its owner. */
   email: string | null;
   /** `pro`, `max`, `ultra`, `team`… from what the CLI says (`planWordOf` names it). */
@@ -6034,6 +8368,16 @@ export interface MachineAccount {
   status: "active" | "signed_out";
   /** False: the computer's last look at its sign-in said nothing for sure; `status` is the last known (older servers leave it out). */
   statusKnown?: boolean;
+  /**
+   * Signed out by a refusal the computer saw: when, the HTTP status, and (its owner's eyes only) the CLI's words. Null
+   * while signed in or not said; absent: an older server.
+   */
+  signedOut?: { at: string; httpStatus: number | null; said: string | null } | null;
+  /**
+   * Its provider put it on hold or restricted it: since when, and the provider's appeal link. No turn goes to it until
+   * someone tries it again. Null: not held; absent: an older server.
+   */
+  hold?: { at: string; appealUrl: string | null } | null;
   /** Whose it is (the person who signed it in); null: nobody's. */
   ownerId: string | null;
   ownerName: string | null;
@@ -6055,6 +8399,40 @@ export interface MachineAccount {
   providerOrgId?: string | null;
   /** Who it thinks for (ADR 0059 §3): everyone in the workspace, or only its owner (absent: an older server). */
   serves?: PlanServes;
+  /**
+   * A ChatGPT plan's agents go on into its credits once its windows are full, which OpenAI's Automatic Reload may
+   * charge to its owner's card. Off by default, only its owner turns it on (absent: an older server).
+   */
+  creditsOn?: boolean;
+  /**
+   * In an agent's "Quem pensa" (`GET …/brain`): it may think for that agent, its owner being in "Usar em agentes"
+   * (absent: an older server, which says it with `serves`).
+   */
+  usable?: boolean;
+  /**
+   * Its place in the order of use of its computer's accounts of its kind (ADR 0041 §6), 0 first; null: after the
+   * placed ones, oldest first (absent: an older server).
+   */
+  useOrder?: number | null;
+  /**
+   * The id of the oldest login of the same account on its computer: the same for every login of one account (Claude
+   * signs in once per agent), whoever looks, where its email and key's end are its owner's (absent: an older server).
+   */
+  sameAs?: string;
+  /**
+   * A run at another account's limit may go on with it: Claude Code's or Codex's own sign-in (never a key), shared
+   * between agents and signed in. Only these have a place in the order of use (absent: an older server).
+   */
+  movable?: boolean;
+}
+
+/** `GET …/ai-accounts/order`: one computer's Claude or ChatGPT accounts in their order of use (ADR 0041 §6). */
+export interface AccountOrderGroup {
+  machineId: string;
+  computer: string;
+  kind: MachineAccountKind;
+  /** First to last. `canMove`: the viewer may move it (its owner or an admin). */
+  accounts: (MachineAccount & { canMove: boolean })[];
 }
 
 /** Who a plan thinks for (ADR 0059 §3): everyone in the workspace, or only the person who connected it. */
@@ -6064,12 +8442,109 @@ export type PlanServes = "everyone" | "owner";
 export interface AiAccounts {
   accounts: (MachineAccount & { machineId: string; computer: string })[];
   computers: AiComputer[];
+  /** "Contas de IA" as one view (absent: an older server). */
+  hub?: AiHub;
+}
+
+/**
+ * Who besides its owner holds one of an AI account's permissions: nobody (`owner`), administrators (`admins`), the
+ * holders of some roles (`roles`), some people (`people`) or everyone. In the apps: Só você, Você e administradores,
+ * Cargos, Pessoas, Todos.
+ */
+export type AccountAudienceMode = "owner" | "admins" | "roles" | "people" | "everyone";
+
+export interface AccountAudience {
+  mode: AccountAudienceMode;
+  /** With `people`. */
+  userIds: string[];
+  /** With `roles`. */
+  roleIds: string[];
+}
+
+/**
+ * Where an agent taken off an account thinks then (`POST …/ai-accounts/{id}/release`). `none`: with nothing, its
+ * computer signed out or no key there (an older server says `own` or `api`).
+ */
+export type AccountReleaseTo =
+  | { kind: "account"; accountId: string; name: string }
+  | { kind: "own" }
+  | { kind: "api" }
+  | { kind: "none" };
+
+/** One agent of an account's "Agentes" taken off it: `moved` (in a preview, would be) and where, or why it stays. */
+export interface AccountReleaseResult {
+  agentId: string;
+  status: "moved" | "skipped";
+  reason?: "not_allowed" | "not_on_account";
+  to?: AccountReleaseTo;
+  /** Moved: what it thought with before, a setup that puts it back (Desfazer). */
+  before?: AgentSetup;
+}
+
+/**
+ * An AI account's permissions. `manage` ("Gerenciar": rename, sign in again, remove), `use` ("Usar em agentes": whose
+ * agents, by the agent's owner, and whose Lodi may think with it) and `reply` ("Atender todos": whom an agent on it
+ * answers besides the agent's own owner; `owner` there reads "Só o dono do agente").
+ */
+export interface AccountPermissions {
+  manage: AccountAudience;
+  use: AccountAudience;
+  reply: AccountAudience;
+}
+
+/** Why the viewer's agents can't think with an account: dimmed in the picker with this reason. */
+export type AccountUseReason = "signed_out" | "held" | "owner_left" | "owner_only" | "not_allowed";
+
+/** What the viewer may do with an AI account. */
+export interface AccountRights {
+  /** Rename it, remove it, choose `use`. */
+  canManage: boolean;
+  /** Choose `manage`: its owner. */
+  canSetManage: boolean;
+  /** The viewer's agents and Lodi may think with it; else `useReason`. */
+  canUse: boolean;
+  useReason?: AccountUseReason;
+  /** Choose `reply`: its owner or an administrator. */
+  canReplyAll: boolean;
+}
+
+/** A plan account in "Contas de IA", whoever connected it. */
+export interface AiHubAccount extends MachineAccount {
+  machineId: string;
+  computer: string;
+  permissions: AccountPermissions;
+  rights: AccountRights;
+}
+
+/** A workspace API key in "Contas de IA": that it exists, for everyone; who uses it only for whoever manages keys. */
+export interface AiHubKey {
+  id: string;
+  provider: string;
+  label: string;
+  keyHint: string;
+  isDefault: boolean;
+  usedBy?: { id: string; name: string }[];
+  endpoint?: Credential["endpoint"];
+}
+
+/** `GET …/ai-accounts`'s `hub`: every account, the keys, the order of use and the API-key switch. */
+export interface AiHub {
+  accounts: AiHubAccount[];
+  keys: AiHubKey[];
+  order: AccountOrderGroup[];
+  /** "Continuar com a chave de API quando todos os planos estiverem no limite" (off by default). */
+  keyFallback: boolean;
+  canManageKeys: boolean;
+  /** Turns `keyFallback` on or off and moves anyone's account in the order. */
+  canConfigure: boolean;
 }
 
 export interface AiComputer {
   machineId: string;
   name: string;
   online: boolean;
+  /** Its system, where a plan doesn't run there (absent: an older server). */
+  os?: string;
   /** The viewer connected it. */
   mine: boolean;
   /** The viewer adds accounts there (they connected it, or nobody did), on a runner that knows accounts. */
@@ -6084,11 +8559,11 @@ export interface AiComputer {
     opencode?: boolean;
     grok?: boolean;
     antigravity?: boolean;
+    devin?: boolean;
     key: boolean;
   };
   /** Why a CLI of `brains` can't think there (absent: an older server). */
   off?: Partial<Record<MachineAccountKind, BrainUnavailable>>;
-  codexVersion?: CodexVersionRequirement;
   /** What it can think with now: Claude Code (Claude and the coding plans) and Codex (ChatGPT). */
   brains: {
     claude_code: boolean;
@@ -6097,6 +8572,7 @@ export interface AiComputer {
     opencode?: boolean;
     grok?: boolean;
     antigravity?: boolean;
+    devin?: boolean;
   };
   /**
    * "Conta deste computador": each CLI's own sign-in there, on a computer the viewer connected (absent: a server
@@ -6112,6 +8588,8 @@ export interface PlanWindow {
   label?: string;
   usedPercent: number;
   resetsAt?: string;
+  /** When this window was last read, where that is before the reading's `at`. */
+  at?: string;
 }
 
 /** A plan's usage limits, as the CLI on its computer said them (`at`); no token is ever read. */
@@ -6121,6 +8599,10 @@ export interface PlanUsage {
   limited?: boolean;
   source: "turn" | "probe";
   at: string;
+  /** A ChatGPT plan's credits, spent once its windows are full; `balance` only for the account's owner. */
+  credits?: { left: boolean; unlimited?: true; balance?: number; ended?: true };
+  /** Its sign-in's owner turned on going on into the credits; absent: they are never spent. */
+  creditsOn?: true;
   /**
    * Models at a limit of their own, by model id: until `until` (absent: unknown), `region` the model needs, or `off`
    * the plan refused it for the key. The usage views list them, one line each, as the quota per model.
@@ -6137,9 +8619,6 @@ export interface AgentBrainInput {
   scope?: BrainScope;
   brain?: BrainKind;
   model?: string | null;
-  fallback?: boolean;
-  /** Off: long work pauses at 95% of the plan even with its paid extra usage on. */
-  extraUsage?: boolean;
   /**
    * "Atende outras pessoas" turned off: false lets in whoever its "who can talk" list allows (everyone with no list).
    */
@@ -6148,6 +8627,8 @@ export interface AgentBrainInput {
   account?: string | null;
   /** The account thinks for another agent: take it from that one. */
   moveAccount?: boolean;
+  /** "Só esta conta". Omitted = keep. */
+  accountPinned?: boolean;
   effort?: BrainEffortSetting | null;
   speed?: BrainSpeed;
   /** 200K, 400K or 1M tokens; null = the model's window; omitted = keep. */
@@ -6168,11 +8649,14 @@ export interface AgentSetup {
   /** Omitted = each agent keeps its own. */
   speed?: BrainSpeed;
   contextTokens?: number | null;
-  fallback?: boolean;
   /** "Atende outras pessoas" off, for the agents that move onto the plan. */
   onlyOwner?: boolean;
   /** Its Autonomia, wherever the caller may set it by hand, whatever the AI takes; omitted = each keeps its own. */
   autonomy?: CommandApproval;
+  /** Only in what puts an agent back (`AgentSetupResult.before`): it had no computer. */
+  noComputer?: true;
+  /** Only the account or the key changes: each agent keeps how it thinks where the new one runs its model. */
+  accountOnly?: true;
 }
 
 /** Why an agent can't take a setup. */
@@ -6192,6 +8676,8 @@ export interface AgentSetupResult {
   status: "applied" | "same" | "skipped";
   /** It keeps the account it has (another person's plan) and takes the rest: its name; null = its computer's own. */
   keeps?: { account: string | null };
+  /** It had no computer: it works on the account's from now on (in a preview, would). */
+  computer?: { id: string; name: string };
   reason?: AgentSetupReason;
   /** `owner` (account_owner, not the caller's), `agent` (account_single), `computer`, `plan` and `model`. */
   params?: Record<string, string>;
@@ -6199,6 +8685,10 @@ export interface AgentSetupResult {
   autonomy?: { from: CommandApproval; to: CommandApproval };
   /** It lets more people talk to it on its owner's plan, someone else's: the apps ask first (`setupPlanQuestion`). */
   opensPlan?: true;
+  /** Changed: what it thought with before (its Autonomia when that changed), a setup that puts it back (Desfazer). */
+  before?: AgentSetup;
+  /** A Desfazer: it took the setup, yet isn't back as it was in every part (its account, whom it answers, Autonomia). */
+  differs?: true;
 }
 
 /** `GET …/agent-setup`: what a new agent starts thinking with (the last setup saved or used on others). */
@@ -6211,11 +8701,20 @@ export interface NewAgentSetup {
   /** A computer brain: where it thinks. */
   computer?: { machineId: string; name: string };
   /** Its account there; null = that computer's own sign-in. */
-  account?: { id: string; label: string; provider: string | null; mine: boolean; free: boolean } | null;
+  account?: {
+    id: string;
+    label: string;
+    /** Its owner gave it its name; false or absent (an older server): shown by its email. */
+    named?: boolean;
+    email?: string | null;
+    plan?: string | null;
+    provider: string | null;
+    mine: boolean;
+    free: boolean;
+  } | null;
   /** The computer's own sign-in thinks for the caller's agents there (they connected it). */
   ownSignIn?: boolean;
   effort?: BrainEffortSetting | null;
-  fallback?: boolean;
   /** Its Autonomia; null or absent = the default. */
   autonomy?: CommandApproval | null;
 }
@@ -6577,6 +9076,28 @@ export type MissionCommandDecision = "allow" | "deny" | "always" | "agent";
 
 export type NotificationKind =
   | "mention"
+  /** ADR 0297: a call ringing the person (resolved when the ring stops), and one they missed. Open the conversation. */
+  | "call_incoming"
+  | "call_missed"
+  /**
+   * ADR 0333: too many emails of the workspace's agents came back or were reported as spam, so none leaves for now (who
+   * configures the workspace). `latest.reason`: `bounce` or `complaint`; `latest.percent`: the share. Done once over.
+   */
+  | "mail_paused"
+  /**
+   * ADR 0333: the workspace's own email domain, `latest.title` (who configures the workspace). `latest.reason`:
+   * `broken`, its DNS records are gone and email from it waits; `given_up`, gone for 30 days, so the agents are back on
+   * the default addresses. Opens the workspace's email settings. Done once the domain works again or is removed.
+   */
+  | "mail_domain"
+  /**
+   * ADR 0333: `count` conversations by email with people outside got no answer because of whom the agent (the actor,
+   * `source.agentId`) answers, to who decides for it. Opens the only one (`source.mailThreadId`) or the agent's Email.
+   * Done by itself once they are read, answered or in Spam.
+   */
+  | "mail_unanswered"
+  /** ADR 0144: a deleted agent's server key went with it. `latest.text` is all of it, in the person's language. */
+  | "server_key_gone"
   | "thread_reply"
   | "dm"
   | "agent_reply"
@@ -6595,6 +9116,7 @@ export type NotificationKind =
   | "run_failed"
   /** The server paused a routine (`latest.reason`: its coded `pausedReason`). Opens it in Rotinas. */
   | "routine_paused"
+  | "routine_script"
   /** A routine waits for its computer (once per outage; `source.machineId`). Opens it in Rotinas. */
   | "routine_stalled"
   /**
@@ -6632,10 +9154,17 @@ export type NotificationKind =
    */
   | "device.folder_request"
   /**
+   * ADR 0237: a computer paired before agents could use a person's internet lends its own now (its owner, else who
+   * configures the workspace), once: `source.machineId`, its name in `source.label`. Inbox only, "Turn off" on the row.
+   */
+  | "device.internet_shared"
+  /**
    * "Pedir a um admin" (`POST …/admin-asks`): the asker as actor, what in `latest.reason` (`channel_agent` with
    * `source.channelId` and `agentId`, waiting until added; `create_agents`; `webhook` with the service in `latest.title`).
    */
   | "admin_ask"
+  /** Someone asks to talk to an agent of mine that doesn't answer them (`talk-asks.ts`). `source.requestId` the ask. */
+  | "talk_request"
   /** Someone's agent waits for this person's device to come back. `source.phoneId` or `machineId`. */
   | "device.waiting"
   /** ADR 0040 §6: an agent needs a person in its browser (sign in, a code). `source.handoffId`. */
@@ -6665,6 +9194,12 @@ export type NotificationKind =
   /** ADR 0107 §7: the workspace used its Composio calls for the month (connector admins). `latest.title`: the month. */
   | "composio_limit"
   /**
+   * ADR 0079 amendment of 2026-12-16: past its platform AI for the month, the workspace's own AI key refused the small
+   * model that decides in its place (who manages billing or AI keys, once a month). `source.label`: the model;
+   * `latest.title`: the month; `latest.text`: the provider's reason.
+   */
+  | "platform_ai_refused"
+  /**
    * ADR 0110: an agent's owner asks for one more browser profile for it (the people who grant profiles). Waiting;
    * `source.agentId` and its name in `source.label`. Opens the agent's page.
    */
@@ -6673,6 +9208,14 @@ export type NotificationKind =
   | "computer_disk_full"
   /** ADR 0133: a computer has no Google Chrome for its agents' browsers (who connected it). `source.machineId`. */
   | "computer_no_chrome"
+  | "agents_no_internet"
+  /**
+   * ADR 0241: a computer the agents work on has been away 10 minutes (who configures the workspace). Once per outage;
+   * `source.machineId` and its name in `source.label`, `latest.since`, `latest.runs`, `latest.calls`.
+   */
+  | "computer_down"
+  /** ADR 0241: that computer is back (who heard it was down), with the same fields. Opens the computer. */
+  | "computer_back"
   /** ADR 0059 §8: someone else took control of the person's agent's desktop. Once a day per agent; `source.agentId`. */
   | "desktop_taken"
   /**
@@ -6691,6 +9234,16 @@ export type NotificationKind =
    * `latest.nowModel`. Choosing another model makes it done.
    */
   | "plan_model_dropped"
+  /**
+   * A plan the person connected is almost at its weekly or monthly limit, once per limit and renewal: `latest.plan`,
+   * `latest.provider`, `latest.percent`, `latest.window`, `latest.resetsAt`. Opens their AI accounts.
+   */
+  | "plan_near_limit"
+  /**
+   * Someone else's plan left an agent and its owner's own sign-in answers only them, so only its owner talks to it now
+   * (the agent's owner, one per agent while unread). `source.agentId` and its name in `source.label`.
+   */
+  | "audience_narrowed"
   /**
    * ADR 0119: an AI app connected as this person created things for them. One per connection while unread;
    * `latest.title` the app's name, `latest.created` how many of each kind; opens `source.agentId` or `source.routineId`.
@@ -6722,10 +9275,18 @@ export type NotificationKind =
   /**
    * ADR 0137: someone asked the right hand for a change only others decide and sent it ("Pedir a um admin"). Waiting;
    * `source.proposalId` (or `source.messageId` for a new agent's card), `source.agentId` and `label` the agent,
-   * `latest.text` why. Done once someone decides.
+   * `latest.text` why. Done once someone decides. Also a card an agent posted, quietly, for who may answer it: a team,
+   * an app to connect or a skill to install (`source.action` `team_proposal`, `connect_app`, `install_skill`), `label`
+   * the app or the skill, `latest.agents` how many agents, answered at `source.messageId` (`isCardAsk`).
    */
   | "change_request"
   | "proposal_waiting"
+  /**
+   * ADR 0219: an agent applied a change it judged worth making to an agent this person looks after (or the workspace's
+   * context): one row a day while unread, `count`, `latest.title` the newest change, `source.agentId`/`label` the agent
+   * it changed, `source.proposalId`, the applying agent as actor. Inbox only.
+   */
+  | "proposal_applied"
   /**
    * ADR 0141: a person's monthly AI limit, `source.userId` the person, `latest.statusTo`: `warning` (80%, the
    * person), `reached` (who decides; `reached_notify` to the person when the limit only notifies), `request` (who
@@ -6751,7 +9312,14 @@ export type NotificationKind =
    * `latest.names` the first things it is about and `count` how many, `latest.text` the whole sentence in the
    * person's language. `source.agentId`, `machineId` or `accountId` when it is about one. Done once fixed.
    */
-  | "team_watch";
+  | "team_watch"
+  /** An agent's work stopped on its monthly budget: `source.agentId`, `latest.percent`. */
+  | "budget_paused"
+  /**
+   * The person's account signed in on another device with a sign-in one of theirs made ("Open on another device"):
+   * `latest.reason` `link` or `code`, `latest.browser`, `latest.os` and `latest.ip`. Inbox only.
+   */
+  | "new_sign_in";
 
 /** "O Gerente aprova por você" (ADR 0139 §2): what the person let the workspace's right hand approve. */
 export interface RightHandApprovals {
@@ -6838,7 +9406,7 @@ export interface NotificationSource {
   routineId?: string;
   /** `skill_update`: the skill. */
   skillId?: string;
-  /** `plan_lent`: the plan's account. */
+  /** `plan_lent`, `plan_near_limit`: the plan's account. */
   accountId?: string;
   /** `machine_connected`: the computer. */
   machineId?: string;
@@ -6849,7 +9417,7 @@ export interface NotificationSource {
   handoffId?: string;
   /** `change_request`: the proposal to decide. */
   proposalId?: string;
-  /** `change_request` of a right hand's card of a workspace change (`messageId`): the action. */
+  /** `change_request` of a right hand's card of a workspace change (`messageId`): the action; else the card's kind. */
   action?: string;
   /** `browser_handoff`: the agent's screen it is on, when not its browser (ADR 0058: `desktop`). */
   screen?: ScreenKind;
@@ -6861,6 +9429,14 @@ export interface NotificationSource {
   dashboardId?: string;
   /** `widget_alert`, `widget_failed`: the widget. */
   widgetId?: string;
+  /** A message in a live file's conversation (ADR 0199): the file, opened with it at `messageId`. */
+  artifactId?: string;
+  /** A message in a code session's conversation (ADR 0215): the session, opened on the Code page. */
+  codeSessionId?: string;
+  /** `mail_unanswered` of one conversation: which, in the email of `agentId`. */
+  mailThreadId?: string;
+  /** `admin_ask` to connect a service: its id in the connectors catalog, or a server's address. */
+  connector?: string;
   /** Channel name, thread title, issue title, topic title, mission or routine name (or the computer's name). */
   label?: string;
 }
@@ -6875,6 +9451,8 @@ export interface NotificationLatest {
   meta?: PreviewMeta;
   /** Issue title, the approval's action title, the topic's question. */
   title?: string;
+  /** `dm`: an agent's message sent for someone else: their name ("on behalf of …"). */
+  onBehalfOf?: string;
   /** Reactions: distinct emojis (≤ 5) and my message's snippet. */
   emojis?: string[];
   quote?: string;
@@ -6886,6 +9464,8 @@ export interface NotificationLatest {
   steps?: { done: number; total: number; failedAt?: number };
   /** An agent's question with options. */
   suggestions?: string[];
+  /** An agent's question: the message its run posted just before asking (markdown), what the question refers to. */
+  context?: string;
   /** Approvals. */
   expiresAt?: string;
   /**
@@ -6905,28 +9485,50 @@ export interface NotificationLatest {
   names?: string[];
   /** `join_request` from a member's suggestion (ADR 0090): who suggested. */
   suggestedBy?: string;
+  /** `join_request` for an outside collaborator (ADR 0191): who they work for, so a row of one says so. */
+  outsideOf?: string;
   /** `computer_disk_full`: the share of the disk in use (0 to 1) and the GB left. */
   diskUse?: number;
   diskFreeGb?: number;
+  /** `computer_disk_full`: the workspace's own Cloud computer, whose disk Settings › Storage shows. */
+  storage?: boolean;
+  /** `computer_down`, `computer_back`: when the outage began (ISO), the webhook calls that waited (`runs`: the runs). */
+  since?: string;
+  calls?: number;
   /** `app_created`: how many of each kind (`agent`, `routine`, `skill`, `memory`, `channel`). */
   created?: Record<string, number>;
   /** `run_failed`: every run the row stands for, failed for one cause close together (`latest.reason`). */
   failures?: RunFailure[];
-  /** `run_failed` on a computer brain: the plan's name its cause names ("Claude"). */
+  /** `run_failed` on a computer brain: the plan's name its cause names ("Claude"); `routine_waiting_plan`, `plan_near_limit`: the plan's. */
   plan?: string;
+  /** `routine_waiting_plan`, `plan_near_limit`: when the plan's limit resets (ISO), when the plan said. */
+  resetsAt?: string;
+  /** `plan_near_limit`: its coding plan's id, else its CLI's (`zai`, `claude_code`), for its mark. */
+  provider?: string;
+  /** `plan_near_limit`: the limit almost full (`seven_day`, `seven_day_opus`, `seven_day_sonnet`, `monthly`). */
+  window?: string;
+  /** `routine_waiting_plan`: the routines that wait, which `count` counts. */
+  routineIds?: string[];
   /** `plan_model_dropped`: the model the agent's turns run now. */
   nowModel?: string;
-  /** `usage_limit`: the share of the person's limit used. */
+  /** `usage_limit`: the share of the person's limit used; `plan_near_limit`: of the plan's. */
   percent?: number;
   /** `usage_limit` to who decides: the limit, the raise offered, where the limit comes from, this month's requests. */
   limitUsd?: number;
   raiseToUsd?: number;
   limitFrom?: string;
+  /** `usage_limit`: this month's requests; `computer_down`, `computer_back`: the runs that waited for the computer. */
   runs?: number;
+  /** `change_request` of a team's card: how many agents it proposes. */
+  agents?: number;
   /** `usage_limit`: the share of the requests made with the agent named in `title`. */
   share?: number;
   /** A reminder of what was left unread: how many things still wait on the person, this one included. */
   still?: number;
+  /** `new_sign_in`: the browser (`chrome 142`, `app` for the phone app), its system (`osName`) and address. */
+  browser?: string;
+  os?: string;
+  ip?: string;
 }
 
 /** A run a `run_failed` row lists: its agent and where it failed (`key` names both). */
@@ -6979,7 +9581,7 @@ export interface AuditRow {
   details: Record<string, unknown>;
   runId: string | null;
   channelId: string | null;
-  channel: { id: string; name: string; kind: "channel" | "dm" | "task" } | null;
+  channel: { id: string; name: string; kind: "channel" | "dm" | "task" | "file" | "code" } | null;
   onBehalfOf: { id: string; name: string | null } | null;
   outcome: AuditOutcome | null;
   /** The approval the call waited for or ran after, as it stands now. */
@@ -7044,8 +9646,14 @@ export interface WaitingList {
  */
 export type NoticeCategory =
   | "waiting"
+  /** The email about approvals still waiting; left out where the server sends no email. */
+  | "waitingEmail"
   | "replies"
+  /** What people wrote; an agent's mentions and DMs are `agentMentions`. */
   | "mentions"
+  | "agentMentions"
+  /** No notification: whether agents may ring me, in a call, when it's urgent. Left out where they can't call. */
+  | "agentCalls"
   | "threads"
   | "tasks"
   | "routines"
@@ -7053,7 +9661,7 @@ export type NoticeCategory =
   | "reactions";
 
 export interface NoticePrefs {
-  /** Every category, in the order the settings show them. */
+  /** The categories to show, in the order the settings show them. */
   categories: { id: NoticeCategory; on: boolean }[];
   /** My phones that get pushes (the phone app). */
   phones: number;
@@ -7062,8 +9670,6 @@ export interface NoticePrefs {
 /** A tool at the top of the sidebar (`SIDEBAR_ITEMS` in packages/engine/src/sidebar-items.ts). */
 export type SidebarItem =
   | "waiting"
-  | "approvals"
-  | "proposals"
   | "threads"
   | "issues"
   | "wiki"
@@ -7071,8 +9677,10 @@ export type SidebarItem =
   | "routines"
   | "calendar"
   | "team"
+  | "skills"
   | "dashboards"
-  | "taskManager";
+  | "taskManager"
+  | "code";
 /** `always` in the list, `more` only in the More menu, `auto` in the list while its count is above zero. */
 export type SidebarPlace = "always" | "more" | "auto";
 /** Where I put each tool I moved, in one workspace (`GET …/me/sidebar`); the others keep their default. */
@@ -7087,13 +9695,27 @@ export interface SidebarPins {
   channels: string[];
   people: string[];
 }
-/** How my sidebar shows the agents, and what I pinned, in one workspace (`GET …/me/sidebar/view`). */
+/** One of my own sections (ADR 0260): its name and what it holds, in order, a channel's id or `agent:<id>`. */
+export interface SidebarChannelSection {
+  id: string;
+  name: string;
+  channelIds: string[];
+}
+/** What Mensagens diretas lists: everyone in the workspace, or only who I talked to. */
+export type SidebarDmShow = "all" | "recent";
+/** How my sidebar shows the agents, my Favoritos and my sections, in one workspace (`GET …/me/sidebar/view`). */
 export interface SidebarView {
   agentSort: AgentSort;
-  /** Who manages agents also lists the ones that don't talk to them. */
-  showAllAgents: boolean;
-  /** Never saved: the apps pin my own agents (`dayOnePins`). */
+  /** The pins of before Favoritos: read only to start `favorites` (`favoritesOf`). */
   pins: SidebarPins | null;
+  /** Favoritos in order (`agent:<id>`, `channel:<id>`, `person:<user id>`); null or absent: never saved. */
+  favorites?: string[] | null;
+  /** My sections in order; null or absent: none. */
+  sections?: SidebarChannelSection[] | null;
+  /** Absent: `all`. */
+  dms?: SidebarDmShow;
+  /** The agents I took off my list, the last one first. Absent: a server from before it, or not loaded yet. */
+  hiddenAgents?: string[];
 }
 
 /**
@@ -7159,14 +9781,49 @@ export interface ThreadFollow {
 }
 
 /**
- * Unread marks on my own topic: a message in a conversation I'm in (no content: the lists read again), and my
- * reads and mutes from any device.
+ * A new message as the conversation lists show it (`channel.activity`): whether it counts as unread and, when it may
+ * be a list's last line, that line (`Channel.lastMessage`'s `preview`, `DirectMessage.lastMessage`'s `body`).
+ */
+export interface ActivityLine {
+  id: string;
+  createdAt: string;
+  /** It counts as unread: not a quiet notice, nor an agent's sticker after its own reply. */
+  counts: boolean;
+  /** A channel's top-level message or any of a DM's; absent for a routine's call (its answer is the line). */
+  last?: {
+    authorType: AuthorType;
+    authorId: string | null;
+    preview: string;
+    body: string;
+    meta: PreviewMeta | null;
+    mediaKind: MediaKind | null;
+  };
+}
+
+/**
+ * Unread marks on my own topic: a message in a conversation I'm in (with its list line, `message`, the lists patch
+ * their row; without, from an older server or for a confidential message, they read again), and my reads and mutes
+ * from any device.
  */
 export type UnreadEvent =
-  | { type: "channel.activity"; channelId: string; threadId: string | null; dm?: boolean }
+  | {
+      type: "channel.activity";
+      channelId: string;
+      threadId: string | null;
+      dm?: boolean;
+      message?: ActivityLine;
+      /** With `message`: it mentions me. */
+      mentioned?: boolean;
+    }
   | { type: "channel.read"; channelId: string; userId: string; lastReadAt: string }
   | { type: "channel.muted"; channelId: string; muted: boolean }
-  | { type: "thread.read"; threadId: string; channelId: string; lastReadAt: string };
+  | { type: "thread.read"; threadId: string; channelId: string; lastReadAt: string }
+  /** I read or wrote somewhere, on any device: "Continuar de onde parou" reads again. */
+  | { type: "place.visited"; channelId: string; threadId: string | null; at: string }
+  /** One of my outside chat surface links changed (ADR 0187): `surfaces.list` reads again. */
+  | { type: "surface_link.changed"; linkId: string; status: "pending" | "active" | "gone" }
+  /** How my conversations look here, changed on another device (`chatPrefs` as the server keeps it). */
+  | { type: "chat.prefs"; chatPrefs: ChatPrefs };
 
 /** A pinned message (`GET …/channels/{id}/pins`, newest pin first). */
 export interface MessagePin {
@@ -7224,7 +9881,7 @@ export interface TaskDelegation {
   /** Where it was handed off, when you read that conversation. Older servers send none. */
   from?: {
     channelId: string;
-    channelKind: "channel" | "dm" | "task";
+    channelKind: "channel" | "dm" | "task" | "file" | "code";
     channelName: string | null;
     threadId: string | null;
     messageId: string | null;
@@ -7303,7 +9960,10 @@ export interface ManagedTask {
 
 /** What a task waits on, in the words the apps need to say why. */
 export interface TaskWait {
-  /** `usage_pause`, `plan_limit`, `budget`, `busy`, `work_queue`, or what keeps its computer away. */
+  /**
+   * `usage_pause`, `plan_limit`, `budget`, `busy`, `work_queue`, `agents_paused` (an admin paused every agent), or what
+   * keeps its computer away.
+   */
   code: string;
   /** Runs with the same key wait on the same plan or budget. */
   key: string | null;
@@ -7321,6 +9981,9 @@ export interface TaskWait {
   since?: string | null;
   /** You may press Continuar agora. */
   canContinue: boolean;
+  /** Its computer is away for what we do to it: it comes back by itself. */
+  moving?: boolean;
+  maintenance?: ComputerMaintenance;
 }
 
 /** A computer with turns running or waiting for room (counts only). */
@@ -7348,6 +10011,10 @@ export interface EndedTask {
   finishedAt: string;
   /** Stopped by a person: who, and the agent that stopped it at their word (the right hand). */
   stoppedBy: { userId: string; name: string; agentId?: string } | null;
+  /** It stopped for lack of credit (absent on an older server). */
+  stopped?: "credit" | null;
+  /** You may continue it (`working.continueTasks`); false too for one that Continue can't take on. */
+  canContinue?: boolean;
 }
 
 /** A task's steps (`GET …/task-manager/{runId}/steps`): the chat chip's fields per call, how each ended. */
@@ -7365,9 +10032,22 @@ export interface HiddenTasks {
   byAgent: Record<string, number>;
 }
 
+/** An admin's pause of every agent and routine: since when, and who (null: their account is gone). */
+export interface AgentsPause {
+  at: string;
+  by: { userId: string; name: string } | null;
+}
+
 export interface TaskManagerView {
+  /** Null while the agents work; absent on an older server, which can't pause them. */
+  paused?: AgentsPause | null;
   tasks: ManagedTask[];
   ended: EndedTask[];
+  /**
+   * What stopped for lack of credit that you may continue and `ended` leaves out: before `since`, or past its maximum
+   * (absent on an older server).
+   */
+  stoppedEarlier?: EndedTask[];
   /** Absent on an older server. */
   hidden?: HiddenTasks;
   /** Computers with turns running or waiting for room (absent on an older server). */
@@ -7668,6 +10348,11 @@ export interface BrowserHandoff {
    * person's own (ADR 0175). Absent for every other handoff.
    */
   seat?: Seat;
+  /**
+   * The live call this desktop was taken from: the people in it who may watch the desktop see it meanwhile, with this
+   * person's pointer (`personPointerFrame`). Absent: private, and from older servers, which know no pointer frame.
+   */
+  callId?: string;
   /** What the person told the agent when it ended ("Não consegui"'s reason, or a note on "Pronto"/"Devolver"). */
   note: string | null;
   /** While nobody has opened it: when it expires. Null once someone is in control (no deadline then). */
@@ -7696,6 +10381,8 @@ export interface AgentBrowserSettings {
   machine: { id: string; name: string } | null;
   /** Its default browser: a shared browser profile it may use (ADR 0110); null or absent = its own. */
   profileId?: string | null;
+  /** On, but its computer has no Google Chrome: every command fails until one is installed. Absent from older servers. */
+  chromeMissing?: boolean;
 }
 
 /** `GET …/agents/{id}/desktop` (ADR 0058): the agent's desktop as this person sees it. */
@@ -7710,6 +10397,8 @@ export interface DesktopStatus {
   startedAt: string | null;
   /** Who is in control (of the desktop, or of the browser showing the same window), and that handoff. */
   controllerUserId: string | null;
+  /** Someone else is in control from a call this person is in, so they go on watching. Absent from older servers. */
+  controlShared?: boolean;
   handoff: BrowserHandoff | null;
   viewers: number;
   /** This person may take control. */
@@ -7724,6 +10413,8 @@ export interface DesktopStatus {
   held: boolean;
   /** The agent's browser runs on this desktop (ADR 0058 §7). Absent from older servers. */
   browserOnDesktop?: boolean;
+  /** Watched only while the agent shares it in a call this person is in: nothing offers to open its computer. */
+  viaCall?: true;
 }
 
 /**
@@ -7750,7 +10441,7 @@ export interface AgentHolds {
   canStop: boolean;
 }
 
-/** `GET …/desktop/picture`: a recent picture of the agent's screen, or why there is none. */
+/** `GET …/desktop/picture`: a recent picture of the agent's screen or browser, or why there is none. */
 export interface DesktopPictureView {
   picture: {
     /** A JPEG, base64. */
@@ -7758,6 +10449,8 @@ export interface DesktopPictureView {
     width: number;
     height: number;
     capturedAt: string;
+    /** The last one kept of its browser, not its screen now. */
+    kept?: true;
   } | null;
   /** `stopped`: its screen isn't running. `hidden`: someone else is in control. */
   reason: "stopped" | "hidden" | "unavailable" | null;
@@ -7782,6 +10475,8 @@ export interface PlanAccountInfo {
   /** Null: the computer's own sign-in ("Conta deste computador"). */
   accountId: string | null;
   label: string | null;
+  /** Its owner gave it its name; false or absent (an older server): the automatic one, shown by its email. */
+  named?: boolean;
   plan: string | null;
   /** A key account's coding plan (`zai`, `kimi`…). */
   provider: string | null;
@@ -7816,8 +10511,6 @@ export interface PlanAccountUsage extends PlanAccountInfo {
   kinds?: { kind: PlanUseKind; tokens: number; percent: number | null }[];
   /** Handoffs led the week: the agent that took most of that work, to ask directly. Absent: an older server. */
   hint?: { kind: "handoffs"; agentId: string } | null;
-  /** `view_usage` only: what the month's tokens would cost through the API (null: no price). */
-  equivalentUsd?: number | null;
 }
 
 /** `GET …/usage/plans`: every plan account by computer, and the API per agent this month. */
@@ -7854,12 +10547,36 @@ export interface AgentUsageSource {
   lastDay: string | null;
   /** The account it thinks with now. */
   now: boolean;
-  /** Plan: what it would cost through the API (money only). */
-  equivalentUsd?: number | null;
   /** API: what it cost (money only). */
   costUsd?: number;
   /** API: this month's spend over the agent's budget. */
   budgetPercent?: number;
+}
+
+/** The measures of an agent's work its page and its owner's card compare with its usual (engine `agent-quality.ts`). */
+export const QUALITY_MEASURES = ["redo", "failed", "slow", "refused", "setbacks", "cost"] as const;
+export type QualityMeasure = (typeof QUALITY_MEASURES)[number];
+
+/**
+ * `GET …/agents/{id}/performance`: its last seven days against its usual of the four weeks before. Values are in each
+ * measure's unit: a count (redo, setbacks), a percent (failed, refused), seconds (slow), nano-dollars (cost, 0 and
+ * null for who may not see usage). Null: nothing to measure it by.
+ */
+export interface AgentPerformance {
+  week: {
+    runs: number;
+    failed: number;
+    replySeconds: number | null;
+    approvalsAsked: number;
+    approvalsRefused: number;
+    setbacks: number;
+    redoAsks: number;
+    costNanoUsd: number;
+    tasksClosed: number;
+  };
+  now: Record<QualityMeasure, number | null>;
+  usual: Record<QualityMeasure, number | null>;
+  flag: { measure: QualityMeasure; now: number; usual: number; fix: "instructions" | "settings" } | null;
 }
 
 /** `GET …/agents/{id}/usage`: an agent's month by account and day, and the account it thinks with now. */
@@ -7867,18 +10584,186 @@ export interface AgentPlanUsage {
   month: string;
   money: boolean;
   tokens: number;
-  equivalentUsd?: number | null;
   sources: AgentUsageSource[];
   /** Every day of the month so far: tokens per source key. */
   days: { date: string; tokens: Record<string, number> }[];
   current: PlanAccountUsage | null;
 }
 
+/** The periods Uso shows (ADR 0296), as Uso › Pessoas (`USAGE_PERIODS`). */
+export type UsageOverviewPeriod = "month" | "last7" | "last30" | "lastMonth";
+
+/** An agent in the usage overview's lists. */
+export interface UsageOverviewNamed {
+  agentId: string;
+  name: string;
+}
+
+/**
+ * Where the agents' AI stands (ADR 0296): the plan window, or the API's month against the agents' budgets, that
+ * reaches its limit first at its pace so far, else the plan that ends fullest.
+ */
+export interface UsageOutlook {
+  kind: "plan" | "api";
+  /** At this pace it reaches its limit before it renews. */
+  short: boolean;
+  /** The plan account; null on the API. */
+  account: PlanAccountInfo | null;
+  /** The plan's window (`seven_day`, `monthly`…); null on the API (the month). */
+  window: string | null;
+  start: string;
+  /** When it renews. */
+  end: string;
+  /** Percent of the limit (or of the budgets) used now. */
+  used: number;
+  /** So far, from the start (0) to now (`used`). */
+  points: { at: string; percent: number }[];
+  /** When it reaches 100% at this pace, before it renews; null when it renews first. */
+  full: string | null;
+  /** Where it ends at this pace when it renews (percent). */
+  ends: number;
+  /** The agents that think with it now. */
+  agents: UsageOverviewNamed[];
+  /**
+   * Who used it so far: each agent's estimated part of `used` (on the API, its spend against the budgets, only the
+   * agents whose spend the viewer sees), biggest first. Older servers send none.
+   */
+  parts?: (UsageOverviewNamed & { percent: number })[];
+  /**
+   * Who used it when, for the chart's bars: by hour over a week, else by UTC day, each agent's part of `used` in that
+   * step (keys: the agents `parts` names; `others`: the rest). Older servers send none.
+   */
+  steps?: { at: string; agents: Record<string, number>; others?: number }[];
+  /** API and money only. */
+  spentUsd?: number;
+  budgetUsd?: number;
+}
+
+/**
+ * Where the workspace's tokens go, as Uso lists it and narrows to (ADR 0296, addendum of 2026-12-14): a plan account
+ * (one seat's logins as one), the API, an account that was removed, or a plan's use from before accounts were
+ * recorded.
+ */
+export interface UsageOverviewSource extends UsagePart {
+  /** What `account` takes for its own view: the account's key (a seat's first login's), `api` or `plan:<kind>`. */
+  key: string;
+  type: "plan" | "api";
+  /** What thinks with it; null on the API. */
+  kind: MachineAccountKind | null;
+  /** Null on the API, for a removed account and for a plan's use from before accounts were recorded. */
+  account: PlanAccountInfo | null;
+  /** A plan account that is no longer there. */
+  removed: boolean;
+  /** How many logins of one seat it stands for. */
+  logins: number;
+  /** The agents that think with it now. */
+  agents: UsageOverviewNamed[];
+  /** A plan's windows as last reported (a seat's newest), each with who used it so far; null: not known, the API. */
+  usage: PlanAccountUsage["usage"];
+  /** The API's month against the budgets of the agents on it; null elsewhere, or with no agent on it. */
+  budget: { percent: number; ends: number; full: string | null; spentUsd?: number; budgetUsd?: number } | null;
+  /** The period's tokens through it. */
+  tokens: number;
+  /** The period's runs that called a model through it. */
+  responses: number;
+  /** Money only: what the API keys charged; null: nothing went through one. */
+  usd?: number | null;
+  /** An older server's, which counts a plan's use in `usd` at the API's price: an amount nobody paid. */
+  estimate?: boolean;
+}
+
+/**
+ * What the period, a model, an agent or an account was made of (ADR 0296, addendum of 2026-12-23), so the app shows any
+ * of them alone. Older servers send none of it but the period's and the accounts' `responses`.
+ */
+export interface UsagePart {
+  /** The runs that called a model. */
+  responses?: number;
+  kinds?: { input: number; output: number; cacheRead: number; cacheWrite: number };
+  /** Those runs by when they started, on the reader's clock: 7 days of 24 hours, Sunday's midnight first. */
+  hours?: number[];
+  /** Money only: what the cache spared of what the API keys charged; null: nothing went through one. */
+  savedUsd?: number | null;
+}
+
+/** `GET …/usage/overview?period=&account=&zone=`: Configurações › IA e uso › Uso (ADR 0296). */
+export interface UsageOverview extends UsagePart {
+  period: UsageOverviewPeriod;
+  /** The account this view is narrowed to (a `sources` key); null: every account. Absent: an older server. */
+  account?: string | null;
+  /** The chart's first and last days (`YYYY-MM-DD`, UTC); this month's last is its end, the days after `today` to come. */
+  from: string;
+  to: string;
+  /** The last day used so far: today, or `to` for a period that ended. */
+  today: string;
+  money: boolean;
+  /**
+   * Every day from `from` to `today`: tokens by model key, by source key and by agent (`agents`: only the ones the
+   * viewer sees, the rest is what they leave of the day). An older server sends neither `sources` nor `agents`.
+   */
+  days: {
+    date: string;
+    tokens: Record<string, number>;
+    sources?: Record<string, number>;
+    agents?: Record<string, number>;
+  }[];
+  tokens: number;
+  kinds: { input: number; output: number; cacheRead: number; cacheWrite: number };
+  /** The runs that called a model. */
+  responses: number;
+  /** Tokens over the span just before (this month: the same days of the last one); null: nothing then. */
+  before: number | null;
+  /** Money only: as `billedUsd`; older servers add the plans' use at the API's price. */
+  usd?: number | null;
+  /** Money only: what the API keys charged. */
+  billedUsd?: number;
+  /**
+   * Biggest first. `label`: the catalog's name (null: unknown); `provider`: its maker or program, for the logo;
+   * `agents`: who used it, biggest first (absent on an older server).
+   */
+  models: (UsagePart & {
+    key: string;
+    label: string | null;
+    provider: string;
+    agents?: string[];
+    tokens: number;
+    usd?: number | null;
+    estimate?: boolean;
+  })[];
+  /** Biggest first; without money, only the agents whose details the viewer sees. */
+  agents: (UsageOverviewNamed & UsagePart & { tokens: number; usd?: number | null; estimate?: boolean })[];
+  outlook: UsageOutlook | null;
+  /**
+   * The workspace's other plan accounts, the ones agents think with now first. Each window says who used it so far
+   * (`agents`, absent on an older server). Every account's view only: one account's has none.
+   */
+  accounts: { account: PlanAccountInfo; usage: PlanAccountUsage["usage"]; agents: UsageOverviewNamed[] }[];
+  /**
+   * The API's month, when agents use it and the outlook is a plan's: where it ends at this pace (`ends`, percent of
+   * the budgets) and when it passes them before the month ends (`full`), and who spent it so far (`parts`, only the
+   * agents whose spend the viewer sees). Older servers send none of the three. Every account's view only.
+   */
+  api: {
+    percent: number;
+    ends?: number;
+    full?: string | null;
+    spentUsd?: number;
+    budgetUsd?: number;
+    agents: UsageOverviewNamed[];
+    parts?: (UsageOverviewNamed & { percent: number })[];
+  } | null;
+  /**
+   * Every account the workspace has and the API, in any view: the period's biggest first, then those it didn't use
+   * (the ones agents think with now first). Absent: an older server, which has no view of one account.
+   */
+  sources?: UsageOverviewSource[];
+}
+
 // ── AI apps (ADR 0119): this server as a remote MCP server ──
 
 /**
  * What a connected app or a personal token may do: `read` only reads, `write` also sends tasks, `manage` also creates
- * and edits agents, routines and skills.
+ * and edits agents, routines and skills and writes wiki pages.
  */
 export type AppAccess = "read" | "write" | "manage";
 
@@ -8029,7 +10914,10 @@ export interface PeopleUsage {
   month: string;
   since: string;
   until: string;
+  /** Everyone's use: what the API keys charged, and the plans' use at the API's price, to compare people by. */
   totalUsd: number;
+  /** What the API keys charged of it. Absent: an older server. */
+  totalPaidUsd?: number;
   plansOnly: boolean;
   limitsOn: boolean;
   people: (Required<Omit<PersonLimitView, "limitRoleId">> & {
@@ -8041,6 +10929,9 @@ export interface PeopleUsage {
     roleIds: string[];
     runs: number;
     costUsd: number;
+    /** What the API keys charged of `costUsd`. Absent: an older server. */
+    paidUsd?: number;
+    /** Some of it was use on a plan: `costUsd` and `monthUsd` are no amount to show (`personShare`). */
     estimated: boolean;
     agents: { agentId: string; share: number }[];
     caresFor: string[];
@@ -8071,8 +10962,10 @@ export interface PersonUsage {
   roleIds: string[];
   owner: boolean;
   money: boolean;
-  /** Some of it was use on a plan, priced at the API's list price ("≈"). */
+  /** Some of it was use on a plan, priced at the API's list price: its amounts are shown as parts (`monthPart`). */
   estimated: boolean;
+  /** Money only: what the API keys charged of `total`. Absent: an older server. */
+  paidUsd?: number;
   renewsAt: string;
   since: string;
   until: string;
@@ -8112,6 +11005,25 @@ export interface DeviceAudience {
 }
 
 /** A device's state, worded by the apps. Reason codes: `PhoneReason` in the machine protocol, plus the server's own. */
+/**
+ * What we do to the workspace's own computer (ADR 0257): a move, a restart, an update, a disk conversion, host
+ * maintenance. Or `reconnecting`, any computer: it just dropped and comes back by itself.
+ */
+export type MaintenanceKind = "moving" | "restarting" | "updating" | "converting" | "host_maintenance" | "reconnecting";
+
+export interface ComputerMaintenance {
+  /** A kind this app doesn't know yet reads as work being done on it. */
+  kind: MaintenanceKind | (string & {});
+  /** ISO: when it began. */
+  since: string;
+  /** ISO: when it should be back (away) or done; null: unknown. */
+  eta: string | null;
+  /** A move's `copying` (it works, maybe slower) or `handover`, a restart's `unresponsive`. Unknown codes: none. */
+  detail: "copying" | "handover" | "unresponsive" | (string & {}) | null;
+  /** Away for it. False: it works, maybe slower. */
+  away: boolean;
+}
+
 export type DeviceStatus =
   | { kind: "ready" }
   | {
@@ -8123,11 +11035,18 @@ export type DeviceStatus =
       label?: string;
       since: string;
     }
-  | { kind: "busy"; running: number; max: number }
+  /** `max` null: tasks start on room there (`taskRoom`). */
+  | { kind: "busy"; running: number; max: number | null }
   | { kind: "needs_you"; reason: string }
   | { kind: "preparing"; reason: string }
   | { kind: "paused"; until: string | null }
-  | { kind: "offline"; lastSeenAt: string | null; withHost?: boolean }
+  /**
+   * Away for what we do to the workspace's own computer, or any computer reconnecting (`maintenance` says which),
+   * since `since`.
+   */
+  | { kind: "moving"; since: string; maintenance: ComputerMaintenance }
+  /** `cause`: a computer's, as `Machine.offlineCause`; absent: unknown. `elsewhere`: as `Machine.movedAway`. */
+  | { kind: "offline"; lastSeenAt: string | null; withHost?: boolean; cause?: MachineOfflineCause; elsewhere?: true }
   | { kind: "unsupported"; reason: string };
 
 export interface PhoneDevice {
@@ -8135,6 +11054,8 @@ export interface PhoneDevice {
   platform: "android" | "ios";
   phoneKind: "device" | "emulator" | "simulator";
   name: string;
+  /** What it is for, in its people's words, which its agents read with its name; empty: none. */
+  description: string;
   model: string;
   osVersion: string;
   hostMachineId: string | null;
@@ -8148,24 +11069,76 @@ export interface PhoneDevice {
   mayManage: boolean;
 }
 
+/** An OS permission a computer waits on (macOS's Full Disk Access, Screen Recording…): what asked, which agent, since. */
+export interface PermissionNeed {
+  permission:
+    | "app_management"
+    | "screen"
+    | "accessibility"
+    | "disk"
+    | "network"
+    | "camera"
+    | "microphone"
+    | "automation";
+  trigger: string;
+  agentId?: string;
+  since: string;
+}
+
 export interface ComputerDevice {
   id: string;
   machineKind: "connected" | "host" | "managed";
   name: string;
+  /** As `PhoneDevice.description`. */
+  description: string;
   os: string;
   arch: string;
   hostname: string;
   cpus: number | null;
+  /** The processor's name (`Apple M4 Pro`); null: an older runner. Absent from an older server. */
+  cpuModel?: string | null;
+  /** Its physical cores (`cpus` counts logical CPUs, threads); null: an older runner, or Windows. Absent: older server. */
+  cores?: number | null;
+  /** The system and its version (`macOS 26.1`); null: an older runner or the workspace's own computer. */
+  system?: string | null;
+  /** Its maker's model (`Mac mini`) and kind of box, which its portrait is drawn by. Null or absent: unknown. */
+  model?: string | null;
+  formFactor?: FormFactor | null;
   memoryGb: number | null;
   ownerUserId: string | null;
   belongsToWorkspace: boolean;
-  /** While an agent's own computer is full, replies people wait on may think here: to its owner, to anyone else. */
-  spill: { own: boolean; others: boolean };
+  /**
+   * "Help when the team's computer is full or away": fresh turns of its owner's agents (anyone's, on one marked the
+   * workspace's) may think here while their own computer is full or away. An older server also sent a retired `others`.
+   * `first`: "Use this computer for my agents' work", its owner's agents' asks, routines and long work start here first
+   * (absent: an older server).
+   */
+  spill: { own: boolean; first?: boolean };
+  /**
+   * ADR 0237: whether its owner lends its internet, and whether it carried agents' web traffic lately. `only`: the
+   * workspace's agents use only its internet (absent from an older server, which has no such choice). Null (or absent
+   * from an older server): nothing to lend to.
+   */
+  /** `stalled`: online, its lent connections failing, so it carries nothing now (absent from an older server). */
+  shareInternet?: { on: boolean; inUse: boolean; only?: boolean; stalled?: boolean } | null;
+  /** What we do to the workspace's own computer now, away (`status` says it too) or while it works, maybe slower. */
+  maintenance?: ComputerMaintenance | null;
   systemMode: boolean;
   audience: DeviceAudience;
   status: DeviceStatus;
   maxTasks: number | null;
+  /** Tasks start on room, not on `maxTasks`; null: the count decides (an older app). Absent from an older server. */
+  taskRoom?: { more: number; freeGb: number; cpuBusy: boolean; pushHarder: boolean } | null;
   toolchains: Record<string, string>;
+  /** Commands are enabled and this viewer has ongoing access. Absent on older servers. */
+  commandsAllowed?: boolean;
+  /** The OS permissions its agents' work waits on there, asked in its agentes.chat app; absent from an older server. */
+  permissions?: PermissionNeed[];
+  /**
+   * The agents that can't run anything there, though it is online: since when and, for who manages the computer, what it
+   * said. Null: none. Absent from an older server.
+   */
+  workFailed?: { agentIds: string[]; since: string; error: string | null } | null;
   /** A Mac whose app opens Xcode and looks at its iPhone again for the iPhone guide; absent from an older server. */
   opensXcode?: boolean;
   lastSeenAt: string | null;
@@ -8191,9 +11164,47 @@ export interface DeviceJoinRequest {
   expiresAt: string;
 }
 
+export interface PersonalBrowser {
+  id: string;
+  /** Empty: named after its computer ("Chrome on Sam's Mac", `browserName`). */
+  name: string;
+  agentIds: string[];
+  paused: boolean;
+  online: boolean;
+  lastSeenAt: string | null;
+  /** The owner's computer it runs on; null: not known. Absent from an older server. */
+  machineId?: string | null;
+}
+
+/** What a browser's code is made with: the agents it connects for, and whether the desktop app made it. */
+export interface BrowserPairingInput {
+  agentIds?: string[];
+  /** The extension then opens the desktop app, where its person is signed in, instead of the web app. */
+  desktopApp?: boolean;
+}
+
+export interface BrowserPairing {
+  id: string;
+  server: string;
+  code: string;
+  expiresAt: string;
+}
+
 export interface DevicesList {
+  /** Private to this member. Older servers do not offer browser pairing. */
+  browsers?: PersonalBrowser[];
+  browserAgents?: { id: string; name: string; appearance?: AgentLookInput }[];
   devices: ComputerDevice[];
   requests: DeviceJoinRequest[];
+  /** People's computers may help when the workspace's is full or away (an admin's switch). Absent from an older server: on. */
+  devicesHelp?: boolean;
+  /**
+   * ADR 0237: people's computers here lend their internet (the workspace has its own computer, or a self-hosted
+   * server lends). Absent from an older server: only where the workspace has its own computer (`lendsInternet`).
+   */
+  lendsInternet?: boolean;
+  /** ADR 0237: this server lends, so a Linux Terminal install that joins borrows instead. Absent from an older server: no. */
+  serverBoxesBorrow?: boolean;
 }
 
 /** A one-line install: works once, for a few minutes, and the computer still asks to join. */
@@ -8253,6 +11264,12 @@ export interface CliInstall {
   cause?: "git_missing" | "still_missing";
 }
 
+/** A repair of an iPhone's test helper started on its Mac; `update`: the Mac's agentes.chat is too old for it. */
+export interface IphoneRepairView {
+  repairing: boolean;
+  update?: true;
+}
+
 /** `fix: null`: none ran; `update`: the Mac's agentes.chat is too old to fix it (the Terminal way instead). */
 export interface XcodeFixView {
   fix: XcodeFix | null;
@@ -8286,13 +11303,222 @@ export type WifiPairFailure =
 
 export interface ComputerDeviceInput {
   name?: string;
+  /** Up to `DEVICE_DESCRIPTION_MAX` characters, kept on one line; empty clears it. */
+  description?: string;
   audience?: DeviceAudience;
   belongsToWorkspace?: boolean;
   maxTasks?: number;
-  spill?: { own?: boolean; others?: boolean };
+  pushHarder?: boolean;
+  /** ADR 0237: lend its internet to the workspace's own computer (its owner); on again picks it first. */
+  shareInternet?: boolean;
+  /** ADR 0237: with `shareInternet` on, the workspace's agents use only its internet (its owner's to turn on). */
+  internetOnly?: boolean;
+  spill?: { own?: boolean; first?: boolean };
 }
 
 export interface PhoneDeviceInput {
   name?: string;
+  /** As `ComputerDeviceInput.description`. */
+  description?: string;
   audience?: DeviceAudience;
+}
+
+/** An integration app (ADR 0251) as Settings › Integrations lists it. Its token is never shown again. */
+export interface IntegrationApp {
+  id: string;
+  name: string;
+  color: string;
+  channels: { channelId: string; canPost: boolean }[];
+  /** The live token's last four characters; null once revoked. */
+  tokenHint: string | null;
+  tokenCreatedAt: string | null;
+  webhookUrl: string | null;
+  webhookLastAt: string | null;
+  /** `http_<status>`, `network` or `address_refused`; null when the last delivery went through. */
+  webhookLastError: string | null;
+  createdByUserId: string | null;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface IntegrationAppInput {
+  name: string;
+  color?: string;
+  channels: { channelId: string; canPost: boolean }[];
+  webhookUrl?: string | null;
+}
+
+/** What a change shows once: a new token, a new webhook signing secret. */
+export interface IntegrationAppSecrets {
+  app: IntegrationApp;
+  token?: string;
+  webhookSecret?: string | null;
+}
+
+// ── Agents' own email (ADR 0333) ─────────────────────────────────────────────
+
+/** `creating`: its inbox is being made. `failed`: it couldn't be; turning it on tries again. */
+export type AgentEmailState = "creating" | "on" | "off" | "failed";
+/** Whose emails it reads and answers: anyone's, the members', or the ones `writerRules` names. */
+export type AgentEmailWriters = "anyone" | "team" | "list";
+/**
+ * `inbox`: something in it came in and wasn't held. `sent`: the agent wrote in it. `held`: Spam, an email in it was set
+ * aside. A conversation can be in several. A server older than the folders knows only `all`, `waiting` and `held`.
+ */
+export type AgentEmailFilter = "all" | "waiting" | "held" | "inbox" | "sent";
+
+/**
+ * How the whole workspace's emails fare, on each read of its agents' email; absent from a server that doesn't count
+ * them. `warning`: too many come back or are marked as spam. `paused`: so many that no agent here sends until
+ * `resumesAt`; receiving goes on.
+ */
+export interface AgentEmailHealth {
+  status: "ok" | "warning" | "paused";
+  /** What it is about; null while all is well. The numbers are this one's, 0 for null. */
+  metric: "bounce" | "complaint" | null;
+  /** Shares, like `limit`: 0.05 is 5%. */
+  rate: number;
+  /** The line it is past: the warning's, or the pause's. */
+  limit: number;
+  /** The emails the rate is of. */
+  sent: number;
+  /** When sending comes back if nothing else goes wrong; null unless paused. */
+  resumesAt: string | null;
+}
+
+/** One conversation of an agent's email. */
+export interface AgentEmailThread {
+  id: string;
+  /** Who it is with. */
+  name: string | null;
+  address: string;
+  subject: string;
+  /** The start of the newest email in the folder asked for; empty for a held one. */
+  snippet: string;
+  /** Of that one, as is `lastIsOurs`. */
+  at: string;
+  /** It is the agent's. */
+  lastIsOurs: boolean;
+  files: number;
+  /**
+   * `waiting`: something in it waits for a person's approval or answer. `held`: an email in it was set aside unread, as spam or
+   * unsafe. `failed`: the agent's last email didn't arrive. `not_answered`: the last one that came in got no answer.
+   */
+  state: "waiting" | "held" | "not_answered" | "failed" | null;
+  /**
+   * Why, as a code. `not_answered`: `automatic`, `not_allowed`, `unverified`, `archived`, `workspace_paused`,
+   * `audience`, `plan`, `sending_paused`, `undeliverable`, `limit`, `run_failed`, `sender_left` (the member who wrote is no
+   * member any more), `expired` (nobody approved its answer in time), `refused` (a person refused it), `canceled` (its
+   * request was taken back undecided), `not_sent` (approved, and it could not go out any more), `not_needed` (the agent
+   * read it and ended without an answer); `failed`: `bounced`, `soft_bounce`, `suppressed`, `address_gone` or another of
+   * the server's;
+   * `held`: the mail service's word. One this build doesn't know reads as the state alone.
+   */
+  reason: string | null;
+  /** Only while `waiting`: whether what waits in it is mine to decide. */
+  mine?: boolean;
+  /** An email came in that I haven't opened. Mine alone: another person has their own. */
+  unread?: boolean;
+}
+
+/** A question of the agent's about an email, and where its card is. */
+export interface AgentEmailQuestion {
+  id: string;
+  channelId: string;
+  messageId: string;
+}
+
+export interface AgentEmailPage {
+  threads: AgentEmailThread[];
+  /** Of all its conversations, whatever the filter. `unread`: in the inbox, by me. `all`: in any folder. */
+  counts: { waiting: number; held: number; unread?: number; all?: number };
+  /** What waits for my decision: in how many conversations, and the one that has waited longest, by its request. */
+  asks?: { count: number; approvalId: string; subject: string } | null;
+  /**
+   * The same with what waits for my answer (`questions`: some of it does): the one that has waited longest is a request
+   * or a question. Older servers send only `asks`.
+   */
+  waits?: {
+    count: number;
+    questions: boolean;
+    subject: string;
+    approvalId?: string;
+    question?: AgentEmailQuestion;
+  } | null;
+  /** How far this answer goes, to mark as read what was shown and nothing that came since. */
+  asOf?: string;
+  nextCursor: string | null;
+  /**
+   * Why it doesn't answer everybody outside, the one that stops the most: work here is paused, its AI plan answers only
+   * some people, or its audience is only some people. A newer server may say another: show nothing for that one.
+   */
+  notice: "plan" | "workspace_paused" | "audience" | null;
+  health?: AgentEmailHealth;
+}
+
+export interface AgentEmailItem {
+  id: string;
+  direction: "in" | "out";
+  fromName: string | null;
+  fromAddress: string;
+  to: string[];
+  cc: string[];
+  at: string;
+  /** Plain text; null while held. */
+  text: string | null;
+  /** `received`, `held`; the agent's own: `sending`, `sent`, `delivered`, `bounced`, `complained`, `failed`. */
+  state: string;
+  reason: string | null;
+  /** Only while held: whether "Not spam" can let it out. */
+  releasable?: boolean;
+  /** It came in and I haven't opened its conversation since. */
+  unread?: boolean;
+  /**
+   * `n` opens one that came in; none from a server older than that. `id` and `version` (null: open it as it is now): the
+   * Drive's, on what the agent attached.
+   */
+  attachments: { n?: number; id?: string; version?: number | null; name: string; size: number }[];
+  /** The person who approved it, or `itself`; null for one that came in. */
+  sentBy: "itself" | { userId: string } | null;
+}
+
+/** The oldest email first. */
+export interface AgentEmailConversation
+  extends Pick<AgentEmailThread, "id" | "subject" | "state" | "reason" | "mine" | "unread"> {
+  /** Only while `mine`: the request to decide, or the question to answer. */
+  approvalId?: string;
+  question?: AgentEmailQuestion;
+  items: AgentEmailItem[];
+  /** It has earlier emails than these. */
+  more: boolean;
+  /** As the list's. */
+  asOf?: string;
+}
+
+export interface AgentEmailSettings {
+  /** Null while its address is still on the way. */
+  address: string | null;
+  enabled: boolean;
+  state: AgentEmailState;
+  writers: AgentEmailWriters;
+  /** Addresses and `@domains`, lowercased. */
+  writerRules: string[];
+  health?: AgentEmailHealth;
+  /** As on its page. Absent: a server that answers nobody outside such an agent's audience, whoever wrote first. */
+  notice?: AgentEmailPage["notice"];
+}
+
+/** What is left out stays. */
+export type AgentEmailInput = Partial<Pick<AgentEmailSettings, "enabled" | "writers" | "writerRules">>;
+
+export interface WorkspaceEmail extends Omit<OrgAgentMail, "ownDomain"> {
+  health?: AgentEmailHealth;
+  agents: { agentId: string; address: string | null; enabled: boolean; state: AgentEmailState }[];
+}
+
+/** `agentIds` and `enabled` go together: the switch of those agents, or of all. */
+export interface WorkspaceEmailInput {
+  newAgents?: boolean;
+  agentIds?: string[] | "all";
+  enabled?: boolean;
 }

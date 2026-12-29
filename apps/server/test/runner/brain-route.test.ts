@@ -1,6 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
+import type { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import {
   type BrainRouteRequest,
   MACHINE_OPS,
@@ -13,9 +16,13 @@ import {
   claudeRouteAnswer,
   claudeRouteArgs,
   codexRouteArgs,
+  type IdleCli,
+  idleCliCandidate,
   newestLuna,
+  reclaimIdleCli,
   routeWithPlan,
 } from "../../runner/brain-route";
+import { windowsShell } from "../../runner/executors";
 import { handleRequest, NEW_WORK_OPS, OP_ROUTES } from "../../runner/handlers";
 import { errorCode, removeDirs, tempDir, withContainersClient } from "./helpers";
 
@@ -111,7 +118,7 @@ test("every CLI tool off, nothing of the folder or its owner loaded, no session 
     schemaFile: "/tmp/r/schema.json",
     lastFile: "/tmp/r/last.txt",
   });
-  expect(codex.slice(0, 11)).toEqual([
+  expect(codex.slice(0, 15)).toEqual([
     "exec",
     "--json",
     "--ephemeral",
@@ -123,6 +130,10 @@ test("every CLI tool off, nothing of the folder or its owner loaded, no session 
     "gpt-5.6-luna",
     "-c",
     'model_reasoning_effort="low"',
+    "-c",
+    "analytics.enabled=false",
+    "-c",
+    'approval_policy="never"',
   ]);
   for (const feature of ["shell_tool", "plugins", "apps", "multi_agent", "browser_use", "computer_use"]) {
     expect(CODEX_ROUTE_OFF).toContain(feature as (typeof CODEX_ROUTE_OFF)[number]);
@@ -264,6 +275,29 @@ test.skipIf(!posix)("killed past its time, with what it started; an answer that 
   expect(await errorCode(() => routeWithPlan(request({ prompt: "BAD_ROUTE" }), deps))).toBe("internal");
 });
 
+test("on Windows a route starts the CLI as every other start does (cliSpawn), with no console", async () => {
+  const { deps } = folders();
+  const seen: { file: string; args: readonly string[]; options: Record<string, unknown> }[] = [];
+  const fake = ((file: string, args: readonly string[], options: Record<string, unknown>) => {
+    seen.push({ file, args, options });
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+    });
+    setTimeout(() => child.emit("close", 1), 0);
+    return child;
+  }) as unknown as typeof spawn;
+  const { claudeCommand: _, ...rest } = deps;
+  expect(await errorCode(() => routeWithPlan(request(), { ...rest, platform: "win32", spawn: fake }))).toBe("internal");
+  expect(seen).toHaveLength(1);
+  const [run] = seen;
+  // No claude.cmd on this PATH: cmd.exe's not found, as `cliSpawn` starts it (its quoting of a found one: cli-spawn.test).
+  expect(run?.file).toBe(windowsShell());
+  expect(run?.args).toEqual(["/d", "/c", "exit", "9009"]);
+  expect(run?.options.detached).toBe(false);
+});
+
 const AGENT = "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0000";
 const SESSION = "0193aaaa-0000-7000-8000-000000000001";
 
@@ -313,6 +347,26 @@ test.skipIf(!posix)(
 );
 
 test.skipIf(!posix)(
+  "a route a person waits on closes the process kept idle on that sign-in and answers; a routing one stays busy",
+  async () => {
+    const { home, deps, claude } = folders();
+    const { m, turn } = devBrains(home);
+    expect((await turn()).type).toBe("done");
+    expect(m.holds(ACCOUNT)).toBe(true);
+    // Routing never closes an agent's warm process.
+    expect(await routeWithPlan(request(), { ...deps, brains: m })).toEqual({ busy: true });
+    expect(m.holds(ACCOUNT)).toBe(true);
+    // Writing a skill: the idle process gives way, and the route runs once it exited.
+    expect(await routeWithPlan(request({ yieldIdle: true }), { ...deps, brains: m })).not.toHaveProperty("busy");
+    expect(m.holds(ACCOUNT)).toBe(false);
+    expect(claude().filter((l) => l.route)).toHaveLength(1);
+    // Mid-turn it stays busy: a turn is never closed for a route.
+    const running = { holds: () => true, yieldIdle: async () => true };
+    expect(await routeWithPlan(request({ yieldIdle: true }), { ...deps, brains: running })).toEqual({ busy: true });
+  },
+);
+
+test.skipIf(!posix)(
   "a turn starting on that sign-in mid-route stops the route, and starts after it ended",
   async () => {
     const { home, deps, claude } = folders();
@@ -324,7 +378,9 @@ test.skipIf(!posix)(
     );
     for (let i = 0; i < 250 && !claude().some((l) => l.route); i++) await Bun.sleep(20);
     expect((await turn()).type).toBe("done");
-    expect(await route.catch((e: unknown) => String(e))).toBe("RunnerError: Claude Code didn't answer: canceled");
+    const stopped = await route.catch((e: { code?: unknown }) => e);
+    expect(String(stopped)).toBe("RunnerError: Claude Code didn't answer: canceled");
+    expect((stopped as { code?: unknown }).code).toBe("no_slot");
     expect(m.process(AGENT, SESSION)?.startedAt).toBeGreaterThanOrEqual(await ended);
   },
 );
@@ -350,4 +406,54 @@ test("the handler: the machine's Claude Code switch decides, and a route needs i
   expect(await errorCode(() => handleRequest(off, req, scope))).toBe("not_allowed");
   const on = { workspaceReal: ws, exec: true, token: "t" };
   expect(await errorCode(() => handleRequest(on, { ...req, agent: undefined }, scope))).toBe("bad_request");
+});
+
+test("short of memory: an idle Claude Code closes first, then a Codex app-server, the waiting turn's own Claude Code last", async () => {
+  const closed: string[] = [];
+  const clis = (name: string, idle: IdleCli[]) => ({
+    idleCandidate: () => idle[0] ?? null,
+    reclaimIdle: async () => {
+      if (!idle.shift()) return false;
+      closed.push(name);
+      return true;
+    },
+  });
+  const claude = clis("claude", [
+    { since: 5, spare: false },
+    { since: 9, spare: true },
+  ]);
+  const codex = clis("codex", [{ since: 1, spare: false, codex: true }]);
+  expect(idleCliCandidate(claude, codex)).toEqual({ since: 5, spare: false });
+  expect(await reclaimIdleCli(claude, codex)).toBe(true);
+  expect(idleCliCandidate(claude, codex)).toEqual({ since: 1, spare: false, codex: true });
+  expect(await reclaimIdleCli(claude, codex)).toBe(true);
+  expect(idleCliCandidate(claude, codex)).toEqual({ since: 9, spare: true });
+  expect(await reclaimIdleCli(claude, codex)).toBe(true);
+  expect(idleCliCandidate(claude, codex)).toBeNull();
+  expect(await reclaimIdleCli(claude, codex)).toBe(false);
+  expect(closed).toEqual(["claude", "codex", "claude"]);
+});
+
+test("short of memory for several: that many idle Claude Codes close at once, the waiting turn's own not among them", async () => {
+  let closing = 0;
+  let most = 0;
+  const idle: IdleCli[] = [
+    { since: 1, spare: false },
+    { since: 2, spare: false },
+    { since: 9, spare: true },
+  ];
+  const claude = {
+    idleCandidate: () => idle[0] ?? null,
+    reclaimIdle: async () => {
+      if (!idle.shift()) return false;
+      most = Math.max(most, ++closing);
+      await Bun.sleep(5);
+      closing--;
+      return true;
+    },
+  };
+  const none = { idleCandidate: () => null, reclaimIdle: async () => false };
+  expect(await reclaimIdleCli(claude, none, "a:s", 4)).toBe(true);
+  expect(most).toBe(2);
+  expect(idle).toEqual([{ since: 9, spare: true }]);
 });

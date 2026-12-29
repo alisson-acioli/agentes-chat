@@ -34,7 +34,7 @@ afterEach(async () => {
   await current?.close();
 });
 
-/** Past `WORKING_TEXT_MAX`: read as the answer, not as a step's words. */
+/** As long as an answer (`answerSized`): read as one, not as a step's words. */
 const LONG = "O deploy de ontem trocou a chave do cache e o login passou a cair depois do refresh. ".repeat(4);
 
 const postIn = (channelId: string, body: string) =>
@@ -87,19 +87,24 @@ test("a reply is posted whole at the end: what a person sent while it was writte
   expect(deltas).toEqual([]);
 });
 
-test("a draft sent back for another try never shows: the text that replaces it is posted at the end", async () => {
+test("a give-up sent back for another try goes out at its turn's end, below what came meanwhile; the answer below it", async () => {
   let dmId = "";
   let verdicts = 0;
   f = await setup({
-    // Its first answer gives up with ways left: one more try, never posted; the second is the answer.
+    // Its first answer, after a tool call, gives up with ways left: posted, then one more try; the second is the answer.
     judge: (kind) => (kind === "follow_through" ? (++verdicts === 1 ? "untried" : "done") : undefined),
     reply: (_request, call) =>
       call === 1
         ? {
-            chunks: [`Não consegui ver os logs. ${LONG}`],
-            hold: writingIn(dmId).then(() => Bun.sleep(5).then(() => postIn(dmId, "é urgente"))),
+            chunks: [],
+            toolUses: [{ name: "remember", input: { content: "Os logs do login ficam no servidor.", kind: "fact" } }],
           }
-        : { chunks: [call === 2 ? "Achei: a chave do cache mudou no deploy de ontem." : "Pronto."] },
+        : call === 2
+          ? {
+              chunks: [`Não consegui ver os logs. ${LONG}`],
+              hold: writingIn(dmId).then(() => Bun.sleep(5).then(() => postIn(dmId, "é urgente"))),
+            }
+          : { chunks: [call === 3 ? "Achei: a chave do cache mudou no deploy de ontem." : "Pronto."] },
   });
   dmId = (await openDm(f.db, f.owner.id, f.org.id, { agentId: f.agent.id })).id;
   const deltas = deltasIn(dmId);
@@ -107,10 +112,12 @@ test("a draft sent back for another try never shows: the text that replaces it i
   await drainOutbox(f.db, f.handlers);
 
   const dm = await listMessages(f.db, f.owner.id, f.org.id, dmId);
-  expect(dm.some((m) => m.body.startsWith("Não consegui"))).toBe(false);
-  const final = dm.find((m) => m.body.startsWith("Achei"));
-  const urgent = dm.find((m) => m.body === "é urgente");
-  expect(dm.indexOf(final as (typeof dm)[number])).toBeGreaterThan(dm.indexOf(urgent as (typeof dm)[number]));
+  const giveUp = dm.findIndex((m) => m.body.startsWith("Não consegui"));
+  const final = dm.findIndex((m) => m.body.startsWith("Achei"));
+  const urgent = dm.findIndex((m) => m.body === "é urgente");
+  expect(urgent).toBeGreaterThan(-1);
+  expect(giveUp).toBeGreaterThan(urgent);
+  expect(final).toBeGreaterThan(giveUp);
   expect(deltas).toEqual([]);
 });
 
@@ -124,10 +131,13 @@ test("told to ask, the question card it posts goes at the end, below what came w
     reply: (_request, call) =>
       call === 1
         ? { chunks: ["Assim que tiver o token do Sentry, configuro o alerta."] }
-        : {
-            chunks: [question],
-            hold: writingIn(dmId).then(() => Bun.sleep(5).then(() => postIn(dmId, "vou procurar"))),
-          },
+        : call === 2
+          ? {
+              chunks: [question],
+              hold: writingIn(dmId).then(() => Bun.sleep(5).then(() => postIn(dmId, "vou procurar"))),
+            }
+          : // What came meanwhile answers nothing: read in a turn of its own.
+            { chunks: ["Certo."] },
   });
   dmId = (await openDm(f.db, f.owner.id, f.org.id, { agentId: f.agent.id })).id;
   await postIn(dmId, "configura o alerta do Sentry");
@@ -180,11 +190,13 @@ test("posted after someone read, in a place before their read: unread for them, 
   const text = await catchUpText(
     f.db,
     {
+      id: crypto.randomUUID(),
       orgId: f.org.id,
       agentId: crypto.randomUUID(),
       channelId: f.general.id,
       threadRootId: trigger.id,
       triggerMessageId: trigger.id,
+      replyInThread: false,
       pendingMessageIds: [],
     },
     trigger,

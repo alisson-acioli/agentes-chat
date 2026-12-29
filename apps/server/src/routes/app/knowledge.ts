@@ -15,6 +15,7 @@ import {
   listContextItems,
   listMessageReactions,
   memoryJudging,
+  ownsAgent,
   readableChannelIds,
   removeReaction,
   requirePermission,
@@ -418,7 +419,7 @@ export function knowledgeRoutes(deps: AppDeps) {
       const membership = await requirePermission(db, c.get("user").id, orgId, "read");
       if (!can(membership, "view_usage")) {
         const agent = agentId ? await getAgent(db, orgId, agentId) : null;
-        if (agent?.ownerUserId !== c.get("user").id) throw new ForbiddenError();
+        if (!agent || !ownsAgent(agent, c.get("user").id, membership.roleIds)) throw new ForbiddenError();
       }
       const o = schema.outcomes;
       const rows = await db
@@ -492,7 +493,8 @@ export function knowledgeRoutes(deps: AppDeps) {
       path: "/organizations/{orgId}/messages/{messageId}/reactions",
       tags,
       security,
-      summary: "React (👍 `+1` / 👎 `-1` on an agent's reply are feedback for it)",
+      summary:
+        "React (👍 `+1` / 👎 `-1` on an agent's reply are feedback for it; my 👍 on a question they asked me is my yes, and they start)",
       request: { params: MessageParams, body: body(z.object({ reaction: z.string().min(1).max(32) })) },
       responses: { 200: json(z.object({ reactions: Reactions })), ...errors },
     }),
@@ -505,6 +507,7 @@ export function knowledgeRoutes(deps: AppDeps) {
         messageId,
         c.req.valid("json").reaction,
         adapters.pubsub,
+        { goAhead: true },
       );
       deps.wakeWorkers?.();
       return c.json({ reactions }, 200);

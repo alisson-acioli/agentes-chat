@@ -66,6 +66,8 @@ test("with tools: a chart without being asked, earlier messages linked, question
   expect(text).toContain("what you need answered before going on goes on that card, not in your text");
   expect(text).toContain("Never for an approval an action's card asks");
   expect(text).toContain("Mention another agent with @handle only to ask it to act; to credit or cite it, write its");
+  // A person's @ rings their phone: it is for what needs them, and doubt keeps it.
+  expect(text).toContain("write their @handle in that sentence: a plain name doesn't reach them, so when unsure use");
 });
 
 const qaAgent = () =>
@@ -79,10 +81,9 @@ test("an ok, a thanks or an 'I'll wait' gets at most a reaction; a question card
   const run = await channelRun();
   const options = { maxMessages: 10, toolsAvailable: true, askUser: true, react: true };
   const text = systemText((await buildRunContext(f.db, run, f.agent, options)).system);
-  expect(text).toContain(
-    '"ok, go ahead", "I\'ll wait"; in Portuguese "valeu", "perfeito", "ok, pode seguir", "aguardo"',
-  );
+  expect(text).toContain('"perfect", "I\'ll wait"; in Portuguese "valeu", "perfeito", "aguardo"');
   expect(text).toContain("Never react and also reply, not even to say what you'll do next");
+  expect(text).toContain('A go-ahead ("ok, go ahead", "pode seguir") is not this: do the work.');
   expect(text).toContain("Never for an approval an action's card asks, and never the question in your text too.");
 });
 

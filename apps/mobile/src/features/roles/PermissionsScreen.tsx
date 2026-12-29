@@ -7,7 +7,8 @@ import { StyleSheet, View } from "react-native";
 import { GroupedFooter, GroupedHeader, GroupedList, GroupedRow, SearchField, useToast } from "@/ui";
 import { router } from "@/ui/navigation";
 import { Note } from "../ai/parts";
-import { chooseAction, SettingsPage } from "../settings/parts";
+import { chooseAction, Gap, SettingsPage } from "../settings/parts";
+import { NoMatch } from "../shared/FirstUse";
 import { goBack, successHaptic, tapHaptic } from "../shared/parts";
 import {
   heldStep,
@@ -29,8 +30,8 @@ const STEPS = [0, 1, 2, 3, 4] as const;
 const stepKey = (n: number) => `mobile.roles.computers.steps.${n}` as "mobile.roles.computers.steps.0";
 
 /**
- * A cargo's Permissões (P4): one flat list in the web's groups, searchable. A row everyone has reads "Todos podem" and
- * stays live: turning it off asks who keeps it (P5). The computers are one row of five steps. Administrador last,
+ * A cargo's Permissões: one flat list in the web's groups, searchable. A row everyone has reads "Todos podem" and
+ * stays live: turning it off asks who keeps it (`WhoCanScreen`). The computers are one row of five steps. Administrador last,
  * asking first; on, the groups fold into one line. Every switch saves at once, one save at a time.
  */
 export function RolePermissionsScreen({ roleId }: { roleId: string }) {
@@ -72,7 +73,6 @@ export function RolePermissionsScreen({ roleId }: { roleId: string }) {
         title: t("mobile.roles.admin.title", { name }),
         text: count ? t("common.joinSentences", { a: text, b: t("mobile.roles.admin.count", { count }) }) : text,
       },
-      t("common.cancel"),
       t("mobile.roles.admin.on"),
     );
     if (sure) save([...role.permissions, "administrator"]);
@@ -118,7 +118,7 @@ export function RolePermissionsScreen({ roleId }: { roleId: string }) {
           label={r.title}
           labelLines={0}
           hint={{ name: t("common.about", { label: r.title }), text: r.desc }}
-          sub={r.fromEveryone ? `${step} · ${t("rolesPage.everyoneName")}` : !r.held ? sub : step}
+          status={r.fromEveryone ? `${step} · ${t("rolesPage.everyoneName")}` : !r.held ? sub : step}
           subLines={2}
           menu
           disabled={off}
@@ -132,7 +132,7 @@ export function RolePermissionsScreen({ roleId }: { roleId: string }) {
         label={r.title}
         labelLines={0}
         hint={{ name: t("common.about", { label: r.title }), text: r.desc }}
-        {...(sub ? { sub, subLines: 2 } : {})}
+        {...(sub ? { status: sub, subLines: 2 } : {})}
         toggle={r.level > 0}
         disabled={off}
         onPress={() => void flip(r)}
@@ -167,12 +167,7 @@ export function RolePermissionsScreen({ roleId }: { roleId: string }) {
         </View>
       ))}
       {groups.length === 0 ? (
-        <>
-          <GroupedFooter>{t("mobile.roles.noPermissionMatch", { q: query.trim() })}</GroupedFooter>
-          <GroupedList>
-            <GroupedRow icon="x" label={t("filters.clearSearch")} onPress={() => setQuery("")} />
-          </GroupedList>
-        </>
+        <NoMatch q={query} onClear={() => setQuery("")} />
       ) : (
         <GroupedFooter>{t("mobile.roles.peopleOnly")}</GroupedFooter>
       )}
@@ -181,7 +176,7 @@ export function RolePermissionsScreen({ roleId }: { roleId: string }) {
 }
 
 /**
- * Quem pode {{short}} (P5), pushed with Salvar: Todos, or only some cargos and which. A cargo with Administrador is
+ * Quem pode {{short}}, pushed with Salvar: Todos, or only some cargos and which. A cargo with Administrador is
  * ticked and fixed, one above the viewer stays as it is. The consequence under it, then "Donos sempre podem.";
  * Salvar changes Todos and the cargos in one call. For the computers it asks who keeps Todos' step (`step`: the one
  * Todos goes down to).
@@ -221,6 +216,7 @@ export function WhoCanScreen({ roleId, row, step }: { roleId: string; row: strin
       return { ...e, ticked: next };
     });
   };
+  const changes = whoCanLines(t, data.roles, people, who, viewer.userId);
   return (
     <SettingsPage
       title={title}
@@ -232,11 +228,13 @@ export function WhoCanScreen({ roleId, row, step }: { roleId: string; row: strin
           <Note icon="x">{errorText(t, error, i18n.language)}</Note>
         </View>
       ) : null}
-      <GroupedHeader>{heading}</GroupedHeader>
+      {/* That owners always hold it, behind the header's ⓘ. */}
+      <GroupedHeader hint={{ name: t("common.about", { label: heading }), text: t("mobile.roles.ownersAlways") }}>
+        {heading}
+      </GroupedHeader>
       <GroupedList>
         <GroupedRow
           label={t("rolesPage.everyoneName")}
-          sub={t("mobile.roles.everyoneSub")}
           checked={who.mode === "everyone"}
           onPress={() => setEdit((e) => ({ ...e, mode: "everyone" }))}
         />
@@ -258,7 +256,7 @@ export function WhoCanScreen({ roleId, row, step }: { roleId: string; row: strin
                 return (
                   <GroupedRow
                     key={r.id}
-                    leading={<CargoMark role={r} size={30} />}
+                    leading={<CargoMark role={r} />}
                     label={r.name}
                     labelLines={0}
                     sub={
@@ -272,6 +270,7 @@ export function WhoCanScreen({ roleId, row, step }: { roleId: string; row: strin
                     }
                     media
                     checked={isAdmin || (fixed ? levelOn(r.permissions, row) >= who.keep : who.ticked.has(r.id))}
+                    many
                     faint={fixed}
                     disabled={fixed}
                     onPress={() => tick(r.id)}
@@ -282,16 +281,21 @@ export function WhoCanScreen({ roleId, row, step }: { roleId: string; row: strin
           </>
         ) : (
           <>
-            <GroupedFooter>{t("mobile.roles.noOtherRoles")}</GroupedFooter>
+            <Gap />
             <GroupedList>
-              <GroupedRow icon="plus" label={t("rolesPage.create")} onPress={() => router.push(rolesHref.create)} />
+              {/* Why there is nothing to tick, on the row that adds one. */}
+              <GroupedRow
+                icon="plus"
+                label={t("rolesPage.create")}
+                sub={t("mobile.roles.noOtherRoles")}
+                onPress={() => router.push(rolesHref.create)}
+              />
             </GroupedList>
           </>
         )
       ) : null}
-      {whoCanLines(t, data.roles, people, who, viewer.userId).map((line) => (
-        <GroupedFooter key={line}>{line}</GroupedFooter>
-      ))}
+      {/* What the choice changes, as one paragraph; nothing when nobody loses it. */}
+      {changes.length > 0 ? <GroupedFooter>{changes.join(" ")}</GroupedFooter> : null}
     </SettingsPage>
   );
 }

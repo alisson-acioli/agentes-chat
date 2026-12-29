@@ -11,10 +11,10 @@ import { type ReplyStop, replyStopOf, type ToolItem, toolItemsLive } from "@agen
 /**
  * The run's work in order, as the tool block's items (the shared model): its calls, repeats folded (five
  * browser steps are one line), what it said between them and the messages it read. `over`: nothing more comes, so a
- * call that was running shows as stopped.
+ * call that was running shows as stopped, without the word: whether someone stopped the run isn't known here.
  */
 export function turnItems(r: Pick<LiveRun, "work" | "status">, over = r.status === "failed"): ToolItem[] {
-  return toolItemsLive(r.work ?? [], over);
+  return toolItemsLive(r.work ?? [], over, false);
 }
 
 /** What a saved reply's kept work depends on: a line's state and count, and how much of a line said has arrived. */
@@ -78,13 +78,11 @@ export function withOpacity(color: string, opacity: number): string {
 // ── The block's work, handed to the saved reply ──────────────────────────────
 
 /**
- * The work a run at work here did last, so its saved reply shows the same tool block at once ("Usou 4 ferramentas")
- * and the messages it read, instead of loading the run's steps first.
+ * The work a run at work here did last, so its saved reply shows the same tool block at once ("Used 4 tools") instead
+ * of loading the run's steps first.
  */
 export interface TurnSnapshot {
   items: ToolItem[];
-  /** The text of each message it read (the "Leu seu recado" wells). */
-  quotes: Record<string, string>;
   at: number;
 }
 
@@ -108,6 +106,29 @@ export function recentTurn(runId: string, now: number, maxAgeMs = 8000): TurnSna
   return s && now - s.at <= maxAgeMs && s.items.length > 0 ? s : null;
 }
 
+/** What each reply showed of its run's work (`keptTurn`), by message, the oldest first. */
+const SHOWN = new Map<string, TurnSnapshot>();
+export const SHOWN_MAX = 200;
+
+/**
+ * The work reply `messageId` shows from here (`recentTurn`): what it showed the first time, while the app runs. The
+ * list mounts a row again each time it comes back into view, and a reply that came back later than `recentTurn`
+ * reaches showed its saved work instead: the line it opened with and the messages it read were gone and the row was
+ * shorter, moving the rows around it.
+ */
+export function keptTurn(messageId: string, runId: string, now: number): TurnSnapshot | null {
+  const shown = SHOWN.get(messageId);
+  if (shown) return shown;
+  const s = recentTurn(runId, now);
+  if (!s) return null;
+  SHOWN.set(messageId, s);
+  if (SHOWN.size > SHOWN_MAX) {
+    const oldest = SHOWN.keys().next();
+    if (!oldest.done) SHOWN.delete(oldest.value);
+  }
+  return s;
+}
+
 // ── A stopped reply ──────────────────────────────────────────────────────────
 
 /**
@@ -121,30 +142,6 @@ export function stoppedOf(
   if (!c) return null;
   const o = typeof c === "object" ? (c as Record<string, unknown>) : {};
   return { ...replyStopOf(c), continuedRunId: typeof o.continuedRunId === "string" ? o.continuedRunId : null };
-}
-
-/**
- * `meta.stepLimit` of the reply of a run that reached its step limit, or stopped because it got stuck (`stuck`):
- * the run that continued it ("Continuar" goes away then). Null for any other reply.
- */
-export function stepLimitOf(
-  meta: Record<string, unknown> | undefined,
-): { continuedRunId: string | null; stuck: boolean } | null {
-  const c = meta?.stepLimit;
-  if (!c || typeof c !== "object") return null;
-  const { continuedRunId: id, stuck } = c as Record<string, unknown>;
-  return { continuedRunId: typeof id === "string" ? id : null, stuck: stuck === true };
-}
-
-/**
- * The reply's meta once it was continued (the `run.continued` event; also optimistic): `meta.canceled`,
- * `meta.stepLimit` on a reply at the step limit, or `meta.workEnd` on a long work's end.
- */
-export function withContinued(meta: Record<string, unknown> | undefined, newRunId: string): Record<string, unknown> {
-  const key = meta?.canceled ? "canceled" : meta?.stepLimit ? "stepLimit" : meta?.workEnd ? "workEnd" : "canceled";
-  const c = meta?.[key];
-  const base = c && typeof c === "object" ? (c as Record<string, unknown>) : {};
-  return { ...(meta ?? {}), [key]: { ...base, continuedRunId: newRunId } };
 }
 
 // ── A tool line's open view ──────────────────────────────────────────────────

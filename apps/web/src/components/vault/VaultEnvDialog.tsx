@@ -1,5 +1,6 @@
 import type { VaultAccess, VaultOverview, VaultScope } from "@agenteschat/client";
 import {
+  defaultAccess,
   ENV_MAX_BYTES,
   ENV_MAX_KEYS,
   type EnvFile,
@@ -13,6 +14,7 @@ import { modeKey } from "@agenteschat/client/lib/workspace-mode";
 import {
   Button,
   Checkbox,
+  codeAndBold,
   Dialog,
   DialogBody,
   DialogFooter,
@@ -28,7 +30,6 @@ import { useTranslation } from "react-i18next";
 import { useOrg } from "@/components/org-context";
 import { useToast } from "@/lib/toast";
 import { useVaultKeysImport } from "./data";
-import { defaultAccess } from "./lib";
 import { AccessBlock } from "./VaultAccess";
 import "./vault.css";
 
@@ -58,7 +59,7 @@ function EnvRow({
     <li className="vlt-env__row" data-state={row.state}>
       <span className="vlt-env__head">
         <code className="vlt-code vlt-env__name">{row.name}</code>
-        {row.problem && <span className="vlt-env__problem">{t(`vault.env.problem.${row.problem}`)}</span>}
+        {row.problem && <span className="vlt-env__problem">{codeAndBold(t(`vault.env.problem.${row.problem}`))}</span>}
         {row.state === "new" && <span className="vlt-env__state">{t("vault.env.new")}</span>}
         {row.state === "exists" && (
           <span className="vlt-env__choice">
@@ -171,7 +172,6 @@ export function VaultEnvDialog({
       title={t("vault.env.title")}
       description={file ? undefined : t("vault.env.text")}
       closeLabel={t("common.close")}
-      width={560}
     >
       <Locked when={importer.busy}>
         <DialogBody className="vlt-import">
@@ -266,8 +266,8 @@ export function VaultEnvDialog({
                     value={scope}
                     onValueChange={pickScope}
                     options={[
-                      { value: "personal", label: t("vault.scope.personal") },
                       { value: "team", label: t(modeKey(org, "vault.scope.team")) },
+                      { value: "personal", label: t("vault.scope.personal") },
                     ]}
                   />
                 </div>

@@ -1,614 +1,238 @@
-import { useAuthConfig, useIssues, useMe, useOverview } from "@agenteschat/client";
+import { useApi, useAuthConfig, useLinksShown } from "@agenteschat/client";
 import { showsAbout } from "@agenteschat/client/lib/about";
-import { isPersonal, modeKey } from "@agenteschat/client/lib/workspace-mode";
-import { isAppLocale, localeInfo, readyLocales } from "@agenteschat/i18n/locale";
+import { isAppLocale, localeInfo } from "@agenteschat/i18n/locale";
+import { useMutation } from "@tanstack/react-query";
 import Constants from "expo-constants";
-import { useHeaderHeight } from "expo-router/react-navigation";
-import { type ReactNode, useEffect, useState } from "react";
+import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Alert, Pressable, StyleSheet, View } from "react-native";
-import Animated, { Easing, FadeIn, FadeInUp } from "react-native-reanimated";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { Platform, StyleSheet, View } from "react-native";
 import { signOut } from "@/features/account";
-import { type SoundChoice, setSoundChoice, useSoundChoice } from "@/lib/sounds";
+import { useSoundChoice } from "@/lib/sounds";
 import { useOrg } from "@/providers/org";
-import { WorkspaceSky } from "@/sky/Sky";
 import {
+  confirmAction,
   GroupedFooter,
   GroupedHeader,
   GroupedList,
   GroupedRow,
-  Icon,
-  PersonAvatar,
-  PixelOrbit,
+  type IconName,
   SCREEN_X,
-  Text,
-  type ThemePreference,
-  useTheme,
-  WithPresence,
+  useToast,
 } from "@/ui";
-import { CoverBarBackdrop, useCoverScroll } from "@/ui/cover";
-import { router } from "@/ui/navigation";
-import { AgentFace } from "../shared/Face";
-import { useColors, useDirectory, useMeId } from "../shared/hooks";
-import { agentLook } from "../shared/logic";
-import { pickOne } from "../shared/PickerSheet";
-import { goBack, MentionCount, PushedHeader } from "../shared/parts";
-import { usePersonPhoto } from "../shared/photo";
-import { useTasksUnreadMarks, useUnreadThreads } from "../shared/queries";
-import { useMyPerson, usePresenceOf } from "../status/hooks";
-import { personLine } from "../status/logic";
-import { openStatus } from "../status/StatusScreen";
-import { AppIconPicture, useAppIconName } from "./AppIconPage";
-import { useAppIcon } from "./app-icon";
-import { openIssuesWithMe, workspacesBeyond } from "./logic";
-import { useLanguageChoice, usePushSwitch, useSoundLabel, useStartLabel } from "./PreferencePages";
-import { useChangePhoto } from "./parts";
-import { useWorkspacesAcross, WorkspaceMark } from "./WorkspacesPages";
+import { useWide } from "@/ui/TwoPane";
+import { openPage } from "../ai/parts";
+import { useHelp } from "../menu/help";
+import { Gap } from "../settings/parts";
+import { FocusLive, goBack } from "../shared/parts";
+import { SkyPage } from "../shared/SkyPage";
+import { PageSplitScreen, type SplitPages, useLitPage, useOpenPage } from "../shared/SplitPanes";
+import { StatusScreen } from "../status/StatusScreen";
+import { AboutPage } from "./AboutPage";
+import { AccountPage } from "./AccountPage";
+import { AppearancePage } from "./AppearanceScreen";
+import { SKY, TAKES } from "./head";
+import { offersReferrals } from "./logic";
+import { MeHead, MeHeadSmall, useMySky } from "./MeHead";
+import {
+  LanguagePage,
+  NotificationsPage,
+  StartPage,
+  usePushSwitch,
+  useSoundLabel,
+  useStartLabel,
+} from "./PreferencePages";
+import { SoundsPage } from "./SoundsPage";
+import { LinkedAccountsPage } from "./SurfaceLink";
+import { ME_FALLBACK, type MePageHref, meSplit } from "./split";
+import { ThemeCards } from "./ThemeCards";
+import { WideRows } from "./WideRows";
 
-/** The rows of Você's Work group. */
-type WorkRow = "issues" | "proposals" | "routines" | "wiki" | "drive" | "dashboards" | "memory" | "threads" | "team";
-/** A team's workspace: Threads is a tab and Team a row of Agents. */
-const TEAM_WORK: WorkRow[] = ["issues", "proposals", "routines", "wiki", "drive", "dashboards", "memory"];
 /**
- * A personal workspace (ADR 0159): what its sidebar keeps in sight first, then the rest of its More; Threads (no tab
- * there) and Team (no row in Agents) live here, Team last.
+ * Your own pages as their routes draw them (`app/(app)/(main)/me/*`), so each can stand beside this one on a large
+ * screen (ADR 0212; `ME_PAGES` names them).
  */
-const PERSONAL_WORK: WorkRow[] = [
-  "routines",
-  "drive",
-  "issues",
-  "threads",
-  "proposals",
-  "wiki",
-  "dashboards",
-  "memory",
-  "team",
-];
-
-/** Opens a screen over this page with the platform's push (back comes here). */
-const open = (href: string) => router.push(href as never);
-
-/** The agents of yours Você lists before "Ver todos". */
-const AGENTS_SHOWN = 3;
-/** Your photo on the cover, unframed (framed faces stop at 52). */
-const PHOTO = 96;
-/** The photo badge on its top corner and its glyph; its center sits on the photo's ring at 45°. */
-const PHOTO_BADGE = 30;
-const PHOTO_BADGE_ICON = 14;
-const PHOTO_BADGE_AT = ((PHOTO + 6) / 2) * (1 - Math.SQRT1_2) - PHOTO_BADGE / 2;
-/** How far the photo hangs below the sky. */
-const PHOTO_OVERLAP = 48;
-/** Your agents on the sky's horizon beside your photo: two on each side, unframed (the 24 size). */
-const HORIZON = 4;
-const HORIZON_FACE = 24;
-const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
-/** They rise onto the horizon once a session (the first Você opened), then simply stand there. */
-let horizonArrived = false;
+const ME_PAGE_VIEWS = {
+  "/me/status": () => <StatusScreen />,
+  "/me/notifications": () => <NotificationsPage />,
+  "/me/linked-accounts": () => <LinkedAccountsPage />,
+  "/me/start": () => <StartPage />,
+  "/me/appearance": () => <AppearancePage />,
+  "/me/sounds": () => <SoundsPage />,
+  "/me/language": () => <LanguagePage />,
+  "/me/about": () => <AboutPage />,
+  "/me/account": () => <AccountPage />,
+} satisfies SplitPages & Record<MePageHref, () => ReactNode>;
 
 /**
- * Você, pushed from your avatar, as the phone's own settings: the bar reads "Você" with Editar on the right; the
- * workspace's sky as a band with your photo hanging from it (a tap changes it), your name, your @ and workspace; then
- * grouped lists on the grouped gray, one value per row. Status first (ADR 0084). The workspace as one row: where you
- * are, how many more and the unread elsewhere, opening the list by server (ADR 0154), with the workspace's settings
- * under it. Your agents, alive (a working one says what it does), "Ver todos" to the Agentes tab. Your work (Tarefas,
- * Propostas, Rotinas, Wiki, Drive, Painéis, Memória): what belongs to the workspace lives in Configurações, once. The
- * preferences; Sons and Aparência change in their row through the system's choice on iOS (a screen on Android, whose
- * dialog holds three buttons at most). Sair alone in red; the version is in Sobre. A settings page is opened many
- * times a day, so nothing here animates beyond the rows' press highlight and the platform's push. A personal workspace
- * (ADR 0159) is yours: no workspace name after your @, your face as its mark, and its work led by what its sidebar
- * keeps in sight (Routines, Drive), with Threads (no tab there) and Team (no row in Agents) in it.
+ * Você, pushed from your photo: you, large in your own sky with your status beside you (`MeHead`), then what is yours:
+ * the app's look, picked by its picture, what you like of it, your account and who helps. What is the workspace's, and
+ * the places, are in the menu under the tabs; a large screen (ADR 0212), which has none, lists them here (`WideRows`) and
+ * keeps this page on the left with the page a row opens on the right, its row lit (`PageSplitScreen`).
  */
 export function MeScreen() {
-  const { t, i18n } = useTranslation();
-  const me = useMe();
-  const meId = useMeId();
-  const org = useOrg();
-  const personal = isPersonal(org.org);
-  const { groups, elsewhere } = useWorkspacesAcross();
-  const theme = useTheme();
-  const appIcon = useAppIcon();
-  const appIconName = useAppIconName(appIcon.icon ?? "night");
-  const dir = useDirectory();
-  const c = useColors();
-  const insets = useSafeAreaInsets();
-  const headerHeight = useHeaderHeight();
-  // The bar is clear over the sky and becomes its own once the page scrolls under it (as an agent's page).
-  const { y, onScroll } = useCoverScroll();
-  const issues = useIssues(org.orgId);
-  const proposals = useOverview(org.orgId).data?.proposalsWaitingForMe ?? 0;
-  const push = usePushSwitch().on;
-  const about = showsAbout(useAuthConfig().data);
-  const mine = meId ? dir.memberById.get(meId) : undefined;
-  // How you appear (to yourself: hidden stays hidden), on your photo's corner (ADR 0084).
-  const myPresence = useMyPerson()?.presence;
-  const name = me.data?.user.name ?? "";
-  const photo = usePersonPhoto(mine?.avatarUrl ?? mine?.image ?? me.data?.user.image);
-  const { changePhoto, uploading } = useChangePhoto();
-  const sounds = useSoundChoice();
-  const language = useLanguageChoice();
-  const styleLabel = useSoundLabel();
-  const startLabel = useStartLabel();
-  const withMe = openIssuesWithMe(issues.data, meId);
-  // Mentions of me not read in a task's conversation: the red badge before the value, as on Conversas.
-  const tasksUnread = useTasksUnreadMarks();
-  // Threads with something new, the badge their tab has in a team's workspace.
-  const unreadThreads = useUnreadThreads();
-  const version = Constants.expoConfig?.version ?? "";
-  const myAgents = dir.agents.filter((a) => a.ownerUserId === meId);
-  const handle = mine?.handle ? `@${mine.handle}` : null;
-  // A personal workspace's name ("Personal") says nothing after your @.
-  const headline = [handle, personal ? null : org.org?.name].filter(Boolean).join(" · ");
-  const role = org.org ? t(modeKey(org.org, `mobile.me.role.${org.org.role}`)) : "";
-  const beyond = workspacesBeyond(groups, org.orgId);
-  const workspaceSub =
-    beyond.others === 0
-      ? role
-      : beyond.servers === 0
-        ? t("mobile.me.workspaceMore", { count: beyond.others })
-        : beyond.servers === 1
-          ? t("mobile.me.workspaceMoreElsewhere", { count: beyond.others })
-          : t("mobile.me.workspaceMoreServers", { count: beyond.others });
-  // Your work's rows, in the order of the workspace's mode (`TEAM_WORK`, `PERSONAL_WORK`).
-  const work: Record<WorkRow, ReactNode> = {
-    issues: (
-      <GroupedRow
-        key="issues"
-        icon="checkc"
-        label={t("mobile.me.issues")}
-        {...(withMe > 0 ? { value: t("mobile.me.issuesWithMe", { count: withMe }) } : {})}
-        {...(tasksUnread.mentions > 0 ? { valueLeading: <MentionCount count={tasksUnread.mentions} /> } : {})}
-        chevron
-        onPress={() => open("/issues")}
-      />
-    ),
-    proposals: (
-      <GroupedRow
-        key="proposals"
-        icon="flag"
-        label={t("shell.proposals")}
-        {...(proposals > 0 ? { value: t("mobile.me.proposalsWaiting", { count: proposals }) } : {})}
-        chevron
-        onPress={() => open("/proposals")}
-      />
-    ),
-    routines: (
-      <GroupedRow key="routines" icon="clock" label={t("routines.title")} chevron onPress={() => open("/routines")} />
-    ),
-    wiki: <GroupedRow key="wiki" icon="file" label={t("wiki.title")} chevron onPress={() => open("/wiki")} />,
-    drive: <GroupedRow key="drive" icon="doc" label={t("mobile.me.drive")} chevron onPress={() => open("/drive")} />,
-    dashboards: (
-      <GroupedRow
-        key="dashboards"
-        icon="chart"
-        label={t("mobile.me.dashboards")}
-        chevron
-        onPress={() => open("/dashboards")}
-      />
-    ),
-    memory: (
-      <GroupedRow key="memory" icon="brain" label={t("mobile.memory.title")} chevron onPress={() => open("/memory")} />
-    ),
-    // The tab's list, pushed: a tab left out of the bar can't be opened.
-    threads: (
-      <GroupedRow
-        key="threads"
-        icon="reply"
-        label={t("mobile.threads.title")}
-        {...(unreadThreads > 0 ? { value: String(unreadThreads) } : {})}
-        chevron
-        onPress={() => open("/conversations/threads")}
-      />
-    ),
-    team: <GroupedRow key="team" icon="members" label={t("team.title")} chevron onPress={() => open("/team")} />,
-  };
-  const soundValue = sounds === "off" ? t("mobile.me.soundsOff") : styleLabel(sounds);
-  const themeValue = t(`mobile.theme.${theme.preference}`);
-
-  // Sons, Aparência and Idioma change in their row through the app's picker (the one in use checked, the languages
-  // searchable), never a screen of their own for one pick.
-  const pickSound = () => {
-    const choices: SoundChoice[] = ["tactile", "sky", "pixel", "off"];
-    void pickOne({
-      title: t("mobile.me.sounds"),
-      value: sounds,
-      options: choices.map((choice) => ({
-        key: choice,
-        label: choice === "off" ? t("mobile.me.soundsOff") : styleLabel(choice),
-      })),
-    }).then((key) => {
-      if (key) setSoundChoice(key as SoundChoice);
-    });
-  };
-  const pickTheme = () => {
-    const choices: ThemePreference[] = ["system", "light", "dark"];
-    void pickOne({
-      title: t("mobile.me.appearance"),
-      value: theme.preference,
-      options: choices.map((choice) => ({ key: choice, label: t(`mobile.theme.${choice}`) })),
-    }).then((key) => {
-      if (key) theme.setPreference(key as ThemePreference);
-    });
-  };
-  const pickLanguage = () =>
-    void pickOne({
-      title: t("mobile.me.language"),
-      value: language.choice,
-      options: readyLocales().map((l) => ({ key: l.code, label: l.native })),
-      search: true,
-    }).then((key) => {
-      if (key) language.pick(key as Parameters<typeof language.pick>[0]);
-    });
-  const confirmSignOut = () =>
-    Alert.alert(t("mobile.me.signOutConfirm"), t("mobile.me.signOutConfirmText"), [
-      { text: t("mobile.common.cancel"), style: "cancel" },
-      {
-        text: t("mobile.me.signOut"),
-        style: "destructive",
-        onPress: () => {
-          goBack();
-          void signOut();
-        },
-      },
-    ]);
-
   return (
-    <View style={[styles.fill, { backgroundColor: c.grouped }]}>
-      <PushedHeader
-        title={t("mobile.me.title")}
-        plate
-        solid={false}
-        grouped
-        action={{ label: t("mobile.me.edit"), onPress: () => open("/me/account") }}
+    <FocusLive>
+      <PageSplitScreen
+        store={meSplit}
+        pages={ME_PAGE_VIEWS}
+        fallback={ME_FALLBACK}
+        list={<MePage />}
+        testID="me-split"
       />
-      <Animated.ScrollView
-        style={styles.fill}
-        onScroll={onScroll}
-        scrollEventThrottle={16}
-        contentInsetAdjustmentBehavior="never"
-        showsVerticalScrollIndicator={false}
-        contentContainerStyle={{ paddingBottom: insets.bottom + 24 }}
-      >
-        {/* The workspace's sky as a band under the clear bar; your photo hangs from its bottom edge. */}
-        <View style={[styles.band, { height: insets.top + 62 + PHOTO_OVERLAP }]}>
-          <WorkspaceSky fade={0.4} style={StyleSheet.absoluteFill} />
-          <HorizonTeam ids={myAgents.slice(0, HORIZON).map((a) => a.id)} />
-        </View>
-        <View style={styles.cover}>
-          <Pressable
-            onPress={changePhoto}
-            disabled={uploading}
-            accessibilityRole="button"
-            accessibilityLabel={t("mobile.me.account.changePhoto")}
-            style={({ pressed }) => (pressed || uploading ? styles.pressed : null)}
-          >
-            <WithPresence size={PHOTO + 6} presence={myPresence} ring={c.grouped}>
-              <View style={[styles.ring, { borderColor: c.grouped }]}>
-                <PersonAvatar name={name || "?"} size={PHOTO} photo={photo} />
-              </View>
-            </WithPresence>
-            {/* A touch screen has no hover: the photo badge says the face changes it (presence keeps its corner). */}
-            <View
-              style={[styles.photoBadge, { backgroundColor: c.action, borderColor: c.grouped }]}
-              pointerEvents="none"
-            >
-              <Icon name="image" size={PHOTO_BADGE_ICON} color={c.onAction} />
-            </View>
-          </Pressable>
-          <Text variant="display2" style={styles.center}>
-            {name}
-          </Text>
-          {headline ? (
-            <Text variant="subhead" tone="muted" style={styles.center}>
-              {headline}
-            </Text>
-          ) : null}
-        </View>
-
-        <View style={styles.groups}>
-          <GroupedHeader>{t("mobile.me.status")}</GroupedHeader>
-          <GroupedList>
-            <StatusRow />
-          </GroupedList>
-
-          <GroupedHeader>{t("mobile.me.workspace")}</GroupedHeader>
-          <GroupedList>
-            {org.org ? (
-              <GroupedRow
-                key="workspace"
-                leading={<WorkspaceMark org={org.org} size={36} />}
-                label={org.org.name}
-                sub={workspaceSub}
-                // What's unread in the other workspaces (ADR 0154).
-                {...(elsewhere > 0 ? { value: String(elsewhere) } : {})}
-                chevron
-                onPress={() => open("/me/workspaces")}
-              />
-            ) : null}
-            <GroupedRow
-              key="settings"
-              icon="home"
-              label={t("settings.title")}
-              chevron
-              onPress={() => open("/settings")}
-            />
-          </GroupedList>
-
-          {myAgents.length > 0 ? (
-            <>
-              <GroupedHeader>{`${t("mobile.me.yourAgents")} · ${myAgents.length}`}</GroupedHeader>
-              <GroupedList>
-                {myAgents.slice(0, AGENTS_SHOWN).map((a) => (
-                  <AgentRow key={a.id} agentId={a.id} name={a.name} role={a.role} />
-                ))}
-                {myAgents.length > AGENTS_SHOWN ? (
-                  <GroupedRow
-                    key="all"
-                    icon="list"
-                    label={t("mobile.me.allAgents")}
-                    chevron
-                    onPress={() => router.navigate("/agents" as never)}
-                  />
-                ) : null}
-              </GroupedList>
-            </>
-          ) : null}
-
-          <GroupedHeader>{t("mobile.me.work")}</GroupedHeader>
-          <GroupedList>{(personal ? PERSONAL_WORK : TEAM_WORK).map((key) => work[key])}</GroupedList>
-
-          <GroupedHeader>{t("mobile.me.preferences")}</GroupedHeader>
-          <GroupedList>
-            <GroupedRow
-              key="notifications"
-              icon="bell"
-              label={t("mobile.me.notifications")}
-              {...(push === null ? {} : { value: push ? t("mobile.me.on") : t("mobile.me.off") })}
-              chevron
-              onPress={() => open("/me/notifications")}
-            />
-            {/* Who approves for me, and whom I approve for (ADR 0139); a personal workspace lists it in Settings ›
-                Advanced instead (ADR 0159 §3). */}
-            {personal ? null : (
-              <GroupedRow
-                key="approvals"
-                icon="shield"
-                label={t("settings.section.approvals")}
-                chevron
-                onPress={() => open("/me/approvals")}
-              />
-            )}
-            {/* A server from before the choice sends none and can't keep one (`PUT …/me/start` answers 404). */}
-            {org.org?.start !== undefined ? (
-              <GroupedRow
-                key="start"
-                icon="home"
-                label={t("mobile.me.start")}
-                value={startLabel}
-                chevron
-                onPress={() => open("/me/start")}
-              />
-            ) : null}
-            {/* Likewise: a server from before the choice sends no `showActivity`. */}
-            {org.org?.showActivity !== undefined ? (
-              <GroupedRow
-                key="activity"
-                icon="eye"
-                label={t("mobile.me.activity")}
-                value={org.org.showActivity ? t("mobile.me.on") : t("mobile.me.off")}
-                chevron
-                onPress={() => open("/me/activity")}
-              />
-            ) : null}
-            {/* Likewise: a server from before the choice sends no `chatPrefs`. */}
-            {org.org?.chatPrefs !== undefined ? (
-              <GroupedRow
-                key="chat"
-                icon="text"
-                label={t("settings.account.chat.title")}
-                chevron
-                onPress={() => open("/me/chat-look")}
-              />
-            ) : null}
-            {/* Likewise: a server from before the choice sends no `agentStyle` (ADR 0147). */}
-            {org.org?.agentStyle !== undefined ? (
-              <GroupedRow
-                key="agentStyle"
-                icon="agent"
-                label={t("mobile.me.agentStyle")}
-                value={
-                  org.org.agentStyle === "technical"
-                    ? t("settings.account.agentStyleTechnical")
-                    : t("settings.account.agentStyleSimple")
-                }
-                chevron
-                onPress={() => open("/me/agent-style")}
-              />
-            ) : null}
-            <GroupedRow
-              key="sounds"
-              icon="sound"
-              label={t("mobile.me.sounds")}
-              value={soundValue}
-              menu
-              onPress={pickSound}
-            />
-            <GroupedRow
-              key="appearance"
-              icon={theme.scheme === "dark" ? "moon" : "sun"}
-              label={t("mobile.me.appearance")}
-              value={themeValue}
-              menu
-              onPress={pickTheme}
-            />
-            {/* The app icon (ADR 0179): only where this build carries the others. */}
-            {appIcon.supported && appIcon.icon ? (
-              <GroupedRow
-                key="appIcon"
-                leading={<AppIconPicture icon={appIcon.icon} />}
-                label={t("appIcon.title")}
-                value={appIconName}
-                chevron
-                onPress={() => open("/me/app-icon")}
-              />
-            ) : null}
-            <GroupedRow
-              key="language"
-              icon="globe"
-              label={t("mobile.me.language")}
-              value={isAppLocale(i18n.language) ? localeInfo(i18n.language).native : i18n.language}
-              menu
-              onPress={pickLanguage}
-            />
-            {about ? (
-              <GroupedRow
-                key="about"
-                icon="info"
-                label={t("settings.section.about")}
-                chevron
-                onPress={() => open("/me/about")}
-              />
-            ) : null}
-          </GroupedList>
-
-          <View style={styles.gapBig} />
-          <GroupedList>
-            <GroupedRow key="signOut" label={t("mobile.me.signOut")} danger onPress={confirmSignOut} />
-          </GroupedList>
-          {/* Sobre says the version; without it (a server that hides it), the version stays here. */}
-          {!about && version ? <GroupedFooter>{t("mobile.me.version", { version })}</GroupedFooter> : null}
-        </View>
-      </Animated.ScrollView>
-      <CoverBarBackdrop y={y} from={0} to={12} height={headerHeight} />
-    </View>
+    </FocusLive>
   );
 }
 
-/** Your status as a row (ADR 0084): "Definir status" or how you appear, with when it clears; a tap pushes Status. */
-function StatusRow() {
-  const { t, i18n } = useTranslation();
-  const me = useMyPerson();
-  const presence = me?.presence ?? "offline";
-  const status = me?.status ?? null;
-  const label = status
-    ? personLine(t, i18n.language || "en", status)
-    : presence === "online"
-      ? t("presence.setStatus")
-      : t(`presence.${presence}`);
-  return <GroupedRow icon="smile" label={label} chevron onPress={openStatus} />;
-}
-
-/**
- * Your agents standing on the sky's horizon, either side of your photo, alive (blinking, looking around, the one at
- * work running): the page is yours and so are they. The first time Você opens in a session they rise onto it in one
- * wave (the nearest first), a rare moment; after that they are just there. Reduced motion: a fade, no rise.
- */
-function HorizonTeam({ ids }: { ids: string[] }) {
-  const { reducedMotion } = useTheme();
-  const presence = usePresenceOf();
-  const [rise] = useState(() => !horizonArrived);
-  useEffect(() => {
-    horizonArrived = true;
-  }, []);
-  if (ids.length === 0) return null;
-  // Alternate sides from the photo outward: 0 and 1 nearest, 2 and 3 beyond them.
-  const left = ids.filter((_, i) => i % 2 === 0).reverse();
-  const right = ids.filter((_, i) => i % 2 === 1);
-  const enter = (i: number) =>
-    !rise
-      ? undefined
-      : reducedMotion
-        ? FadeIn.duration(200)
-        : FadeInUp.duration(420)
-            .delay(160 + i * 60)
-            .easing(EASE_OUT)
-            .withInitialValues({ opacity: 0, transform: [{ translateY: 10 }] });
-  const face = (id: string) => (
-    <Animated.View key={id} entering={enter(ids.indexOf(id))}>
-      <AgentFace
-        agentId={id}
-        size={HORIZON_FACE}
-        framed={false}
-        mode={presence.agent(id)?.presence === "working" ? "run" : "idle"}
-      />
-    </Animated.View>
-  );
+function MePage() {
+  const { t } = useTranslation();
+  const open = useOpenPage();
+  const look = useMySky();
+  const wide = useWide();
   return (
-    <View
-      style={styles.horizon}
-      pointerEvents="none"
-      accessibilityElementsHidden
-      importantForAccessibility="no-hide-descendants"
+    <SkyPage
+      look={look}
+      tall={SKY.tall}
+      melt={SKY.melt}
+      head={(at) => <MeHead at={at} />}
+      small={<MeHeadSmall />}
+      takes={TAKES}
+      actions={[{ icon: "pen", sf: "pencil", label: t("mobile.me.edit"), onPress: () => open("/me/account") }]}
     >
-      <View style={[styles.side, styles.sideLeft]}>{left.map(face)}</View>
-      <View style={styles.photoGap} />
-      <View style={styles.side}>{right.map(face)}</View>
-    </View>
+      <View style={styles.groups}>
+        {wide ? <WideRows /> : null}
+        <GroupedHeader>{t("shell.theme")}</GroupedHeader>
+        <ThemeCards />
+        <Gap />
+        <Preferences />
+        <Gap />
+        <Yours />
+        <Gap />
+        <Rest />
+      </View>
+    </SkyPage>
   );
 }
 
-/** One of your agents: its face in its sky at 36, its name, what it does now (its orbit turning) or its role. */
-function AgentRow({ agentId, name, role }: { agentId: string; name: string; role: string | null | undefined }) {
-  const dir = useDirectory();
-  const shown = usePresenceOf().agent(agentId);
-  const working = shown?.presence === "working" && shown.line ? shown.line.text : null;
-  const look = agentLook(dir.agentById.get(agentId));
-  return (
+/** A row that opens one of your pages, lit while that page stands beside this one. */
+function usePageRow() {
+  const open = useOpenPage();
+  const lit = useLitPage();
+  return (href: string, icon: IconName, label: string, value?: string | undefined) => (
     <GroupedRow
-      leading={<AgentFace agentId={agentId} size={36} />}
-      label={name}
-      {...(working ? { below: <WorkingLine color={look.color} text={working} /> } : role ? { sub: role } : {})}
+      key={href}
+      icon={icon}
+      label={label}
+      {...(value ? { value } : {})}
+      {...lit(href)}
       chevron
-      onPress={() => open(`/agent/${agentId}`)}
+      onPress={() => open(href)}
     />
   );
 }
 
-/** What a working agent does, in words with its orbit, never a label. */
-function WorkingLine({ color, text }: { color: Parameters<typeof PixelOrbit>[0]["color"]; text: string }) {
+/** How the app looks, tells you things and opens, each with what it is now. */
+function Preferences() {
+  const { t, i18n } = useTranslation();
+  const { org } = useOrg();
+  const row = usePageRow();
+  const push = usePushSwitch().on;
+  const sounds = useSoundChoice();
+  const soundLabel = useSoundLabel();
+  const startLabel = useStartLabel();
   return (
-    <View style={styles.working}>
-      <PixelOrbit color={color} size={11} />
-      <Text variant="footnote" tone="ink2" numberOfLines={1} style={styles.shrink}>
-        {text}
-      </Text>
-    </View>
+    <GroupedList>
+      {row("/me/appearance", "palette", t("mobile.me.appearance"))}
+      {row(
+        "/me/notifications",
+        "bell",
+        t("mobile.me.notifications"),
+        push === null ? undefined : push ? t("mobile.me.on") : t("mobile.me.off"),
+      )}
+      {row(
+        "/me/sounds",
+        "sound",
+        t("mobile.me.sounds"),
+        sounds === "off" ? t("mobile.me.soundsOff") : soundLabel(sounds),
+      )}
+      {org ? row("/me/start", "home", t("mobile.me.start"), startLabel) : null}
+      {row(
+        "/me/language",
+        "globe",
+        t("mobile.me.language"),
+        isAppLocale(i18n.language) ? localeInfo(i18n.language).native : i18n.language,
+      )}
+    </GroupedList>
   );
 }
 
-const styles = StyleSheet.create({
-  fill: { flex: 1 },
-  band: { overflow: "hidden" },
-  // The team stands on the band's bottom edge (the horizon), the photo's width (and its ring) kept clear between them.
-  horizon: {
-    position: "absolute",
-    left: 16,
-    right: 16,
-    bottom: 0,
-    flexDirection: "row",
-    alignItems: "flex-end",
-  },
-  side: { flex: 1, flexDirection: "row", gap: 16 },
-  sideLeft: { justifyContent: "flex-end" },
-  photoGap: { width: PHOTO + 6 + 40 },
-  cover: { alignItems: "center", gap: 6, marginTop: -PHOTO_OVERLAP, paddingHorizontal: 16 },
-  // A ring in the page's color lifts the photo off the sky.
-  ring: { borderRadius: 999, borderWidth: 3 },
-  pressed: { opacity: 0.6 },
-  photoBadge: {
-    position: "absolute",
-    top: PHOTO_BADGE_AT,
-    right: PHOTO_BADGE_AT,
-    width: PHOTO_BADGE,
-    height: PHOTO_BADGE,
-    borderRadius: PHOTO_BADGE / 2,
-    borderWidth: 3,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  center: { textAlign: "center" },
-  groups: { paddingHorizontal: SCREEN_X, paddingTop: 4 },
-  gapBig: { height: 24 },
-  working: { flexDirection: "row", alignItems: "center", gap: 4 },
-  shrink: { flexShrink: 1, minWidth: 0 },
-});
+/** What is yours: the account, what is linked to it and your AIs. */
+function Yours() {
+  const { t } = useTranslation();
+  const row = usePageRow();
+  return (
+    <GroupedList>
+      {row("/me/account", "person", t("mobile.me.account.title"))}
+      {/* The outside apps linked to the account and the Google account of their meetings, for who has either. */}
+      {useLinksShown() ? row("/me/linked-accounts", "link", t("settings.section.links")) : null}
+      {row("/ai-accounts", "chart", t("settings.section.usage"))}
+    </GroupedList>
+  );
+}
+
+/** Who helps, what else there is to know, the way out and which version this is. */
+function Rest() {
+  const { t } = useTranslation();
+  const row = usePageRow();
+  const help = useHelp();
+  const server = useAuthConfig().data;
+  const api = useApi();
+  const toast = useToast();
+  // Minted on the tap and opened at once: the link lasts minutes and opens once (ADR 0192).
+  const referrals = useMutation({
+    mutationFn: () => api.account.referralsLink(),
+    onSuccess: ({ url }) => openPage(url),
+    onError: () => toast({ title: t("referrals.failed"), tone: "danger" }),
+    meta: { silent: true },
+  });
+  const leave = () =>
+    confirmAction({
+      title: t("mobile.me.signOutConfirm"),
+      text: t("mobile.me.signOutConfirmText"),
+      action: t("mobile.me.signOut"),
+      onConfirm: () => {
+        goBack();
+        void signOut();
+      },
+    });
+  return (
+    <>
+      <GroupedList>
+        <GroupedRow icon="help" label={t("mobile.me.help")} menu onPress={help} />
+        {offersReferrals(server) ? (
+          <GroupedRow
+            icon="wallet"
+            label={t("referrals.open")}
+            chevron
+            disabled={referrals.isPending}
+            onPress={() => referrals.mutate()}
+          />
+        ) : null}
+        {showsAbout(server) ? row("/me/about", "info", t("settings.section.about")) : null}
+      </GroupedList>
+      <Gap />
+      <GroupedList>
+        <GroupedRow label={t("mobile.me.signOut")} danger onPress={leave} />
+      </GroupedList>
+      {VERSION ? <GroupedFooter>{t("mobile.me.version", { version: VERSION })}</GroupedFooter> : null}
+    </>
+  );
+}
+
+/** The app's version and its build ("0.1.0 (104)"): what someone reporting a problem reads out. */
+const VERSION = (() => {
+  const { expoConfig } = Constants;
+  const build = Platform.OS === "ios" ? expoConfig?.ios?.buildNumber : expoConfig?.android?.versionCode;
+  return [expoConfig?.version, build ? `(${build})` : null].filter(Boolean).join(" ");
+})();
+
+const styles = StyleSheet.create({ groups: { paddingHorizontal: SCREEN_X } });

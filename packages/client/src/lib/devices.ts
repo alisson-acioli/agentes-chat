@@ -2,19 +2,33 @@ import type { TFunction } from "i18next";
 import { useEffect, useState } from "react";
 import type {
   AppNotification,
+  AuthConfig,
+  BrowserPairing,
   ComputerDevice,
+  ComputerMaintenance,
   ConnectLinkState,
   DeviceAudience,
   DeviceStatus,
+  DevicesList,
+  MachineOfflineCause,
   MachineTool,
+  OrgSummary,
+  PermissionNeed,
+  PersonalBrowser,
   PhoneDevice,
   WifiPairing,
 } from "../api/types";
 import { DESKTOP_CLOSE, type DesktopMode, type DesktopRetry } from "../desktop";
 import { type SocketBase, socketUrl } from "../realtime/connection";
-import { clockAt, firstName } from "./format";
-import { computerKind } from "./machines";
+import { selfHosted } from "./about";
+import { computerNameOf } from "./computer";
+import { maintenanceLine, maintenanceShort, maintenanceWhen } from "./computer-maintenance";
+import { clockAt, firstName, joinNames } from "./format";
+import { type ComputerShape, computerKind, computerShape, osName, type Platform } from "./machines";
 import { norm as fold } from "./tool-review";
+import { isPersonal } from "./workspace-mode";
+
+export { WIFI_IPHONES_POLL_MS, wifiPairLive, xcodeFixLive } from "./device-polls";
 
 /**
  * Bring your own devices: the words, pictures and order the web and phone apps give the devices list
@@ -35,11 +49,13 @@ export const statusLook = (s: DeviceStatus): StatusLook =>
     ? "inuse"
     : s.kind === "needs_you"
       ? "needs"
-      : s.kind === "busy" || s.kind === "preparing" || s.kind === "paused" || s.kind === "offline"
-        ? s.kind
-        : s.kind === "unsupported"
-          ? "unsupported"
-          : "ready";
+      : s.kind === "moving"
+        ? "preparing"
+        : s.kind === "busy" || s.kind === "preparing" || s.kind === "paused" || s.kind === "offline"
+          ? s.kind
+          : s.kind === "unsupported"
+            ? "unsupported"
+            : "ready";
 
 /** The pill's words: the state only ("In use by Lia", "Busy 1/1"); the rest goes beside it (`statusDetail`). */
 export function statusPill(t: TFunction, s: DeviceStatus): string {
@@ -50,13 +66,17 @@ export function statusPill(t: TFunction, s: DeviceStatus): string {
       return name ? t("devices.status.inUseBy", { name }) : t("devices.status.inUse");
     }
     case "busy":
-      return t("devices.status.busy", { running: s.running, max: s.max });
+      return s.max === null
+        ? t("devices.status.busyRunning", { running: s.running })
+        : t("devices.status.busy", { running: s.running, max: s.max });
     case "needs_you":
       return t("devices.status.needs");
     case "preparing":
       return t("devices.status.preparing");
     case "paused":
       return t("devices.status.paused");
+    case "moving":
+      return maintenanceShort(t, s.maintenance);
     case "offline":
       return t("devices.status.offline");
     case "unsupported":
@@ -76,6 +96,16 @@ export const isIphoneWifiReason = (reason: string | null | undefined): reason is
 export const iphoneOverWifi = (p: { platform: string; transport: string | null }) =>
   p.platform === "ios" && p.transport === "wifi";
 
+/**
+ * Ligar or Desligar on a simulator or an emulator, for who may use or change it: start one that is offline while its
+ * computer is online, shut down one that runs and nobody holds. Null for a real phone, or nothing to do.
+ */
+export function powerChoice(p: Pick<PhoneDevice, "phoneKind" | "status" | "mayUse" | "mayManage">) {
+  if (p.phoneKind === "device" || !(p.mayUse || p.mayManage)) return null;
+  if (p.status.kind === "offline") return p.status.withHost ? null : "start";
+  return p.status.kind === "in_use" ? null : "stop";
+}
+
 /** A reason code the apps word (`devices.reason.<code>`); a code they don't know reads as a generic line. */
 const REASONS = new Set([
   "locked",
@@ -85,6 +115,7 @@ const REASONS = new Set([
   "ui_automation_off",
   "xcode_missing",
   "xcode_too_old",
+  "ios_behind_xcode",
   "device_support",
   "helper_missing",
   "helper_expired",
@@ -97,6 +128,7 @@ const REASONS = new Set([
   "no_driver",
   "os_too_old",
   "adb_offline",
+  "work_failed",
   ...IPHONE_WIFI_REASONS,
 ]);
 /** A reason's key. A phone with no driver reads by the host's system: Windows wants its maker's driver, Linux udev rules. */
@@ -119,7 +151,16 @@ export const fixText = (t: TFunction, reason: string, os?: string | null) =>
  * `hostOs`: the host's system, which a phone with no driver reads by. `ios`: an iPhone's iOS version, which its
  * "too old" line names.
  */
-type StatusOptions = { host?: string | null; hostOs?: string | null; now?: Date; ios?: string | null };
+type StatusOptions = {
+  host?: string | null;
+  hostOs?: string | null;
+  now?: Date;
+  ios?: string | null;
+  /** The computer's `maintenance`: while it works (a move's copy), the line says it may be slower. */
+  maintenance?: ComputerMaintenance | null;
+  /** Installed from the Terminal, not run by the app (`terminalInstall`): a stopped one is started again there. */
+  cli?: boolean;
+};
 
 /** An iPhone's iOS version, for `StatusOptions.ios`. */
 export const iosOf = (d: ComputerDevice | PhoneDevice) =>
@@ -152,17 +193,25 @@ export function statusDetail(
       return s.until ? t("devices.detail.until", { time: clockAt(locale, s.until, now) }) : null;
     case "offline":
       if (s.withHost && options.host) return t("devices.detail.withHost", { host: options.host });
+      if (s.elsewhere) return t("devices.detail.offlineElsewhere");
+      if (s.cause && s.lastSeenAt) return offlineCauseText(t, s.cause, clockAt(locale, s.lastSeenAt, now), "detail");
       return s.lastSeenAt ? t("devices.detail.lastSeen", { time: clockAt(locale, s.lastSeenAt, now) }) : null;
     case "unsupported":
       return s.reason === "os_too_old" && options.ios != null
         ? t("devices.reason.iosTooOld", { version: tooOldVersion(t, options.ios) })
         : reasonText(t, s.reason);
+    case "moving":
+      return maintenanceWhen(t, s.maintenance, now);
+    // The row's column is narrow: the word alone, its line behind the row's ⓘ.
     default:
-      return null;
+      return options.maintenance && !options.maintenance.away ? maintenanceShort(t, options.maintenance) : null;
   }
 }
 
-/** The device page's status line, after the pill: the reason in words, never a bare code. */
+/**
+ * The device page's line under its chips: the reason in words, never a bare code. Null when the pill says it all (ready,
+ * busy with its count), so the page shows no line then.
+ */
 export function statusSentence(
   t: TFunction,
   locale: string,
@@ -173,15 +222,19 @@ export function statusSentence(
   switch (s.kind) {
     case "needs_you":
       return reasonText(t, s.reason, options.hostOs);
+    case "moving":
+      return maintenanceLine(t, s.maintenance, now);
     case "offline":
       if (s.withHost && options.host) return t("devices.line.offlineWithHost", { host: options.host });
+      if (s.elsewhere) return t("devices.line.offlineElsewhere");
+      if (s.cause && s.lastSeenAt)
+        return offlineCauseText(t, s.cause, clockAt(locale, s.lastSeenAt, now), "line", options.cli);
       return s.lastSeenAt
         ? t("devices.line.offlineSeen", { time: clockAt(locale, s.lastSeenAt, now) })
         : t("devices.line.offline");
     case "busy":
-      return t("devices.line.busy", { count: s.running, max: s.max });
     case "ready":
-      return t("devices.line.ready");
+      return options.maintenance && !options.maintenance.away ? maintenanceLine(t, options.maintenance, now) : null;
     default:
       return statusDetail(t, locale, s, options);
   }
@@ -189,10 +242,10 @@ export function statusSentence(
 
 // ── Portraits and words ─────────────────────────────────────────────────────
 
-export type DevicePortraitKind = "mac" | "windows" | "linux" | "android" | "iphone";
+export type DevicePortraitKind = ComputerShape | "android" | "iphone";
 export type DevicePortraitState = "online" | "paused" | "offline";
 
-/** The pixel portrait: the computer's own system, a phone by platform; dark offline, dimmed paused or needing you. */
+/** The pixel portrait: the computer's own shape (`computerShape`), a phone by platform; dark offline, dimmed paused or needing you. */
 export function portraitOf(d: ComputerDevice | PhoneDevice): { kind: DevicePortraitKind; state: DevicePortraitState } {
   const state: DevicePortraitState =
     d.status.kind === "offline"
@@ -201,17 +254,37 @@ export function portraitOf(d: ComputerDevice | PhoneDevice): { kind: DevicePortr
         ? "paused"
         : "online";
   if ("platform" in d) return { kind: d.platform === "ios" ? "iphone" : "android", state };
-  return { kind: d.machineKind === "managed" ? "linux" : computerKind(d.os), state };
+  return { kind: d.machineKind === "managed" ? "linux" : computerShape(d), state };
 }
 
 /** What a device is called on screen: its name, or for this server's own computer before it names itself, that. */
 export const deviceName = (t: TFunction, d: { name: string; machineKind?: string; hostname?: string }) =>
   d.name || (d.machineKind === "host" ? t("machines.host.label") : (d.hostname ?? ""));
 
-const OS_CODES = new Set(["linux", "darwin", "windows", "other"]);
+export { osName };
 
-/** "macOS", "Windows", or the server's own words when it sends a full name with a version ("Ubuntu 24.04"). */
-export const osName = (t: TFunction, os: string) => (OS_CODES.has(os) ? say(t, `machines.os.${os}`) : os);
+/** A computer's system as its page says it: "macOS 26.1" when its runner said the version, else "macOS". */
+export const systemText = (t: TFunction, d: Pick<ComputerDevice, "os" | "system">) => d.system || osName(t, d.os);
+
+/**
+ * A computer's processor as its page says it: its name ("Apple M4 Pro") with its count aside (a tooltip), or the count
+ * alone when its runner is older and names no processor. Null when neither is known. `cpus` counts logical CPUs, so
+ * without the physical cores it is said as threads: "8 cores, 16 threads" where both are known and differ, "14 cores"
+ * where they match, "16 threads" where the runner said no cores (older, or Windows).
+ */
+export function processorText(
+  t: TFunction,
+  d: Pick<ComputerDevice, "cpus" | "cpuModel" | "cores">,
+): { name: string; cores: string | null } | null {
+  const threads = d.cpus ? t("devices.threads", { count: d.cpus }) : null;
+  const cores = !d.cores
+    ? threads
+    : d.cores === d.cpus || !threads
+      ? t("devices.cores", { count: d.cores })
+      : `${t("devices.cores", { count: d.cores })}, ${threads}`;
+  if (d.cpuModel) return { name: d.cpuModel, cores };
+  return cores ? { name: cores, cores: null } : null;
+}
 
 /** "macOS 26.1 · 12 CPU · 36 GB"; the workspace computer says "Cloud" where a system would go. */
 export function computerLine(t: TFunction, d: ComputerDevice): string {
@@ -224,13 +297,186 @@ export function computerLine(t: TFunction, d: ComputerDevice): string {
     .join(" · ");
 }
 
+// ── Description ──────────────────────────────────────────────────────────────
+
+/** A device's description at most (the server's `MACHINE_LIMITS.descriptionChars`): every agent's prompt names it. */
+export const DEVICE_DESCRIPTION_MAX = 280;
+
+/** As the server keeps it: one line, trimmed. */
+export const cleanDescription = (text: string) => text.replace(/\s+/g, " ").trim();
+
+// ── Tasks at once ────────────────────────────────────────────────────────────
+
+/** The choices for a computer's tasks at once (`TASK_LIMIT_BOUNDS`), with the one it has when that isn't one of them. */
+export const taskChoices = (current: number) =>
+  [...new Set([1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, current])].sort((a, b) => a - b);
+
+/** Who changes it: whoever connected the computer, or an admin on one nobody did (`updateComputerDevice`). */
+export const mayChangeTasks = (d: ComputerDevice, viewerId: string, admin: boolean) =>
+  d.machineKind !== "managed" && (d.ownerUserId === viewerId || (d.ownerUserId === null && admin));
+
+/**
+ * Under a busy computer's pill: why no more fits, so a full one doesn't read as stuck. A set limit is its own row's
+ * ("Tasks at once"). `maxTasks` null: an app too old to say it or change it from here.
+ */
+export function taskLimitLine(t: TFunction, d: ComputerDevice): string | null {
+  if (d.status.kind !== "busy") return null;
+  const room = d.taskRoom;
+  if (room) {
+    if (room.pushHarder) return t("devices.line.tasksPushing", { gb: room.freeGb });
+    if (room.more === 0) return t("devices.line.tasksNoMemory", { gb: room.freeGb });
+    return room.cpuBusy ? t("devices.line.tasksNoCpu") : null;
+  }
+  return d.maxTasks === null ? t("devices.line.tasksUpdate", { max: d.status.max }) : null;
+}
+
+/** The Tasks at once row where tasks start on room: "Automatic · 3 running · room for about 8 more". */
+export function tasksAutoText(t: TFunction, d: ComputerDevice): string | null {
+  if (!d.taskRoom) return null;
+  const running = d.status.kind === "busy" ? d.status.running : 0;
+  return d.taskRoom.more > 0
+    ? t("devices.tasksAutoRoom", { running, more: d.taskRoom.more })
+    : t("devices.tasksAutoFull", { running });
+}
+
+/**
+ * A permission a computer waits on, as the web and the phone say it: what and where, the next step (it is allowed in
+ * the agentes.chat app on that computer, nowhere else), and who asked it for what (null: nothing said what).
+ * `agent`: the asking agent's name.
+ */
+export function permissionWaitLines(t: TFunction, need: PermissionNeed, computer: string, agent?: string) {
+  const permission = say(t, `devices.permission.names.${need.permission}`);
+  const trigger = need.trigger;
+  return {
+    title: t("devices.permission.title", { permission, computer }),
+    next: t("devices.permission.next"),
+    asked: !trigger
+      ? null
+      : agent
+        ? t("devices.permission.askedBy", { agent, trigger })
+        : t("devices.permission.asked", { trigger }),
+  };
+}
+
+/**
+ * A computer's state as its row and its page's pill say it: online but with agents that can't run anything there, it
+ * needs someone, not "Ready". Busy stays: other agents work there now.
+ */
+export const shownStatus = (d: Pick<ComputerDevice, "status" | "workFailed">): DeviceStatus =>
+  d.workFailed && d.status.kind === "ready" ? { kind: "needs_you", reason: "work_failed" } : d.status;
+
+/**
+ * Agents that can't run anything on a computer that is online: how many and where, what to do, and what the computer
+ * said, for who manages it (null for everyone else).
+ */
+export function workFailedLines(t: TFunction, failed: NonNullable<ComputerDevice["workFailed"]>, computer: string) {
+  return {
+    title: t("devices.workFailed.title", { count: failed.agentIds.length, computer }),
+    next: t("devices.workFailed.next"),
+    said: failed.error ? t("devices.workFailed.said", { error: failed.error }) : null,
+  };
+}
+
+/** How a computer helps its owner's agents: never, while their own computer is full or away, or first for their work. */
+export const SPILL_USES = ["off", "help", "first"] as const;
+export type SpillUse = (typeof SPILL_USES)[number];
+export const spillUseOf = (d: Pick<ComputerDevice, "spill">): SpillUse =>
+  d.spill.first ? "first" : d.spill.own ? "help" : "off";
+export const spillOfUse = (use: SpillUse) => ({ own: use !== "off", first: use === "first" });
+
+/** ADR 0237: people's computers here lend their internet, so a computer that joins does too (an older server: its own computer). */
+export const lendsInternet = (list: Pick<DevicesList, "devices" | "lendsInternet"> | undefined): boolean =>
+  list?.lendsInternet ?? list?.devices.some((d) => d.machineKind === "managed") === true;
+
+/** The switch's hint: a self-hosted server's agents reach a lent internet only through proxy settings (ADR 0237). */
+export const shareInternetHint = (t: TFunction, server: AuthConfig | undefined) =>
+  t(selfHosted(server) ? "devices.shareInternetHintProxy" : "devices.shareInternetHint");
+
+/** ADR 0237: whether a computer of `os` that joins lends its internet: not a Linux one where server boxes borrow. */
+export const joinLends = (
+  list: Pick<DevicesList, "devices" | "lendsInternet" | "serverBoxesBorrow"> | undefined,
+  os: string,
+) => lendsInternet(list) && !(list?.serverBoxesBorrow && os === "linux");
+
+/**
+ * ADR 0237, under "Agents use this computer's internet": in use now, or which computer the agents use instead (the
+ * computer that lends now, `lending`, from the same list). Null: nothing to say.
+ */
+export function shareInternetText(t: TFunction, d: ComputerDevice, lending: ComputerDevice | null): string | null {
+  if (!d.shareInternet?.on) return null;
+  if (d.shareInternet.inUse) return t("devices.shareInternetInUse");
+  return lending && lending.id !== d.id ? t("devices.shareInternetOther", { name: lending.name }) : null;
+}
+
+/** The computer of a devices list whose internet the workspace's computer uses now (ADR 0237), if any. */
+export const lendingDevice = (devices: readonly ComputerDevice[] | undefined) =>
+  devices?.find((x) => x.shareInternet?.inUse) ?? null;
+
 /** A computer in the line's "More computers" list: "Online · macOS · 16 GB · your Claude Max plan" (`plan`: the viewer's there). */
 export const spillDeviceText = (t: TFunction, d: ComputerDevice, plan: string | null) =>
   [statusPill(t, d.status), computerLine(t, d), plan && t("queue.spill.plan", { plan })].filter(Boolean).join(" · ");
 
-/** "Android 16" or "iOS 27.1". */
+/**
+ * The line under a reply that thought on another computer because the agent's own was full or away (`meta.spilled`,
+ * ADR 0233): "Thought on Bruno's MacBook: Acme's computer was full." The workspace's own computer reads in the
+ * reader's words (`computerNameOf`). Null on any other reply.
+ */
+export function spilledText(
+  t: TFunction,
+  meta: Record<string, unknown> | null | undefined,
+  org: Pick<OrgSummary, "name" | "mode"> | null | undefined,
+): string | null {
+  const s = meta?.spilled as { to?: unknown; from?: unknown; cause?: unknown } | undefined;
+  if (!s || typeof s.to !== "string") return null;
+  // Its owner chose that computer for their agents' work (`spill.first`): nothing was wrong with its own.
+  if (s.cause === "chosen") return t("chat.spilled.chosen", { to: s.to });
+  const from =
+    typeof s.from === "string" && s.from
+      ? computerNameOf(t, org?.name ?? "", s.from, isPersonal(org))
+      : t("chat.spilled.itsComputer");
+  return t(s.cause === "away" ? "chat.spilled.away" : "chat.spilled.full", { to: s.to, from });
+}
+
+/**
+ * The computers that take an agent's new work while its own (`home`) is away (ADR 0233), as the server picks them
+ * (`spillTarget`): online and helping in a workspace that lets them, never a server install, and its owner's own or
+ * one marked the workspace's.
+ */
+export function helpingDevices(
+  list: { devices: ComputerDevice[]; devicesHelp?: boolean } | undefined,
+  agentOwner: string | null,
+  home: string | null,
+): ComputerDevice[] {
+  if (!list || list.devicesHelp === false) return [];
+  return list.devices.filter(
+    (d) =>
+      d.id !== home &&
+      d.machineKind === "connected" &&
+      !d.systemMode &&
+      d.spill.own &&
+      (d.status.kind === "ready" || d.status.kind === "busy") &&
+      (d.belongsToWorkspace || (agentOwner !== null && d.ownerUserId === agentOwner)),
+  );
+}
+
+/**
+ * Under the agent's computer while it is away, appended to what the cover says (`help`): "Meanwhile, its new work
+ * thinks on Bruno's MacBook." when computers help (`helpingDevices`), else `help` alone.
+ */
+export function withHelping(t: TFunction, help: string | undefined, helping: ComputerDevice[]): string | undefined {
+  if (helping.length === 0) return help;
+  const line = t("agentComputer.state.helping", {
+    names: joinNames(
+      helping.map((d) => d.name),
+      t,
+    ),
+  });
+  return help ? t("common.joinSentences", { a: help, b: line }) : line;
+}
+
+/** "Android 16" or "iOS 27.1"; "iOS" alone where the version isn't known or isn't this person's to read. */
 export const phoneSystem = (t: TFunction, p: Pick<PhoneDevice, "platform" | "osVersion">) =>
-  t(p.platform === "ios" ? "devices.system.ios" : "devices.system.android", { version: p.osVersion });
+  t(p.platform === "ios" ? "devices.system.ios" : "devices.system.android", { version: p.osVersion }).trim();
 
 /** How it's reached: "USB", "Wi-Fi", or what it is when it lives on the computer ("Emulator", "Simulator"). */
 export function phoneLink(t: TFunction, p: Pick<PhoneDevice, "phoneKind" | "transport">): string | null {
@@ -242,6 +488,21 @@ export function phoneLink(t: TFunction, p: Pick<PhoneDevice, "phoneKind" | "tran
 export function phoneLine(t: TFunction, p: PhoneDevice, host?: string | null): string {
   return [phoneSystem(t, p), phoneLink(t, p), host ? t("devices.onHost", { host }) : null].filter(Boolean).join(" · ");
 }
+
+/** A list row's line, its access words last: "macOS · Everyone", "Android 16 · USB · Only Sam". */
+export const rowLine = (...parts: (string | null | undefined)[]) => parts.filter(Boolean).join(" · ");
+
+/** What a computer is, in a list row: its system, or "Cloud" for the workspace's computer. */
+export const computerKindText = (t: TFunction, d: Pick<ComputerDevice, "machineKind" | "os">) =>
+  d.machineKind === "managed" ? t("devices.cloud") : osName(t, d.os);
+
+/** "Browser · 2 agents"; with the computer when its name doesn't already say it ("Browser · on Sam's Mac · …"). */
+export const browserLine = (t: TFunction, b: Pick<PersonalBrowser, "name">, agents: number, host?: string | null) =>
+  rowLine(
+    t("devices.browser.title"),
+    host && b.name ? t("devices.onHost", { host }) : null,
+    agents ? t("devices.browser.agentCount", { count: agents }) : t("devices.browser.noAgents"),
+  );
 
 export type AudienceIcon = "audienceEveryone" | "audiencePeople" | "audienceOwner" | "link";
 
@@ -290,6 +551,23 @@ export function audienceWords(
   };
 }
 
+/** A list row's access words ("Everyone", "Only Sam"); null for a phone that follows its Mac, as its place says. */
+export const accessText = (
+  t: TFunction,
+  d: ComputerDevice | PhoneDevice,
+  ownerName: string | null,
+  host?: ComputerDevice | null,
+) =>
+  d.audience
+    ? audienceWords(t, {
+        audience: d.audience,
+        ownerName,
+        belongsToWorkspace: "belongsToWorkspace" in d ? d.belongsToWorkspace : host?.belongsToWorkspace,
+        host: host ? { name: host.name, audience: host.audience } : null,
+        short: true,
+      }).text
+    : null;
+
 /**
  * Whether a rule only narrows `from` to `to`: what an admin may do to someone's personal device. Mirrors
  * `narrowsAudience` in packages/engine/src/devices.ts.
@@ -318,32 +596,75 @@ export const sameAudience = (a: DeviceAudience, b: DeviceAudience) =>
 
 // ── The list ────────────────────────────────────────────────────────────────
 
-export type DeviceFilter = "all" | "computers" | "phones";
+/** Copy the server with the single-use secret. The extension shows the destination before pairing. */
+export const browserPairingText = (pair: BrowserPairing) => `${pair.server} ${pair.code}`;
+
+export function browserStatus(browser: PersonalBrowser): DeviceStatus {
+  if (browser.paused) return { kind: "paused", until: null };
+  return browser.online ? { kind: "ready" } : { kind: "offline", lastSeenAt: browser.lastSeenAt };
+}
+
+export function browserAccess(list: Pick<DevicesList, "browserAgents"> | undefined, browser: PersonalBrowser) {
+  return (list?.browserAgents ?? []).filter((a) => browser.agentIds.includes(a.id));
+}
+
+export type DeviceFilter = "all" | "computers" | "phones" | "browsers";
 
 export type DeviceRow =
   | { kind: "computer"; device: ComputerDevice }
   /** `nested`: right under its host (All); else on its own with the host in its line (Phones, a search). */
-  | { kind: "phone"; device: PhoneDevice; host: ComputerDevice | null; nested: boolean };
+  | { kind: "phone"; device: PhoneDevice; host: ComputerDevice | null; nested: boolean }
+  /** `host`: the computer it runs on, when that one is in the list. */
+  | { kind: "browser"; browser: PersonalBrowser; host: ComputerDevice | null; nested: boolean }
+  /** The heading over the browsers whose computer isn't known, after every computer. */
+  | { kind: "otherBrowsers" };
 
 /** The workspace computer first, then the server's order. */
 export const sortDevices = (list: readonly ComputerDevice[]) =>
   [...list].sort((a, b) => Number(b.machineKind === "managed") - Number(a.machineKind === "managed"));
 
-export function deviceCounts(list: readonly ComputerDevice[]) {
+export function deviceCounts(list: readonly ComputerDevice[], browsers = 0) {
   const phones = list.reduce((n, d) => n + d.phones.length, 0);
-  return { all: list.length + phones, computers: list.length, phones };
+  return { all: list.length + phones + browsers, computers: list.length, phones, browsers };
 }
 
 const matches = (q: string, ...words: (string | null | undefined)[]) =>
   !q || words.some((w) => w && fold(w).includes(q));
 
 /**
- * The rows the list shows: computers with their phones nested under them (All), only computers, or only phones.
- * A search keeps a computer whose phone matches, so the phone stays under its host.
+ * The computers a browser can say it runs on: its owner's own (`viewerId`), never a server, the workspace's or this
+ * server's computer. Mirrors `browserHosts` in packages/engine/src/browser/devices.ts.
  */
-export function deviceRows(list: readonly ComputerDevice[], filter: DeviceFilter, query = ""): DeviceRow[] {
+export const browserHostChoices = (list: readonly ComputerDevice[] | undefined, viewerId: string) =>
+  (list ?? []).filter((d) => d.machineKind === "connected" && d.ownerUserId === viewerId && !d.systemMode);
+
+/** A browser's name: the one its owner gave it, else "Chrome on <its computer>". */
+export const browserName = (t: TFunction, b: Pick<PersonalBrowser, "name">, host: string | null) =>
+  b.name || (host ? t("devices.browser.on", { computer: host }) : t("devices.browser.mine"));
+
+/**
+ * The rows the list shows: computers with their phones and browsers nested under them (All), then the browsers whose
+ * computer isn't known under their own heading; only computers; only phones; or only browsers. A search keeps a
+ * computer whose phone or browser matches, so that one stays under its host.
+ */
+export function deviceRows(
+  list: readonly ComputerDevice[],
+  filter: DeviceFilter,
+  query = "",
+  personal?: Pick<DevicesList, "browsers" | "browserAgents">,
+): DeviceRow[] {
   const q = fold(query.trim());
   const rows: DeviceRow[] = [];
+  const hosts = new Map(list.map((d) => [d.id, d]));
+  const hostOf = (b: PersonalBrowser) => (b.machineId && hosts.get(b.machineId)) || null;
+  const browserMatches = (b: PersonalBrowser, self: boolean) =>
+    self || matches(q, b.name, hostOf(b)?.name, ...browserAccess(personal, b).map((a) => a.name));
+  const browsers = filter === "phones" || filter === "computers" ? [] : (personal?.browsers ?? []);
+  if (filter === "browsers") {
+    for (const b of browsers)
+      if (browserMatches(b, false)) rows.push({ kind: "browser", browser: b, host: hostOf(b), nested: false });
+    return rows;
+  }
   for (const d of sortDevices(list)) {
     const self = matches(q, d.name, d.hostname, d.os);
     const phones = d.phones.filter((p) => self || matches(q, p.name, p.model));
@@ -351,10 +672,17 @@ export function deviceRows(list: readonly ComputerDevice[], filter: DeviceFilter
       for (const p of phones) rows.push({ kind: "phone", device: p, host: d, nested: false });
       continue;
     }
-    if (!self && phones.length === 0) continue;
+    const own = browsers.filter((b) => b.machineId === d.id && browserMatches(b, self));
+    if (!self && phones.length === 0 && own.length === 0) continue;
     rows.push({ kind: "computer", device: d });
-    if (filter === "all") for (const p of phones) rows.push({ kind: "phone", device: p, host: d, nested: true });
+    if (filter === "all") {
+      for (const p of phones) rows.push({ kind: "phone", device: p, host: d, nested: true });
+      for (const b of own) rows.push({ kind: "browser", browser: b, host: d, nested: true });
+    }
   }
+  const others = browsers.filter((b) => !hostOf(b) && browserMatches(b, false));
+  if (others.length && rows.length) rows.push({ kind: "otherBrowsers" });
+  for (const b of others) rows.push({ kind: "browser", browser: b, host: null, nested: false });
   return rows;
 }
 
@@ -401,6 +729,19 @@ export const newComputerOf = (
   known: ReadonlySet<string>,
   userId: string | undefined,
 ) => (userId ? list?.find((d) => d.ownerUserId === userId && !known.has(d.id)) : undefined);
+
+/**
+ * `userId`'s computers of this browser's system that are connected and online: one of them may be the very computer the
+ * person wants to connect, which a page can't tell, so it names them.
+ */
+export const myComputersHere = (
+  list: readonly ComputerDevice[] | undefined,
+  platform: Platform,
+  userId: string | undefined,
+) =>
+  (list ?? []).filter(
+    (d) => !!userId && d.ownerUserId === userId && computerKind(d.os) === platform && d.status.kind !== "offline",
+  );
 
 // ── Connect a phone ─────────────────────────────────────────────────────────
 
@@ -462,9 +803,6 @@ export function androidSteps(
   return { states, now, open: asked ?? now, byHand };
 }
 
-/** How often an open phone guide asks its computer to look for a phone with no driver (it looks for a minute after). */
-export const PHONE_LOOK_MS = 20_000;
-
 /** How long the guide looks for a plugged phone before it says why one may not show up. */
 export const ANDROID_SLOW_MS = 30_000;
 
@@ -489,15 +827,6 @@ export const androidNotShowing = (os: string | null | undefined) => [
 
 /** Our phone app is in neither store yet, so a QR meant to open steps in it would only open a web page: hidden. */
 export const PHONE_APP_IN_STORE = { android: false, ios: false } as const;
-
-/** How often a Wi-Fi pairing is asked where it stands while it runs. */
-export const WIFI_PAIR_POLL_MS = 1500;
-/** How often a Mac's iPhones on its Wi-Fi are asked while its page or the iPhone guide is open. */
-export const WIFI_IPHONES_POLL_MS = 5000;
-
-/** The computer still looks for the phone, pairs or connects it. */
-export const wifiPairLive = (p: Pick<WifiPairing, "state"> | undefined) =>
-  p?.state === "waiting" || p?.state === "pairing" || p?.state === "connecting";
 
 /** Computers a person may pair a phone with over Wi-Fi: ones they may manage that run as a person (not a server). */
 export const wifiHosts = (hosts: readonly ComputerDevice[]) =>
@@ -548,6 +877,7 @@ export type IphoneStep = (typeof IPHONE_STEPS)[number];
 const IPHONE_REASON: Record<string, IphoneStep> = {
   xcode_missing: "xcode",
   xcode_too_old: "xcode",
+  ios_behind_xcode: "helper",
   device_support: "tools",
   untrusted: "trust",
   locked: "trust",
@@ -605,13 +935,36 @@ export function xcodeBlockedOf(host: ComputerDevice | undefined): XcodeBlocked |
 
 /** What updates a runner installed from the Terminal (the app updates its own). */
 export const RUNNER_UPDATE_COMMAND = "agentes-runner update";
+/** What tells why a runner installed from the Terminal is down. */
+export const RUNNER_DOCTOR_COMMAND = "agentes-runner doctor";
 
-/** How often the iPhone guide asks where a fix of the Mac's Xcode stands while it runs. */
-export const XCODE_FIX_POLL_MS = 1500;
+const CAUSE_KEY = { unresponsive: "Unresponsive", stopped: "Stopped", dropped: "Dropped" } as const;
 
-/** A fix of the Mac's Xcode still under way: the password window open, or its commands running. */
-export const xcodeFixLive = (fix: { state: string } | null | undefined) =>
-  fix?.state === "asking" || fix?.state === "running";
+/**
+ * Why a computer someone brought went offline, at `time` (already in words): `detail`, the short words after a row's
+ * pill; `line`, the sentence on its page with the one way out, in plain words (a Terminal install, `cli`, is started
+ * again there; the command that tells why waits under Technical details, `doctorShown`).
+ */
+export const offlineCauseText = (
+  t: TFunction,
+  cause: MachineOfflineCause,
+  time: string,
+  form: "detail" | "line",
+  cli = false,
+) =>
+  say(t, `devices.${form}.offline${CAUSE_KEY[cause]}${form === "line" && cause === "stopped" && cli ? "Cli" : ""}`, {
+    time,
+  });
+
+/** Installed from the Terminal, not run by the agentes.chat app: a computer someone brought, or the server's own. */
+export const terminalInstall = (m: { kind?: string; app?: boolean } | null | undefined) =>
+  m != null && m.kind !== "managed" && m.app === false;
+
+/** Offline with a known cause and installed from the Terminal: `RUNNER_DOCTOR_COMMAND` says why, folded away. */
+export const doctorShown = (
+  s: DeviceStatus | null | undefined,
+  m: { kind?: string; app?: boolean } | null | undefined,
+) => s?.kind === "offline" && !s.withHost && !s.elsewhere && Boolean(s.cause) && terminalInstall(m);
 
 export type XcodeFixStage = "offer" | "asking" | "running" | "done" | "missed" | "failed" | "still" | "terminal";
 
@@ -782,6 +1135,8 @@ const WAIT_STATES = new Set<string>([
  */
 export interface DeviceWait {
   runId: string | null;
+  /** Whom the agent works for. */
+  requesterUserId: string | null;
   deviceName: string;
   hostName: string | null;
   kind: "computer" | "phone";
@@ -789,10 +1144,12 @@ export interface DeviceWait {
   /** The phone's id, or the computer's. */
   deviceId: string | null;
   ownerUserId: string | null;
-  /** `offline`, `missing`, `busy`, `needs_you`, `preparing` or `asked`. */
+  /** `offline`, `missing`, `busy`, `needs_you`, `preparing`, `asked` or `permission`. */
   reason: string;
-  /** A phone's reason code (`PhoneReason`), for `needs_you` and `preparing`. */
+  /** A phone's reason code (`PhoneReason`), for `needs_you` and `preparing`; the OS permission, for `permission`. */
   detail: string | null;
+  /** With `asked`: the access request its owner answers on the card itself. */
+  requestId: string | null;
   lastSeenAt: string | null;
   until: string | null;
   state: DeviceWaitState;
@@ -811,6 +1168,7 @@ export function deviceWaitOf(meta: Record<string, unknown> | null | undefined): 
   const state = str(x.state) ?? "waiting";
   return {
     runId: str(x.runId),
+    requesterUserId: str(x.requesterUserId),
     deviceName,
     hostName: str(x.hostName) ?? str(device.hostName),
     kind: device.kind === "phone" ? "phone" : "computer",
@@ -819,6 +1177,7 @@ export function deviceWaitOf(meta: Record<string, unknown> | null | undefined): 
     ownerUserId: str(device.ownerUserId),
     reason: str(x.reason) ?? "offline",
     detail: str(x.detail),
+    requestId: str(x.requestId),
     lastSeenAt: str(x.lastSeenAt),
     until: str(x.until),
     state: (WAIT_STATES.has(state) ? state : "waiting") as DeviceWaitState,
@@ -842,8 +1201,26 @@ export function deviceWaitEventOf(event: { type: string }): {
 }
 
 /**
- * The sentence under the waiting card: why it can't use the device now, and that it starts when it can. `owner`: the
- * device owner's name, for an access it asked for.
+ * Who alone ends a wait with a yes: the device's owner, for a wait on their answer (`asked`) or on an OS permission on
+ * their computer (`permission`); null for a wait on the device itself.
+ */
+export const waitDecider = (w: Pick<DeviceWait, "reason" | "ownerUserId">) =>
+  w.reason === "asked" || w.reason === "permission" ? w.ownerUserId : null;
+
+/** The OS permission a `permission` wait is for, in the person's language. */
+const permissionName = (t: TFunction, w: Pick<DeviceWait, "detail">) =>
+  say(t, `devices.permission.names.${w.detail ?? ""}`);
+
+/** The card's one sentence. */
+export function waitTitle(t: TFunction, w: DeviceWait): string {
+  return w.reason === "permission"
+    ? t("devices.permission.title", { permission: permissionName(t, w), computer: w.deviceName })
+    : t("devices.wait.title", { deviceName: w.deviceName });
+}
+
+/**
+ * Under the waiting card's title, which names the device: why it can't use it now, once ("Ana's iMac · Offline since
+ * 10:26"). `owner`: the device owner's name, for an access it asked for.
  */
 export function waitText(
   t: TFunction,
@@ -851,24 +1228,22 @@ export function waitText(
   w: DeviceWait,
   options: { owner?: string | null; now?: Date } = {},
 ): string {
-  const seen = w.lastSeenAt ? clockAt(locale, w.lastSeenAt, options.now ?? new Date()) : null;
-  const deviceName = w.deviceName;
+  const { deviceName } = w;
+  if (w.reason === "permission") return t("devices.permission.next");
   if (w.reason === "asked")
     return options.owner
       ? t("devices.wait.asked", { deviceName, owner: firstName(options.owner) })
       : t("devices.wait.askedOwner", { deviceName });
-  if (w.reason === "offline" && w.hostName && w.hostName !== deviceName)
-    return seen
-      ? t("devices.wait.hostOfflineSeen", { deviceName, host: w.hostName, time: seen })
-      : t("devices.wait.hostOffline", { deviceName, host: w.hostName });
-  if (w.reason === "offline")
-    return seen ? t("devices.wait.offlineSeen", { deviceName, time: seen }) : t("devices.wait.offline", { deviceName });
-  if (w.reason === "missing")
-    return w.hostName
-      ? t("devices.wait.missing", { deviceName, host: w.hostName })
-      : t("devices.wait.offline", { deviceName });
-  if (w.reason === "busy") return t("devices.wait.busy", { deviceName });
-  return t("devices.wait.needs", { deviceName, reason: reasonText(t, w.detail ?? "other") });
+  if (w.reason === "busy") return t("devices.status.inUse");
+  if (w.reason !== "offline" && w.reason !== "missing") return reasonText(t, w.detail ?? "other");
+  // Its computer is there and doesn't see the phone.
+  const off =
+    w.reason === "missing" && w.hostName
+      ? reasonText(t, "adb_offline")
+      : w.lastSeenAt
+        ? t("agentComputer.sub.offline", { time: clockAt(locale, w.lastSeenAt, options.now ?? new Date()) })
+        : t("devices.status.offline");
+  return w.hostName && w.hostName !== deviceName ? `${w.hostName} · ${off}` : off;
 }
 
 /** The one quiet line an ended wait leaves in the thread. */
@@ -885,6 +1260,8 @@ export function waitEndedText(t: TFunction, w: DeviceWait, owner?: string | null
     case "moved_on":
       return t("devices.wait.ended.movedOn");
     case "allowed":
+      if (w.reason === "permission")
+        return t("devices.wait.ended.permissionAllowed", { permission: permissionName(t, w), deviceName });
       return who
         ? t("devices.wait.ended.allowed", { owner: who, deviceName })
         : t("devices.wait.ended.allowedAny", { deviceName });
@@ -919,32 +1296,57 @@ export type PhoneScreenState =
   /** It closed for good: only Try again opens it. */
   | "ended";
 
-/** Why control was refused, or ended: the screen opens again as a watcher and says so. */
-export type PhoneControlRefusal = "in_use" | "someone" | "unsupported" | "paused" | "held" | "lost";
+/**
+ * Why control was refused, or ended: the screen opens again as a watcher and says so. `late` and `failed`: control
+ * never showed a picture (its phone wasn't ready in a start's wait, or it couldn't start there).
+ */
+export type PhoneControlRefusal = "in_use" | "someone" | "unsupported" | "paused" | "held" | "lost" | "late" | "failed";
 
 /** The most text one `text` frame carries (mirror of `PHONE_VIEW.text` in `@agenteschat/adapters`). */
 export const PHONE_TEXT_MAX = 2000;
 
-/** A person's socket to a phone's screen. `text`: its pictures as base64 text frames (the phone app). */
+/**
+ * A person's socket to a phone's screen. `text`: its pictures as base64 text frames (the phone app). `session`: a code
+ * session that shows the phone (ADR 0215 §18), whose people watch it there by the session's consent.
+ */
 export function phoneScreenUrl(
   base: SocketBase,
-  v: { orgId: string; phoneId: string; mode: DesktopMode; text?: boolean },
+  v: { orgId: string; phoneId: string; mode: DesktopMode; text?: boolean; session?: string },
 ) {
   const params: Record<string, string | number> = { orgId: v.orgId, phoneId: v.phoneId, mode: v.mode };
   if (v.text) params.text = 1;
+  if (v.session) params.session = v.session;
   return socketUrl(base, "/api/phone-screen", params);
 }
 
-/** What a phone screen socket's close means (`reason`: the server's, or the computer's error code). */
+/**
+ * What a phone screen socket's close means (`reason`: the server's, or the computer's error code). `opening`: a
+ * control socket that showed no picture yet. Opening it again would wait the whole start again behind the same
+ * spinner, each time, so a close that would only try again goes back to watching and says why instead. `full`: busy
+ * because as many people watch as the phone takes (`too_many_streams`), not for too many opens in a minute.
+ */
 export function phoneCloseState(
   code: number,
   reason = "",
-): { state: PhoneScreenState; retry: DesktopRetry; control?: PhoneControlRefusal } {
-  const watchAgain = (control: PhoneControlRefusal) => ({
-    state: "connecting" as const,
-    retry: "now" as const,
-    control,
-  });
+  o: { opening?: boolean } = {},
+): { state: PhoneScreenState; retry: DesktopRetry; control?: PhoneControlRefusal; full?: true } {
+  const next = closeOf(code, reason);
+  if (!o.opening || next.control || (next.state !== "connecting" && next.state !== "notReady")) return next;
+  // A dropped connection (a server restarting, the network) is no answer about the phone: control opens again.
+  if (code === 1001 || code === 1006) return next;
+  return watchAgain(code === DESKTOP_CLOSE.late || reason === "phone_not_ready" ? "late" : "failed");
+}
+
+const watchAgain = (control: PhoneControlRefusal) => ({
+  state: "connecting" as const,
+  retry: "now" as const,
+  control,
+});
+
+function closeOf(
+  code: number,
+  reason: string,
+): { state: PhoneScreenState; retry: DesktopRetry; control?: PhoneControlRefusal; full?: true } {
   switch (code) {
     case DESKTOP_CLOSE.controlEnded:
       return watchAgain(reason === "in_use" ? "in_use" : reason === "someone_in_control" ? "someone" : "lost");
@@ -953,6 +1355,7 @@ export function phoneCloseState(
     case DESKTOP_CLOSE.notFound:
       return { state: "unavailable", retry: "never" };
     case DESKTOP_CLOSE.tooMany:
+      if (reason === "too_many_streams") return { state: "busy", retry: "later", full: true };
       return { state: "busy", retry: "later" };
     case DESKTOP_CLOSE.unreachable:
       return { state: "offline", retry: "later" };
@@ -1056,6 +1459,10 @@ export function controlRefusalText(
       return t("devices.screen.paused", { host: v.host });
     case "held":
       return t("devices.screen.held");
+    case "late":
+      return t("devices.screen.controlLate", { name: v.name, host: v.host });
+    case "failed":
+      return t("devices.screen.controlFailed", { name: v.name, host: v.host });
     default:
       return t("devices.screen.lost", { name: v.name });
   }
@@ -1077,6 +1484,10 @@ export function mayTakePhone(p: Pick<PhoneDevice, "mayUse" | "mayManage" | "stat
   if (s.agentId === null) return s.userId === userId;
   return p.mayManage || s.userId === userId;
 }
+
+/** Whether the phone can't take `text` typed from here: Android's `input text` fails on anything but ASCII. */
+export const phoneCantType = (p: Pick<PhoneDevice, "platform">, text: string) =>
+  p.platform === "android" && /\P{ASCII}/u.test(text);
 
 /** A tap, or a swipe from where the finger (or the pointer) went down: a hold in place is a long press. */
 export function screenGesture(
@@ -1106,7 +1517,8 @@ export type DeviceNoticeKind =
   | "device.waiting"
   | "device.tool_request"
   | "device.cli_request"
-  | "device.folder_request";
+  | "device.folder_request"
+  | "device.internet_shared";
 const NOTICE_KINDS = new Set<string>([
   "device.join_request",
   "device.in_use",
@@ -1115,6 +1527,7 @@ const NOTICE_KINDS = new Set<string>([
   "device.tool_request",
   "device.cli_request",
   "device.folder_request",
+  "device.internet_shared",
 ]);
 
 /**
@@ -1145,6 +1558,11 @@ export interface DeviceNotice {
   /** `device.folder_request`: the folder an agent waits for on this computer (`latest.title`). */
   path: string | null;
   askerId: string | null;
+  /**
+   * `device.access_request` made in a code session (ADR 0215 §18): the session (`source.codeSessionId`). A yes "once"
+   * there lets its agent use the phone while the session is open.
+   */
+  codeSessionId: string | null;
 }
 
 export function deviceNoticeOf(
@@ -1167,8 +1585,8 @@ export function deviceNoticeOf(
     device: str(s.label) ?? str(l.title) ?? "",
     agentId: actor?.id ?? str(s.agentId),
     userId: str(s.userId),
-    // A folder request's `latest.title` is the folder itself, not a person: it reads in the line, not as a name.
-    forName: join || kind === "device.folder_request" ? null : str(l.title),
+    // A folder request's `latest.title` is the folder itself, and a lent internet's the computer: neither is a person.
+    forName: join || kind === "device.folder_request" || kind === "device.internet_shared" ? null : str(l.title),
     text: str(l.text),
     join: join
       ? {
@@ -1181,5 +1599,19 @@ export function deviceNoticeOf(
     tool,
     path: kind === "device.folder_request" ? str(l.title) : null,
     askerId: tool ? (n.actors?.find((a) => a.type === "user")?.id ?? null) : null,
+    codeSessionId: str(s.codeSessionId),
   };
+}
+
+/**
+ * A `new_sign_in` row's line: "New sign-in to your account: Chrome 142 · Windows · 203.0.113.7", the phone app said as
+ * such, and what the device didn't say left out. A GitHub account linked (`reason` `github`) names its login.
+ */
+export function newSignInLine(t: TFunction, n: Pick<AppNotification, "latest">): string {
+  const { browser, os, ip } = n.latest;
+  if (n.latest.reason === "github") return t("notifications.newSignIn.github", { login: n.latest.title ?? "" });
+  const named =
+    browser === "app" ? t("notifications.newSignIn.app") : browser?.replace(/^\p{L}/u, (c) => c.toUpperCase());
+  const device = [named, os ? osName(t, os) : null, ip].filter(Boolean).join(" · ");
+  return device ? t("notifications.newSignIn.line", { device }) : t("notifications.newSignIn.lineBare");
 }

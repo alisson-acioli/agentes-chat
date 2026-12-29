@@ -1,17 +1,20 @@
-import { type DeviceJoinRequest, useMe } from "@agenteschat/client";
-import { joinFacts, linkPhase, newComputerOf } from "@agenteschat/client/lib/devices";
-import { computerKind, isHandheld, platformOf } from "@agenteschat/client/lib/machines";
+import { type ComputerDevice, codingApps, type DeviceJoinRequest, useMachines, useMe } from "@agenteschat/client";
+import { ORCA_SITE, type OrcaSetup, orcaNeedText, orcaSetup } from "@agenteschat/client/lib/coding-store";
+import { LINK_POLL_MS, linkPhase, myComputersHere, newComputerOf } from "@agenteschat/client/lib/devices";
+import { isHandheld, platformOf } from "@agenteschat/client/lib/machines";
 import { can } from "@agenteschat/client/lib/permissions";
 import { appPairsWith, pairLink, plainHttpServer } from "@agenteschat/client/lib/server";
+import { compareVersions } from "@agenteschat/client/lib/versions";
 import {
   Button,
-  ComputerPortrait,
   Dialog,
   DialogBody,
   DialogFooter,
   GroupHeading,
   Icon,
   InfoHint,
+  type OptionLinkItem,
+  OptionLinks,
   PixelSpinner,
   ProviderLogo,
   Segmented,
@@ -24,30 +27,28 @@ import { HelpLink } from "@/components/HelpLink";
 import { DownloadWithGuide } from "@/components/install/guide";
 import { CommandBlock } from "@/components/machine-bits";
 import { useOrg } from "@/components/org-context";
-import { ThisMacButton, useAgentsHere } from "@/components/ThisMac";
-import { inDesktopApp } from "@/lib/desktop";
+import { OpenThisMacButton, ThisMacButton, useAgentsHere, useThisMac } from "@/components/ThisMac";
+import { desktopVersion, inDesktopApp } from "@/lib/desktop";
+import { publicOrigin } from "@/lib/public-origin";
+import { BrowserFlow } from "./BrowserDevice";
 import { AndroidFlow, IphoneFlow } from "./ConnectPhone";
-import { JoinRequestForm } from "./dialogs";
+import { Joined, JoinRequestForm } from "./dialogs";
 import { FlowFooter, type FlowProps } from "./flow";
-import { StatusPill } from "./parts";
+import { DevicePortrait } from "./parts";
 import { useConnectLink, useDevices, useLinkState } from "./queries";
+import { ComputerShareSwitch } from "./ShareSwitch";
+import { MachineToolButton, useToolOneClick } from "./ToolOneClick";
 
-export type ConnectStep = "choose" | "this" | "server" | "computer" | "link" | "android" | "iphone";
+export type ConnectStep = "choose" | "this" | "server" | "computer" | "link" | "android" | "iphone" | "browser";
 /** Which flow the dialog opens on, and the computer a phone flow starts with. */
 export interface ConnectStart {
   step: ConnectStep;
   hostId?: string | null;
+  /** A service that needs a computer can supply its prerequisites and skip unrelated device types. */
+  computerSetup?: string;
+  /** Connecting Orca: a computer already connected shows what it still needs, and the dialog ends once Orca is there. */
+  orca?: boolean;
 }
-
-const WIDTH: Record<ConnectStep, number> = {
-  choose: 560,
-  this: 560,
-  server: 560,
-  computer: 560,
-  link: 560,
-  android: 720,
-  iphone: 720,
-};
 
 /**
  * "Connect a device": a chooser (this computer, another computer, a server, an Android phone, an iPhone), then each
@@ -60,11 +61,28 @@ export function ConnectDialog({ start, onClose }: { start: ConnectStart | null; 
   // Another computer whose system has no app build: its one line, on that system's tab.
   const [lineShell, setLineShell] = useState<"unix" | "windows" | undefined>(undefined);
   useEffect(() => {
-    if (start) setStep(start.step);
+    if (!start) return;
+    setStep(start.step);
+    setOther(false);
   }, [start]);
+  const computerSetup = start?.computerSetup;
+  const orca = useOrcaSetup(!!start?.orca);
+  // Orca on another computer than the ones connected.
+  const [other, setOther] = useState(false);
+  const choosing = step === "choose";
+  const orcaReady = choosing && orca.ready !== undefined;
+  const orcaSteps = choosing && !orcaReady && !other && orca.waiting.length > 0;
   const fromChooser = start?.step === "choose";
   const back = fromChooser ? () => setStep("choose") : undefined;
-  const flowProps = { onClose, onBack: back, setTitle };
+  // A computer just connected for Orca goes back to what it still needs there.
+  const onDone =
+    start?.orca && fromChooser
+      ? () => {
+          setOther(false);
+          setStep("choose");
+        }
+      : onClose;
+  const flowProps = { onClose, onDone, onBack: back, setTitle };
   const toLine = (shell?: "unix" | "windows") => {
     setLineShell(shell);
     setStep("link");
@@ -73,14 +91,26 @@ export function ConnectDialog({ start, onClose }: { start: ConnectStart | null; 
     <Dialog
       open={start !== null}
       onOpenChange={(o) => !o && onClose()}
-      title={step === "choose" ? t("devices.connect") : (title ?? t("devices.connect"))}
+      title={
+        orcaReady
+          ? t("coding.orcaReady")
+          : orcaSteps
+            ? t("connectors.connectName", { name: codingApps.orca.label })
+            : choosing
+              ? t(computerSetup ? "devices.connectComputer" : "devices.connect")
+              : (title ?? t("devices.connect"))
+      }
+      description={choosing && !orcaReady && !orcaSteps ? computerSetup : undefined}
       leading={step === "choose" ? undefined : <FlowMark step={step} />}
       closeLabel={t("common.close")}
-      width={WIDTH[step]}
     >
       {start !== null &&
-        (step === "choose" ? (
-          <Chooser onPick={setStep} onClose={onClose} />
+        (orcaReady ? (
+          <OrcaReady name={orca.ready?.name ?? ""} onClose={onClose} />
+        ) : orcaSteps ? (
+          <OrcaSteps waiting={orca.waiting} onOther={() => setOther(true)} onClose={onClose} />
+        ) : choosing ? (
+          <Chooser onPick={setStep} onClose={onClose} computersOnly={!!computerSetup} orca={!!start.orca} />
         ) : step === "this" ? (
           <LinkFlow
             key={step}
@@ -95,6 +125,8 @@ export function ConnectDialog({ start, onClose }: { start: ConnectStart | null; 
           <LinkFlow key={step} kind={step === "server" ? "server" : "computer"} shell={lineShell} {...flowProps} />
         ) : step === "computer" ? (
           <ComputerFlow {...flowProps} onLine={toLine} />
+        ) : step === "browser" ? (
+          <BrowserFlow {...flowProps} />
         ) : step === "android" ? (
           <AndroidFlow {...flowProps} hostId={start.hostId ?? null} onConnectComputer={() => setStep("choose")} />
         ) : (
@@ -104,15 +136,137 @@ export function ConnectDialog({ start, onClose }: { start: ConnectStart | null; 
   );
 }
 
+/**
+ * Connecting Orca, live: the computers that still need something, and the one that became ready since the dialog opened
+ * (one that already was is no news: the person is here to connect another).
+ */
+function useOrcaSetup(on: boolean): { waiting: OrcaSetup["waiting"]; ready: ComputerDevice | undefined } {
+  const { org, me } = useOrg();
+  const devices = useDevices(org.id, on && LINK_POLL_MS, on).data?.devices;
+  const here = useThisMac(org.id).data?.machineId;
+  const { waiting, ready } = orcaSetup((on && devices) || [], me.user.id, here);
+  const before = useRef<Set<string> | null>(null);
+  if (!on) before.current = null;
+  else if (!before.current && devices) before.current = new Set(ready.map((d) => d.id));
+  return { waiting, ready: ready.find((d) => before.current && !before.current.has(d.id)) };
+}
+
+function OrcaReady({ name, onClose }: { name: string; onClose: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <>
+      <DialogBody>
+        <p className="ac-iconline" role="status">
+          <Icon name="check" size={14} />
+          <span>{t("devices.computer.connected", { name })}</span>
+        </p>
+        <p className="muted">{t("coding.storeAfter")}</p>
+      </DialogBody>
+      <DialogFooter>
+        <Button variant="primary" onClick={onClose}>
+          {t("devices.done")}
+        </Button>
+      </DialogFooter>
+    </>
+  );
+}
+
+/** The first desktop app whose runner finds Orca inside `Orca.app`, before it is registered in Orca's settings. */
+const FINDS_ORCA = "0.9.22";
+
+/**
+ * Connecting Orca with a computer already connected: what it still needs, one click each, and it ends by itself. The
+ * computer the person is on stands alone; without one, all of theirs. No folder is asked for: Orca has its own projects.
+ */
+function OrcaSteps({
+  waiting,
+  onOther,
+  onClose,
+}: {
+  waiting: OrcaSetup["waiting"];
+  onOther: () => void;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const { org } = useOrg();
+  const here = useThisMac(org.id).data?.machineId;
+  const mine = waiting.filter((row) => row.device.id === here);
+  return (
+    <>
+      <DialogBody>
+        <div className="ac-optlist">
+          {(mine.length > 0 ? mine : waiting).map((row) => (
+            <OrcaRow key={row.device.id} here={row.device.id === here} {...row} />
+          ))}
+        </div>
+      </DialogBody>
+      <DialogFooter
+        note={
+          <Button variant="link" onClick={onOther}>
+            {t("devices.computer.title")}
+          </Button>
+        }
+      >
+        <Button onClick={onClose}>{t("common.cancel")}</Button>
+      </DialogFooter>
+    </>
+  );
+}
+
+function OrcaRow({ device, need, here }: OrcaSetup["waiting"][number] & { here: boolean }) {
+  const { t } = useTranslation();
+  const { org } = useOrg();
+  const machine = useMachines(org.id).data?.find((m) => m.id === device.id);
+  const oneClick = useToolOneClick(machine);
+  const version = here ? desktopVersion() : null;
+  // This app can't see an Orca that is there: updating it is the only step.
+  const behind = need === "app" && version !== null && compareVersions(version, FINDS_ORCA) < 0;
+  return (
+    <div className="ac-optrow ac-optrow--lead dv-need">
+      <span className="ac-optrow__lead">
+        <DevicePortrait device={device} />
+      </span>
+      <span className="ac-optrow__text">
+        <span className="ac-optrow__title">{device.name}</span>
+        <span className="ac-optrow__desc" role="status">
+          {behind ? t("coding.orcaNeed.update") : orcaNeedText(t, { device, need })}
+        </span>
+        <span className="dv-need__act">
+          {need === "commands" ? (
+            // In the app on that very computer its Folders and tools turn commands on at any app version.
+            here && oneClick?.kind !== "allow" ? (
+              <OpenThisMacButton section="folders" focus="tools">
+                {t("machines.thisMac.openTools")}
+              </OpenThisMacButton>
+            ) : (
+              machine && <MachineToolButton machine={machine} tool="commands" label={t("coding.orcaAllow")} />
+            )
+          ) : behind ? (
+            <OpenThisMacButton section="overview" focus="updates">
+              {t("machines.thisMac.update")}
+            </OpenThisMacButton>
+          ) : need === "app" && device.os === "darwin" ? (
+            <Button asChild size="sm" variant="primary" icon="download">
+              <a href={ORCA_SITE} target="_blank" rel="noopener noreferrer">
+                {t("coding.orcaGet")}
+              </a>
+            </Button>
+          ) : null}
+        </span>
+      </span>
+    </div>
+  );
+}
+
 const systemMark = (platform: ReturnType<typeof platformOf>) => (platform === "mac" ? "apple" : platform);
 
 function FlowMark({ step }: { step: ConnectStep }) {
   if (step === "this")
     return <ProviderLogo id={systemMark(platformOf(navigator.userAgent))} size="sm" className="dv-tile" />;
-  if (step === "computer" || step === "link")
+  if (step === "computer" || step === "link" || step === "browser")
     return (
       <span className="ac-brand ac-brand--sm ac-brand--mono" aria-hidden="true">
-        <Icon name="computer" size={16} />
+        <Icon name={step === "browser" ? "globe" : "computer"} size={16} />
       </span>
     );
   const id = step === "android" ? "android" : step === "iphone" ? "apple" : "linux";
@@ -127,43 +281,33 @@ const thisLabel = (platform: ReturnType<typeof platformOf>) =>
       ? "devices.choose.thisPc"
       : "devices.choose.thisComputer";
 
-function Chooser({ onPick, onClose }: { onPick: (step: ConnectStep) => void; onClose: () => void }) {
+function Chooser({
+  onPick,
+  onClose,
+  computersOnly,
+  orca,
+}: {
+  onPick: (step: ConnectStep) => void;
+  onClose: () => void;
+  computersOnly: boolean;
+  orca: boolean;
+}) {
   const { t } = useTranslation();
   const { org } = useOrg();
   const platform = platformOf(navigator.userAgent);
   const agentsHere = useAgentsHere();
-  const option = (step: ConnectStep, mark: ReactNode, title: string, line: ReactNode, how?: ReactNode) =>
-    how ? (
-      // A link can't sit inside a button: the title is the button, stretched over the row, and the link sits above it.
-      <div className="dv-option dv-option--stretch">
-        {mark}
-        <span className="dv-option__text">
-          <button
-            type="button"
-            className="dv-option__title dv-option__hit ac-captop"
-            aria-describedby={`dv-line-${step}`}
-            onClick={() => onPick(step)}
-          >
-            {title}
-          </button>
-          <span className="dv-option__line" id={`dv-line-${step}`}>
-            <span>
-              {line} {how}
-            </span>
-          </span>
-        </span>
-        <Icon name="chevronRight" size={16} className="dv-option__arrow" />
-      </div>
-    ) : (
-      <button type="button" className="dv-option" onClick={() => onPick(step)}>
-        {mark}
-        <span className="dv-option__text">
-          <span className="dv-option__title ac-captop">{title}</span>
-          <span className="dv-option__line">{line}</span>
-        </span>
-        <Icon name="chevronRight" size={16} className="dv-option__arrow" />
-      </button>
-    );
+  const supportsBrowsers = useDevices(org.id).data?.browsers !== undefined;
+  const here = useThisMac(org.id).data;
+  // Connecting Orca, this computer is no choice once connected (it had its own step), nor a Windows PC, where Orca can't
+  // be used.
+  const thisRow = inDesktopApp() && agentsHere && !(orca && (here || platform === "windows"));
+  const option = (step: ConnectStep, mark: ReactNode, title: string, line: ReactNode): OptionLinkItem => ({
+    value: step,
+    leading: mark,
+    title,
+    description: line,
+    onSelect: () => onPick(step),
+  });
   const thisMark = <ProviderLogo id={systemMark(platform)} size="sm" className="dv-tile" />;
   // Inside the desktop app that may host agents, one click (below). In a browser, the app on this computer through
   // a link, where the app takes one; a phone's browser has no computer to connect. Elsewhere (an app that runs this
@@ -172,7 +316,7 @@ function Chooser({ onPick, onClose }: { onPick: (step: ConnectStep) => void; onC
     ? "link"
     : isHandheld(navigator.userAgent)
       ? null
-      : appPairsWith(window.location.origin)
+      : appPairsWith(publicOrigin())
         ? "this"
         : "link";
   return (
@@ -180,77 +324,115 @@ function Chooser({ onPick, onClose }: { onPick: (step: ConnectStep) => void; onC
       <DialogBody>
         <section aria-labelledby="dv-ch-computers">
           <GroupHeading level={3} id="dv-ch-computers" title={t("devices.choose.computers")} />
-          <div className="dv-options">
-            {inDesktopApp() && agentsHere ? (
-              <div className="dv-option dv-wide">
-                {thisMark}
-                <span className="dv-option__text">
-                  <span className="dv-option__title ac-captop">{t(thisLabel(platform))}</span>
-                  <span className="dv-option__line">{t("devices.choose.thisLine")}</span>
+          <div className="ac-optlist">
+            {thisRow && (
+              <div className="ac-optrow ac-optrow--lead dv-wide">
+                <span className="ac-optrow__lead">{thisMark}</span>
+                <span className="ac-optrow__text">
+                  <span className="ac-optrow__title">{t(thisLabel(platform))}</span>
+                  <span className="ac-optrow__desc">
+                    {t(here ? "devices.choose.thisConnected" : "devices.choose.thisLine")}
+                  </span>
                 </span>
-                <span className="dv-option__acts">
+                {here?.machineId ? (
+                  <Button asChild size="sm">
+                    <Link
+                      to="/org/$orgId/settings/devices/$deviceId"
+                      params={{ orgId: org.id, deviceId: here.machineId }}
+                      onClick={onClose}
+                    >
+                      {t("devices.link.openPage")}
+                    </Link>
+                  </Button>
+                ) : (
                   <ThisMacButton orgId={org.id} canPair={can(org, "pair_computers")} />
-                </span>
+                )}
               </div>
-            ) : thisStep === "link" && plainHttpServer(window.location.origin) ? (
-              option(
-                thisStep,
-                thisMark,
-                t(thisLabel(platform)),
-                t("devices.choose.httpLine"),
-                <HelpLink slug="install-on-a-server" section="reach">
-                  {t("devices.choose.httpHow")}
-                </HelpLink>,
-              )
-            ) : (
-              thisStep &&
-              option(
-                thisStep,
-                thisMark,
-                t(thisLabel(platform)),
-                t(thisStep === "this" ? "devices.choose.thisLine" : "devices.choose.serverLine"),
-              )
             )}
-            {option(
-              "computer",
-              <span className="ac-brand ac-brand--sm ac-brand--mono" aria-hidden="true">
-                <Icon name="computer" size={16} />
-              </span>,
-              t("devices.choose.other"),
-              <>
-                <span className="dv-option__logos" aria-hidden="true">
-                  <ProviderLogo id="apple" size="xs" />
-                  <ProviderLogo id="windows" size="xs" />
-                  <ProviderLogo id="linux" size="xs" />
-                </span>
-                {t("devices.choose.otherLine")}
-              </>,
-            )}
-            {option(
-              "server",
-              <ProviderLogo id="linux" size="sm" className="dv-tile" />,
-              t("devices.choose.server"),
-              t("devices.choose.serverLine"),
-            )}
+            <OptionLinks
+              options={[
+                ...(inDesktopApp() && agentsHere
+                  ? []
+                  : thisStep === "link" && plainHttpServer(publicOrigin())
+                    ? [
+                        option(
+                          thisStep,
+                          thisMark,
+                          t(thisLabel(platform)),
+                          <>
+                            {t("devices.choose.httpLine")}{" "}
+                            <HelpLink slug="install-on-a-server" section="reach">
+                              {t("devices.choose.httpHow")}
+                            </HelpLink>
+                          </>,
+                        ),
+                      ]
+                    : thisStep
+                      ? [
+                          option(
+                            thisStep,
+                            thisMark,
+                            t(thisLabel(platform)),
+                            t(thisStep === "this" ? "devices.choose.thisLine" : "devices.choose.serverLine"),
+                          ),
+                        ]
+                      : []),
+                option(
+                  "computer",
+                  <span className="ac-brand ac-brand--sm ac-brand--mono" aria-hidden="true">
+                    <Icon name="computer" size={16} />
+                  </span>,
+                  t("devices.choose.other"),
+                  <>
+                    <span className="dv-option__logos" aria-hidden="true">
+                      <ProviderLogo id="apple" size="xs" />
+                      <ProviderLogo id="windows" size="xs" />
+                      <ProviderLogo id="linux" size="xs" />
+                    </span>{" "}
+                    {t("devices.choose.otherLine")}
+                  </>,
+                ),
+                option(
+                  "server",
+                  <ProviderLogo id="linux" size="sm" className="dv-tile" />,
+                  t("devices.choose.server"),
+                  t("devices.choose.serverLine"),
+                ),
+                ...(supportsBrowsers && !computersOnly
+                  ? [
+                      option(
+                        "browser",
+                        <FlowMark step="browser" />,
+                        t("devices.browser.extension"),
+                        t("devices.browser.line"),
+                      ),
+                    ]
+                  : []),
+              ]}
+            />
           </div>
         </section>
-        <section aria-labelledby="dv-ch-phones">
-          <GroupHeading level={3} id="dv-ch-phones" title={t("devices.choose.phones")} />
-          <div className="dv-options">
-            {option(
-              "android",
-              <ProviderLogo id="android" size="sm" className="dv-tile" />,
-              t("devices.choose.android"),
-              t("devices.choose.androidLine"),
-            )}
-            {option(
-              "iphone",
-              <ProviderLogo id="apple" size="sm" className="dv-tile" />,
-              t("devices.choose.iphone"),
-              t("devices.choose.iphoneLine"),
-            )}
-          </div>
-        </section>
+        {!computersOnly && (
+          <section aria-labelledby="dv-ch-phones">
+            <GroupHeading level={3} id="dv-ch-phones" title={t("devices.choose.phones")} />
+            <OptionLinks
+              options={[
+                option(
+                  "android",
+                  <ProviderLogo id="android" size="sm" className="dv-tile" />,
+                  t("devices.choose.android"),
+                  t("devices.choose.androidLine"),
+                ),
+                option(
+                  "iphone",
+                  <ProviderLogo id="apple" size="sm" className="dv-tile" />,
+                  t("devices.choose.iphone"),
+                  t("devices.choose.iphoneLine"),
+                ),
+              ]}
+            />
+          </section>
+        )}
       </DialogBody>
       <DialogFooter note={<HelpLink slug="computers">{t("devices.how")}</HelpLink>}>
         <Button onClick={onClose}>{t("common.cancel")}</Button>
@@ -260,24 +442,37 @@ function Chooser({ onPick, onClose }: { onPick: (step: ConnectStep) => void; onC
 }
 
 /**
+ * The person's computers while a flow waits for one (`everyMs`: the list read again that often, as the onboarding opens
+ * no socket for the computer events). `found`: one of theirs that joined since the flow opened. The app pairs with its
+ * own session whenever the person opens it, so a computer may join without the link this dialog made.
+ */
+function useMyComputers(orgId: string, everyMs?: number) {
+  const myId = useMe().data?.user.id;
+  const devices = useDevices(orgId, everyMs);
+  const known = useRef<Set<string> | null>(null);
+  // From a list read now, not the cache: a computer that joined while nothing watched isn't the new one.
+  if (!known.current && devices.data && !devices.isFetching)
+    known.current = new Set(devices.data.devices.map((d) => d.id));
+  return {
+    found: known.current ? newComputerOf(devices.data?.devices, known.current, myId) : undefined,
+    here: myComputersHere(devices.data?.devices, platformOf(navigator.userAgent), myId),
+  };
+}
+
+/**
  * Another computer: the desktop app on it, signed in as the person, asks before it connects, and the computer shows
- * up here as theirs by itself (the devices list, refreshed by the computer events). Or one line for its terminal.
+ * up here as theirs by itself. Or one line for its terminal.
  */
 function ComputerFlow({
   onClose,
+  onDone = onClose,
   onBack,
   setTitle,
   onLine,
 }: FlowProps & { onLine: (shell?: "unix" | "windows") => void }) {
   const { t } = useTranslation();
   const { org } = useOrg();
-  const myId = useMe().data?.user.id;
-  const devices = useDevices(org.id);
-  const known = useRef<Set<string> | null>(null);
-  // From a list read now, not the cache: a computer that joined while nothing watched isn't the new one.
-  if (!known.current && devices.data && !devices.isFetching)
-    known.current = new Set(devices.data.devices.map((d) => d.id));
-  const found = known.current ? newComputerOf(devices.data?.devices, known.current, myId) : undefined;
+  const { found } = useMyComputers(org.id, LINK_POLL_MS);
   useEffect(() => setTitle(t("devices.computer.title")), [setTitle, t]);
   return (
     <>
@@ -286,7 +481,7 @@ function ComputerFlow({
           <li>
             <span className="apps-step">
               <span>{t("devices.computer.step1")}</span>
-              <DownloadWithGuide primary onLine={onLine} />
+              <DownloadWithGuide primary />
             </span>
           </li>
           <li>
@@ -300,7 +495,6 @@ function ComputerFlow({
             </span>
           </li>
         </ol>
-        <p className="small muted">{t("devices.computer.shows")}</p>
         {found ? (
           <p className="setup-progress setup-progress--line ac-iconline" role="status">
             <Icon name="check" size={14} />
@@ -322,6 +516,7 @@ function ComputerFlow({
             <span>{t("devices.computer.waiting")}</span>
           </p>
         )}
+        {found && <ComputerShareSwitch machineId={found.id} />}
       </DialogBody>
       <FlowFooter
         onClose={onClose}
@@ -333,7 +528,7 @@ function ComputerFlow({
         }
       >
         {found ? (
-          <Button variant="primary" onClick={onClose}>
+          <Button variant="primary" onClick={onDone}>
             {t("devices.done")}
           </Button>
         ) : undefined}
@@ -345,7 +540,8 @@ function ComputerFlow({
 /**
  * A connect link, which works once for 10 minutes: one line to paste in a computer's terminal, or (`viaApp`, this
  * computer from a browser) the desktop app here opening it, which asks the person first. Either way the computer only
- * asks to join: it shows up here, live, with its name and address, for Let it join or Deny, then as connected.
+ * asks to join: it shows up here, live, with its name and address, for Let it join or Refuse, then as connected. The app
+ * may also connect this computer on its own (opened by hand and signed in), which ends the wait just the same.
  */
 function LinkFlow({
   kind,
@@ -354,6 +550,7 @@ function LinkFlow({
   onLine,
   onServer,
   onClose,
+  onDone = onClose,
   onBack,
   setTitle,
 }: FlowProps & {
@@ -372,16 +569,29 @@ function LinkFlow({
     () => shell ?? (platformOf(navigator.userAgent) === "windows" ? "windows" : "unix"),
   );
   const [joined, setJoined] = useState<{ machineId: string; name: string; request: DeviceJoinRequest } | null>(null);
+  const { found, here } = useMyComputers(org.id, viaApp ? LINK_POLL_MS : undefined);
   const phase = joined ? "joined" : link.data ? linkPhase(state.data, link.data.expiresAt, now) : "waiting";
   const request = state.data?.request;
+  // Its request waits on the person here, so that comes first.
+  const onItsOwn = viaApp && !joined && phase !== "asking" ? found : undefined;
+  const connected = joined?.name ?? onItsOwn?.name;
   useEffect(() => {
-    if (joined) setTitle(t("devices.link.joinedTitle", { name: joined.name }));
+    if (connected) setTitle(t("devices.link.joinedTitle", { name: connected }));
     else if (phase === "asking" && request) setTitle(t("devices.request.title", { name: request.name, org: org.name }));
     else if (viaApp) setTitle(t(thisLabel(platformOf(navigator.userAgent))));
     else setTitle(t(kind === "server" ? "devices.link.serverTitle" : "devices.link.computerTitle"));
-  }, [joined, phase, request, kind, viaApp, org.name, setTitle, t]);
+  }, [connected, phase, request, kind, viaApp, org.name, setTitle, t]);
 
-  if (joined) return <Joined joined={joined} onClose={onClose} />;
+  if (joined) return <Joined joined={joined} server={kind === "server"} onClose={onClose} onDone={onDone} />;
+  if (onItsOwn)
+    return (
+      <Joined
+        joined={{ machineId: onItsOwn.id, name: onItsOwn.name, request: { ...onItsOwn, ip: "", location: null } }}
+        server={false}
+        onClose={onClose}
+        onDone={onDone}
+      />
+    );
   if (phase === "asking" && request)
     return (
       <JoinRequestForm
@@ -391,7 +601,7 @@ function LinkFlow({
         onDenied={() => void link.refetch()}
       />
     );
-  const origin = typeof window === "undefined" ? "" : window.location.origin;
+  const origin = publicOrigin();
   return (
     <>
       <DialogBody>
@@ -405,6 +615,22 @@ function LinkFlow({
             href={link.data && phase === "waiting" ? pairLink(origin, link.data.code) : null}
             making={!link.data}
             onLine={onLine}
+            connected={here.map((d) => (
+              <p key={d.id} className="ac-iconline">
+                <Icon name="check" size={14} />
+                <span>
+                  {t("devices.thisApp.already", { name: d.name })}{" "}
+                  <Link
+                    to="/org/$orgId/settings/devices/$deviceId"
+                    params={{ orgId: org.id, deviceId: d.id }}
+                    className="ac-link"
+                    onClick={onClose}
+                  >
+                    {t("devices.link.openPage")}
+                  </Link>
+                </span>
+              </p>
+            ))}
           />
         ) : (
           <ol className="machine-pair__steps apps-steps small">
@@ -514,21 +740,25 @@ function LinkFlow({
 /**
  * "Open the agentes.chat app": the link to the app on this computer (`href`; null while the link is made, or once it
  * ended), offered for as long as the dialog waits, since the person may install the app first. The browser asks
- * before it opens an app, so the words say what to choose.
+ * before it opens an app, so the words say what to choose. `connected`: the person's computers of this system that work
+ * here already, first: a browser can't tell which one it runs on, and theirs may need nothing more.
  */
 function OpenInApp({
   href,
   making,
+  connected,
   onLine,
 }: {
   href: string | null;
   making: boolean;
+  connected: ReactNode;
   onLine?: (shell?: "unix" | "windows") => void;
 }) {
   const { t } = useTranslation();
   return (
     <>
       <div className="dv-app">
+        {connected}
         <p>{t("devices.thisApp.text")}</p>
         {href ? (
           <Button asChild size="lg" variant="primary" block>
@@ -543,7 +773,7 @@ function OpenInApp({
       </div>
       <section className="dv-app dv-app--get" aria-labelledby="dv-app-get">
         <GroupHeading level={3} id="dv-app-get" title={t("devices.thisApp.noApp")} />
-        <DownloadWithGuide onLine={onLine} />
+        <DownloadWithGuide />
         <p className="small muted">{t("devices.thisApp.afterInstall")}</p>
         <p className="small muted">
           <button type="button" className="ac-link" onClick={() => onLine?.()}>
@@ -551,58 +781,6 @@ function OpenInApp({
           </button>
         </p>
       </section>
-    </>
-  );
-}
-
-/** The computer joined: its portrait, name and state, what it is, and Done. */
-function Joined({
-  joined,
-  onClose,
-}: {
-  joined: { machineId: string; name: string; request: DeviceJoinRequest };
-  onClose: () => void;
-}) {
-  const { t } = useTranslation();
-  const { org } = useOrg();
-  const devices = useDevices(org.id);
-  const device = devices.data?.devices.find((d) => d.id === joined.machineId);
-  return (
-    <>
-      <DialogBody>
-        <div className="ac-faceline" role="status">
-          <span className="dv-pic">
-            <ComputerPortrait kind={computerKind(joined.request.os)} state="online" />
-          </span>
-          <span className="dv-connected__text">
-            <span className="dv-connected__name ac-captop">
-              {joined.name}
-              {/* Just joined and not running yet: its service is starting, not a computer gone away. */}
-              {device && (
-                <StatusPill
-                  status={device.status.kind === "offline" ? { kind: "preparing", reason: "starting" } : device.status}
-                />
-              )}
-            </span>
-            <span className="dv-connected__facts">{joinFacts(t, joined.request)}</span>
-          </span>
-        </div>
-        <p className="small muted">
-          <Link
-            to="/org/$orgId/settings/devices/$deviceId"
-            params={{ orgId: org.id, deviceId: joined.machineId }}
-            className="ac-link"
-            onClick={onClose}
-          >
-            {t("devices.link.openPage")}
-          </Link>
-        </p>
-      </DialogBody>
-      <DialogFooter>
-        <Button variant="primary" onClick={onClose}>
-          {t("devices.done")}
-        </Button>
-      </DialogFooter>
     </>
   );
 }

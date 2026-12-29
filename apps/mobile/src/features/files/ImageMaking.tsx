@@ -1,5 +1,5 @@
 import type { AgentColorName } from "@agenteschat/ui/agent/engine";
-import { useState } from "react";
+import { memo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { StyleSheet, View } from "react-native";
 import { PixelOrbit } from "@/agent/PixelOrbit";
@@ -17,7 +17,7 @@ const MAX_SIDE = 300;
  * the conversation's background), the pixel orbit and "Criando a imagem…", until the reply takes its place with the
  * picture. Its image tool says nothing until it is done, so it shows no progress.
  */
-export function ImageMaking({ color }: { color: AgentColorName }) {
+export const ImageMaking = memo(function ImageMaking({ color }: { color: AgentColorName }) {
   const { t } = useTranslation();
   const c = useColors();
   const [width, setWidth] = useState(0);
@@ -31,7 +31,7 @@ export function ImageMaking({ color }: { color: AgentColorName }) {
         style={[styles.box, { width: side, height: side, backgroundColor: c.bg, borderColor: c.line2 }]}
       >
         <Dither kind="forming" tones={softTones(color, c.bg)} pixel={3} style={StyleSheet.absoluteFill} />
-        <View style={styles.label} importantForAccessibility="no-hide-descendants">
+        <View style={styles.label} aria-hidden>
           <PixelOrbit color={color} size={14} />
           <Text variant="caption" tone="muted">
             {t("files.imageMaking")}
@@ -40,7 +40,7 @@ export function ImageMaking({ color }: { color: AgentColorName }) {
       </View>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   wrap: { alignSelf: "stretch" },

@@ -79,7 +79,7 @@ const partners = createRoute({
   tags: ["Public"],
   summary: "Join the partner program's waiting list",
   description:
-    "Public, from the landing page's partner page (`LANDING_URL` or our origin, JSON only). Sending it again with the same email updates the entry; no confirmation email. `answers` holds the form's other questions, each key (`a-z0-9_`) to a text or to the options picked. Guarded by the bot check when this server has one.",
+    "Public, from the landing page's partner page (`LANDING_URL` or our origin, JSON only). A new entry gets one email that says the application arrived. Sending it again with the same email updates the entry and emails nothing. `answers` holds the form's other questions, each key (`a-z0-9_`) to a text or to the options picked. Guarded by the bot check when this server has one.",
   request: {
     body: {
       required: true,
@@ -149,7 +149,7 @@ export function registerWaitlist(api: OpenAPIHono, deps: AppDeps) {
     if (!(await rateLimiter.consume(`waitlist:${ip}`, JOIN_PER_IP)).allowed)
       return apiError(c, 429, "rate_limited", "Too many requests. Try again later.");
     // Before the total, so refused bots don't spend it.
-    const refused = await humanCheckRefusal(humanCheck, c.req.raw.headers, "waitlist", config.TRUSTED_PROXIES);
+    const refused = await humanCheckRefusal(humanCheck, deps.db, c.req.raw.headers, "waitlist", config.TRUSTED_PROXIES);
     if (refused) return apiError(c, 403, refused.code, refused.message);
     const { email, locale } = c.req.valid("json");
     if (!(await rateLimiter.consume("waitlist:all", JOIN_TOTAL)).allowed)
@@ -177,11 +177,11 @@ export function registerWaitlist(api: OpenAPIHono, deps: AppDeps) {
     const ip = requestLimitIp(c.req.raw.headers, config.TRUSTED_PROXIES);
     if (!(await rateLimiter.consume(`partner-waitlist:${ip}`, JOIN_PER_IP)).allowed)
       return apiError(c, 429, "rate_limited", "Too many requests. Try again later.");
-    const refused = await humanCheckRefusal(humanCheck, c.req.raw.headers, "waitlist", config.TRUSTED_PROXIES);
+    const refused = await humanCheckRefusal(humanCheck, deps.db, c.req.raw.headers, "waitlist", config.TRUSTED_PROXIES);
     if (refused) return apiError(c, 403, refused.code, refused.message);
     if (!(await rateLimiter.consume("partner-waitlist:all", JOIN_TOTAL)).allowed)
       return apiError(c, 429, "rate_limited", "Too many requests. Try again later.");
-    await joinPartnerWaitlist(deps.db, c.req.valid("json"));
+    await joinPartnerWaitlist(deps.db, { ...c.req.valid("json"), publicUrl: config.PUBLIC_URL });
     return c.json({ ok: true as const }, 202);
   });
 }

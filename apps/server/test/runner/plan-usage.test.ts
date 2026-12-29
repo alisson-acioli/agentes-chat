@@ -19,6 +19,7 @@ import {
   claudeUsage,
   codexUsage,
   fetchPlanKeyUsage,
+  oldestRead,
   probeClaudeUsage,
   probeCodexUsage,
   usageCrossed,
@@ -79,10 +80,10 @@ test("a turn's rate_limit_event: its window replaced (a fraction ×100), the lim
     source: "turn",
     at,
   });
-  // Another window joins; a percentage stays one; the limit hit.
+  // Another window joins, full (a fraction of 1); the limit hit.
   const week = withRateLimit(
     first ?? undefined,
-    { status: "rejected", rateLimitType: "seven_day", utilization: 100 },
+    { status: "rejected", rateLimitType: "seven_day", utilization: 1 },
     NOW,
   );
   expect(week?.windows.map((w) => [w.kind, w.usedPercent])).toEqual([
@@ -104,6 +105,11 @@ test("a turn's rate_limit_event: its window replaced (a fraction ×100), the lim
   expect(
     withRateLimit(undefined, { status: "allowed", rateLimitType: "overage", utilization: 0.3 }, NOW)?.windows,
   ).toEqual([{ kind: "other", label: "Extra usage", usedPercent: 30 }]);
+  // Every utilization is a fraction: 1% is 0.01, and past the limit (1.2) is full, never 1%.
+  const used = (utilization: number) =>
+    withRateLimit(undefined, { status: "allowed", rateLimitType: "five_hour", utilization }, NOW)?.windows[0]
+      ?.usedPercent;
+  expect([used(0.01), used(1), used(1.2), used(0)]).toEqual([1, 100, 100, 0]);
   expect(
     withRateLimit(undefined, { status: "allowed", rateLimitType: "seven_day_overage_included", utilization: 0.5 }, NOW)
       ?.windows[0]?.kind,
@@ -146,6 +152,53 @@ test("a turn's rate_limit_event below every warning: each window's reading (unif
   expect(withRateLimit(undefined, { status: "allowed", unifiedWindows: { five_hour: { resetsAt: RESET } } }, NOW)).toBe(
     null,
   );
+});
+
+test("a window a turn's event didn't name keeps the time it was read: a fresh 5 hours never makes an old week fresh", () => {
+  const H = 3600_000;
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const five = (u: number) => ({ five_hour: { utilization: u, resetsAt: RESET } });
+  const first = withRateLimit(
+    undefined,
+    {
+      status: "allowed",
+      unifiedWindows: { ...five(0.1), seven_day: { utilization: 0.73, resetsAt: RESET + 500_000 } },
+    },
+    NOW,
+  );
+  const later = withRateLimit(first ?? undefined, { status: "allowed", unifiedWindows: five(0.2) }, NOW + 7 * H);
+  expect(later?.at).toBe(iso(NOW + 7 * H));
+  expect(later?.windows.find((w) => w.kind === "five_hour")?.at).toBeUndefined();
+  expect(later?.windows.find((w) => w.kind === "seven_day")).toMatchObject({ usedPercent: 73, at: iso(NOW) });
+  // Carried again: still its own first time, not the last event's.
+  const again = withRateLimit(later ?? undefined, { status: "rejected", rateLimitType: "five_hour" }, NOW + 8 * H);
+  expect(again?.windows.find((w) => w.kind === "seven_day")?.at).toBe(iso(NOW));
+  // Read again: fresh, no time of its own.
+  const read = withRateLimit(
+    again ?? undefined,
+    { status: "allowed", unifiedWindows: { seven_day: { utilization: 0.03, resetsAt: RESET + 900_000 } } },
+    NOW + 9 * H,
+  );
+  expect(read?.windows.find((w) => w.kind === "seven_day")).toEqual({
+    kind: "seven_day",
+    usedPercent: 3,
+    resetsAt: new Date((RESET + 900_000) * 1000).toISOString(),
+  });
+  // Known as of its oldest window (how often the runner may read it again).
+  expect(oldestRead(later ?? undefined)).toBe(NOW);
+  expect(oldestRead(read ?? undefined)).toBe(NOW + 8 * H);
+  expect(oldestRead(undefined)).toBe(0);
+  // On the wire a window's own time is kept only when it is older than its reading.
+  const wire = parsePlanUsage({
+    windows: [
+      { kind: "seven_day", usedPercent: 73, at: iso(NOW) },
+      { kind: "five_hour", usedPercent: 5, at: iso(NOW + 9 * H) },
+      { kind: "seven_day_opus", usedPercent: 5, at: "garbage" },
+    ],
+    source: "turn",
+    at: iso(NOW + H),
+  });
+  expect(wire?.windows.map((w) => w.at)).toEqual([iso(NOW), undefined, undefined]);
 });
 
 test("get_usage: each window 0–100 with its reset, per-model and extra usage as named windows; no plan limits → null", () => {
@@ -205,6 +258,80 @@ test("Codex's rate limits: windows told apart by their length, else primary is t
   expect(codexUsage({ primary: null, secondary: null }, "turn", NOW)).toBeNull();
 });
 
+/** `account/rateLimits/read`'s `rateLimits` as Codex 0.172.0 serializes `RateLimitSnapshot`: every field, null or not. */
+const codexLimits = (over: Record<string, unknown> = {}) => ({
+  limitId: "codex",
+  limitName: null,
+  normalModelSlug: null,
+  primary: { usedPercent: 100, windowDurationMins: 10080, resetsAt: RESET },
+  secondary: null,
+  credits: { hasCredits: true, unlimited: false, balance: "1250.4" },
+  individualLimit: null,
+  spendControlReached: false,
+  planType: "pro",
+  rateLimitReachedType: null,
+  ...over,
+});
+
+test("Codex's credits: what is left, unlimited, none, and a workspace's spend cap that closes them", () => {
+  const credits = (over?: Record<string, unknown>, source: "turn" | "probe" = "probe", prev?: PlanUsage) =>
+    codexUsage(codexLimits(over), source, NOW, prev)?.credits;
+  const some = { left: true, balance: 1250.4 };
+  expect(credits()).toEqual(some);
+  // The backend names the full window's type with credits still on: they are used all the same.
+  expect(credits({ rateLimitReachedType: "rate_limit_reached" })).toEqual(some);
+  expect(credits({ credits: { hasCredits: false, unlimited: true, balance: null } })).toEqual({
+    left: true,
+    unlimited: true,
+  });
+  expect(credits({ credits: null })).toEqual({ left: false });
+  expect(credits({ spendControlReached: true })).toMatchObject({ left: false });
+  expect(
+    credits({ individualLimit: { limit: "25000", used: "25000", remainingPercent: 0, resetsAt: RESET } }),
+  ).toMatchObject({ left: false });
+  expect(credits({ rateLimitReachedType: "workspace_member_usage_limit_reached" })).toEqual({
+    left: false,
+    balance: 1250.4,
+  });
+  expect(credits({ rateLimitReachedType: "workspace_owner_credits_depleted" })).toMatchObject({
+    left: false,
+    ended: true,
+  });
+  // A turn's update is sparse: no word on credits keeps what was read, and says nothing when nothing was.
+  const read = codexUsage(codexLimits(), "probe", NOW) as PlanUsage;
+  expect(credits({ credits: null, spendControlReached: null }, "turn", read)).toEqual(some);
+  expect(credits({ credits: null, spendControlReached: null }, "turn")).toBeUndefined();
+  // A turn's headers carry credits but never the spend cap: a cap the full read saw holds, and a turn opens nothing.
+  const capped = codexUsage(codexLimits({ spendControlReached: true }), "probe", NOW) as PlanUsage;
+  expect(credits({ spendControlReached: null }, "turn", capped)).toMatchObject({ left: false });
+  expect(credits({ spendControlReached: null }, "turn")).toMatchObject({ left: false });
+  // Spent to the end with the week full: they ran out, until there are some again. Never had any: they didn't.
+  const none = { credits: { hasCredits: false, unlimited: false, balance: "0" } };
+  const spent = codexUsage(codexLimits(none), "turn", NOW, read) as PlanUsage;
+  expect(spent.credits).toEqual({ left: false, balance: 0, ended: true });
+  expect(credits(none, "probe", spent)).toEqual({ left: false, balance: 0, ended: true });
+  expect(credits(none)).toEqual({ left: false, balance: 0 });
+  expect(usageCrossed(read, spent)).toBe(true);
+  // The server takes them as they are.
+  expect(parsePlanUsage(spent)).toEqual(spent);
+});
+
+test("a Codex turn's update is sparse and per bucket: the week read before stays, and another bucket's says nothing", () => {
+  const week = { usedPercent: 100, windowDurationMins: 10080, resetsAt: RESET };
+  const hours = (usedPercent: number) => ({ usedPercent, windowDurationMins: 300, resetsAt: RESET });
+  const read = codexUsage(codexLimits({ primary: hours(40), secondary: week }), "probe", NOW - 60_000) as PlanUsage;
+  // The plan's bucket names its 5 hours alone: the full week stays, read when it was.
+  const turn = codexUsage(codexLimits({ primary: hours(8), secondary: null }), "turn", NOW, read) as PlanUsage;
+  expect(turn.windows).toEqual([
+    { kind: "seven_day", usedPercent: 100, resetsAt: new Date(RESET * 1000).toISOString(), at: read.at },
+    { kind: "five_hour", usedPercent: 8, resetsAt: new Date(RESET * 1000).toISOString() },
+  ]);
+  expect(oldestRead(turn)).toBe(Date.parse(read.at));
+  // A model with limits of its own reports its bucket: never in place of the plan's windows.
+  const other = codexLimits({ limitId: "codex_other_model", primary: hours(8), secondary: hours(3) });
+  expect(codexUsage(other, "turn", NOW, read)).toBeNull();
+});
+
 /** Google's usage panel for an Antigravity sign-in, line by line: every percentage is what is left. */
 const agyPanel = (gemini: { week: number; five: number }, argon = 100, info = "", color = (s: string) => s) =>
   [
@@ -253,6 +380,29 @@ test("Antigravity's panel: every percentage is what is left; only Gemini's group
     { kind: "seven_day", usedPercent: 30 },
     { kind: "five_hour", usedPercent: 10 },
   ]);
+});
+
+test("Antigravity's rows: Gemini's group is the plan's wherever the CLI lists it, a row that says used counts up, an unstarted quota resets never", () => {
+  // Another model group listed first: its spent five hours are its own, never the whole plan's.
+  const report = [
+    "Claude and GPT models\tWeekly Limit Remaining\t40%\t2030-01-05T10:00:00Z",
+    "Claude and GPT models\tFive Hour Limit Remaining\t0%\t2030-01-01T13:00:00Z",
+    "Gemini Models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z",
+    "Gemini Models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z",
+    "",
+  ].join("\n");
+  const usage = antigravityUsage(report, "probe", NOW) as PlanUsage;
+  expect(usage.windows).toEqual([
+    { kind: "other", label: "Claude and GPT models · 7d", usedPercent: 60, resetsAt: "2030-01-05T10:00:00.000Z" },
+    { kind: "other", label: "Claude and GPT models · 5h", usedPercent: 100, resetsAt: "2030-01-01T13:00:00.000Z" },
+    { kind: "seven_day", usedPercent: 0 },
+    { kind: "five_hour", usedPercent: 0 },
+  ]);
+  expect(planState(usage, NOW)).toEqual({ state: "ok", until: null, used: 0 });
+  // A row whose quota says "used" is counted up, as the panel's lines are.
+  expect(
+    antigravityUsage("Gemini Models\tFive Hour Limit Used\t0%\t2030-01-01T13:00:00Z", "probe", NOW)?.windows,
+  ).toEqual([{ kind: "five_hour", usedPercent: 0, resetsAt: "2030-01-01T13:00:00.000Z" }]);
 });
 
 test("people hear at once only when a limit is hit or cleared or a window crosses 80, 90 (its bar turns red) or 100", () => {
@@ -539,7 +689,10 @@ test.if(posix)("Codex's probe: account/rateLimits/read on a short-lived app-serv
   ]);
   const rpc = logged(log).flatMap((l) => (typeof l.rpc === "string" ? [l.rpc] : []));
   expect(rpc).toEqual(["initialize", "account/rateLimits/read"]);
-  const pid = Number(logged(log).find((l) => l.start === "app-server")?.pid);
+  const started = logged(log).find((l) => l.start === "app-server");
+  // Open a second or two: with plugins on, it would begin the account's downloads and cut them short each time.
+  expect(started?.args).toEqual(["app-server", "-c", "features.plugins=false"]);
+  const pid = Number(started?.pid);
   await waitFor(() => !alive(pid));
 });
 
@@ -600,6 +753,18 @@ test.if(posix)(
     expect(probes()).toHaveLength(3);
   },
 );
+
+test.if(posix)("probes: Devin's and the other CLIs' never run one, nor a computer's own Gemini sign-in", async () => {
+  const kinds = ["antigravity", "devin", "cursor", "grok", "opencode"] as const;
+  const fake = [process.execPath, FAKE_CLAUDE];
+  const { m, home, probes } = manager({ commands: Object.fromEntries(kinds.map((k) => [k, fake])) });
+  const ids = kinds.map((_, n) => `0193eeee-0000-7000-8000-00000000020${n}`);
+  for (const [n, k] of kinds.entries())
+    if (k !== "antigravity") mkdirSync(path.join(home, "accounts", k, ids[n] as string), { recursive: true });
+  m.probeUsage([...ids, ...kinds.map((k) => OWN_USAGE_ID[k])]);
+  await new Promise((r) => setTimeout(r, 300));
+  expect(probes()).toHaveLength(0);
+});
 
 test.if(posix)("probes: at most two at a time", async () => {
   process.env.FAKE_CLAUDE_USAGE = "hang";

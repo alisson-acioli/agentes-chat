@@ -4,7 +4,11 @@
  * draws it on a canvas (`engine.ts`); the phone app reproduces it in a shader
  * and tests it against these functions (ADR 0035).
  */
-import { type AgentColorName, EYE_COLOR, gradientOf, spriteBody, spriteGrid } from "../agent/engine.js";
+import { type AgentColorName, DEFAULT_SKY, EYE_COLOR, gradientOf, spriteBody, spriteGrid } from "../agent/engine.js";
+import { BAYER, bayerAt } from "./bayer";
+
+// The dither lives on its own (`./bayer.ts`) so code shared with the client can take it without the agents' engine.
+export { BAYER, bayerAt };
 
 /* ---------- tones ---------- */
 
@@ -61,10 +65,14 @@ export function pixelOf(color: string): number {
   return ((255 << 24) | (b << 16) | (g << 8) | r) >>> 0;
 }
 
-/** A full sky in an agent's color: deep to near white (sky → the landing's tones). */
+/**
+ * A full sky in an agent's color: deep to near white. `sky` is the landing's own, unless the workspace has an accent
+ * (`setSkyColors`): its agents wear that, and so does the sky over their computers.
+ */
 export function agentTones(color: AgentColorName = "sky"): string[] {
-  if (color === "sky") return SKY_TONES;
-  const [top, bottom] = gradientOf(color);
+  const pair = gradientOf(color);
+  if (pair === DEFAULT_SKY) return SKY_TONES;
+  const [top, bottom] = pair;
   const deep = mix(bottom, "#000000", 0.42);
   return [
     deep,
@@ -107,6 +115,15 @@ export function softTones(color: AgentColorName, surface: string): string[] {
   ];
 }
 
+/**
+ * An agent's call tile with its camera off: the soft version, quieter still, so its face reads in front of it. Each
+ * step is near its neighbour (a faint dither) and the deepest is about half way into the color.
+ */
+export function callTones(color: AgentColorName, surface: string): string[] {
+  const [top] = gradientOf(color);
+  return [0, 0.06, 0.12, 0.2, 0.3, 0.42, 0.55].map((k) => (k ? mix(surface, top, k) : surface));
+}
+
 /** Eyes are white on every agent, everywhere (the agent engine). */
 export const EYE = EYE_COLOR;
 
@@ -118,12 +135,6 @@ export const spriteTone = (color: AgentColorName = "sky") => spriteBody(color);
 /** A soft blob added to the field: [x, y, spread, strength] in 0..1 units of the panel. */
 export type SkyBlob = [x: number, y: number, spread: number, strength: number];
 
-/** Bayer 4×4 thresholds (row-major), each in 0..1. */
-export const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map((v) => (v + 0.5) / 16);
-
-/** The dither threshold at sky pixel (x, y). */
-export const bayerAt = (x: number, y: number) => BAYER[((y & 3) << 2) | (x & 3)] ?? 0.5;
-
 /** `f` plus the blobs at sky pixel (x, y) of a `w`×`h` field (distances in units of the height). */
 export function blobsAt(blobs: readonly SkyBlob[], x: number, y: number, w: number, h: number, f = 0): number {
   const inv = 1 / h;
@@ -133,13 +144,6 @@ export function blobsAt(blobs: readonly SkyBlob[], x: number, y: number, w: numb
     f += b[3] * Math.exp(-(dx * dx + dy * dy) / b[2]);
   }
   return f;
-}
-
-/** The pointer light at (x, y): `strength` at its center (lx, ly), fading over `radius` sky pixels. */
-export function lightAt(x: number, y: number, lx: number, ly: number, strength: number, radius: number): number {
-  const dx = x - lx;
-  const dy = y - ly;
-  return strength * Math.exp(-(dx * dx + dy * dy) * (1 / (radius * radius)));
 }
 
 /**
@@ -193,6 +197,10 @@ export interface SkyFrame {
   h: number;
   t: number;
   tones: number[];
+  /** Held still (reduced motion, or nobody looking): what it draws from a clock of its own draws one fixed moment. */
+  still: boolean;
+  /** The pointer in this sky's pixels, and the seconds since it last moved (Infinity before it ever does). */
+  pointer?: { x: number; y: number; idle: number };
 }
 
 /** Whether a pixel agent at (x, y), `k` sky pixels per sprite pixel, comes within `pad` sky pixels of any box. */

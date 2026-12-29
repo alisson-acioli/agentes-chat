@@ -44,6 +44,8 @@ export interface WorkspaceRow {
   id: string;
   name: string;
   logo: string | null;
+  /** Its accent "#rrggbb" (ADR 0193); absent or null: none, or not known (another server through the desktop app). */
+  accent?: string | null | undefined;
   unread: number;
   /** The workspace open now. */
   current: boolean;
@@ -82,13 +84,19 @@ export interface WorkspaceGroup {
 /** How a server reads in the menu: agentes.chat for the Cloud, its host otherwise. */
 export const serverLabel = (server: string) => (server === CLOUD_SERVER ? "agentes.chat" : serverHost(server));
 
+/** A way to a workspace in the menus' Add workspace (ADR 0154, addendum of 2026-12-17). */
+export type AddWay = "create" | "server" | "account";
+
 /**
- * Whether the workspace menus offer New workspace, made on the server open now: when the person may make one there (on
- * agentes.chat Cloud, while sign-up is by invitation, only an invitation does, ADR 0078). In the desktop app (`groups`)
- * on agentes.chat, Add workspace makes one instead; its window can't make one on a server of one's own.
+ * The ways Add workspace offers, in order: Create a workspace on the server open now, when the person may make one there
+ * (on agentes.chat Cloud, while sign-up is by invitation, only an invitation does, ADR 0078); in the desktop app, another
+ * server, through the app's own window (ADR 0154); another account on this server (ADR 0183).
  */
-export const offersNewWorkspace = (canCreateWorkspace: boolean | undefined, groups: WorkspaceGroup[] | null) =>
-  canCreateWorkspace !== false && !groups?.some((g) => g.here && g.cloud && g.desktop);
+export const addWays = (canCreateWorkspace: boolean | undefined, groups: WorkspaceGroup[]): AddWay[] => [
+  ...(canCreateWorkspace !== false ? ["create" as const] : []),
+  ...(groups.some((g) => g.desktop) ? ["server" as const] : []),
+  "account",
+];
 
 /**
  * This server's group first (its workspaces from `me`, its counts from `/me/unread` when it answered), then the other
@@ -102,7 +110,7 @@ export function workspaceGroups(input: {
   thisComputer?: boolean;
   /** In the desktop app (the default, as before accounts). */
   desktop?: boolean;
-  orgs: { id: string; name: string; logo?: string | null }[];
+  orgs: { id: string; name: string; logo?: string | null; accent?: string | null }[];
   currentOrgId: string;
   unread: { orgId: string; unread: number }[] | null;
   /** The accounts signed in on this browser, the current one included; empty: only the current one is known. */
@@ -138,6 +146,7 @@ export function workspaceGroups(input: {
       id: o.id,
       name: o.name,
       logo: o.logo ?? null,
+      accent: o.accent,
       unread: counts.get(o.id) ?? 0,
       current: o.id === input.currentOrgId,
     })),
@@ -152,6 +161,7 @@ export function workspaceGroups(input: {
         id: o.id,
         name: o.name,
         logo: o.logo ?? null,
+        accent: o.accent,
         unread: unread.get(o.id) ?? 0,
         current: false,
       })),

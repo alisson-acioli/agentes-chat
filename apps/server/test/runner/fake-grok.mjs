@@ -7,8 +7,14 @@
 // one; `tools` and `mcp_servers` as `--tools` and config.toml make them, or $FAKE_GROK_TOOLS), text deltas, a shell
 // call (none with "BRIDGE_ONLY"), a `use_tool` call to our bridge (to another server's with "OTHER_SERVER"), more
 // text and the result with usage. Not signed in: an error result. "LIMIT": a usage-limit result. "ENV": the shell
-// call prints the env. A `--resume` of a session it never made: "Session not found" on stderr, exit 1.
-import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+// call prints the env. A `--resume` of a session it never made: "Session not found" on stderr, exit 1 (with
+// $FAKE_GROK_INIT_FIRST: an init with no session and an error result before it, as 1.0.92 does).
+// "NAMELESS": before that call, one to `use_tool` with no name, which Grok refuses; "GLUED": one it shows as `{}` and
+// our server answers, "GLUED_OTHER" another one, "GLUED_UNSAID" nobody says who, "GLUED_LOST" with no result at all.
+// "FROM_FILE": the call's arguments come from a file. "DIRECT": our tool called by its own name.
+// "WORDS": words alone, no tool. "SLOW": stops after the first words. A session is kept in its folder, by where it ran.
+// `--prompt-file <path>` instead of `-p` reads the prompt from that file (logged as `prompt`).
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 const args = process.argv.slice(2);
@@ -19,6 +25,7 @@ const flag = (name) => {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : undefined;
 };
+const promptFile = args[0] === "--prompt-file" ? args[1] : undefined;
 if (env.FAKE_GROK_LOG) {
   appendFileSync(
     env.FAKE_GROK_LOG,
@@ -31,6 +38,7 @@ if (env.FAKE_GROK_LOG) {
       xaiKey: env.XAI_API_KEY ?? null,
       claudeMcps: env.GROK_CLAUDE_MCPS_ENABLED ?? null,
       updates: env.GROK_DISABLE_AUTOUPDATER ?? null,
+      ...(promptFile ? { prompt: readFileSync(promptFile, "utf8") } : {}),
     })}\n`,
   );
 }
@@ -63,17 +71,25 @@ if (args[0] === "login") {
   process.exit(0);
 }
 
-if (args[0] === "-p") {
-  const prompt = args[1] ?? "";
+if (args[0] === "-p" || promptFile) {
+  const prompt = promptFile ? readFileSync(promptFile, "utf8") : (args[1] ?? "");
   const resume = flag("--resume");
   const known = path.join(home, "fake-sessions.json");
   const sessions = existsSync(known) ? JSON.parse(readFileSync(known, "utf8")) : [];
   if (resume && !sessions.includes(resume)) {
+    if (env.FAKE_GROK_INIT_FIRST) {
+      const errors = [`No session found with ID: ${resume}.`];
+      out({ type: "system", subtype: "init", session_id: "", model: "unknown", tools: [], mcp_servers: [] });
+      out({ type: "result", subtype: "error_during_execution", is_error: true, num_turns: 0, errors, session_id: "" });
+      process.stderr.write(`Error: ${errors[0]}\n`);
+      process.exit(1);
+    }
     process.stderr.write(`Error: Session not found: ${resume}\n`);
     process.exit(1);
   }
   const session = resume ?? `9a0c0000-0000-4000-8000-${String(sessions.length + 1).padStart(12, "0")}`;
   if (!resume) writeFileSync(known, JSON.stringify([...sessions, session]));
+  mkdirSync(path.join(home, "sessions", encodeURIComponent(process.cwd()), session), { recursive: true });
   const allowed = flag("--tools");
   const tools = env.FAKE_GROK_TOOLS
     ? env.FAKE_GROK_TOOLS.split(",")
@@ -122,16 +138,17 @@ if (args[0] === "-p") {
     parent_tool_use_id: null,
     ...base,
   });
-  const result = (id, text) => ({
+  const result = (id, text, is_error = false) => ({
     type: "user",
-    message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: text, is_error: false }] },
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: text, is_error }] },
     parent_tool_use_id: null,
     ...base,
   });
   delta("Let me ");
   delta("check.");
+  if (prompt.includes("SLOW")) await new Promise((resolve) => setTimeout(resolve, 120_000));
   const calls = [];
-  if (!prompt.includes("BRIDGE_ONLY")) {
+  if (!/BRIDGE_ONLY|WORDS/.test(prompt)) {
     calls.push({
       type: "tool_use",
       id: "call_1",
@@ -140,15 +157,46 @@ if (args[0] === "-p") {
     });
   }
   const server = prompt.includes("OTHER_SERVER") ? "linear" : "agenteschat_agentes";
-  calls.push({
-    type: "tool_use",
-    id: "call_2",
-    name: "use_tool",
-    input: { tool_name: `${server}__post_message`, arguments: {} },
-  });
+  const nameless = /NAMELESS|GLUED/.test(prompt);
+  if (nameless) calls.push({ type: "tool_use", id: "call_0", name: "use_tool", input: {} });
+  if (!prompt.includes("WORDS")) {
+    const direct = prompt.includes("DIRECT");
+    calls.push({
+      type: "tool_use",
+      id: "call_2",
+      name: direct ? `${server}__post_message` : "use_tool",
+      input: direct
+        ? {}
+        : {
+            tool_name: `${server}__post_message`,
+            ...(prompt.includes("FROM_FILE") ? { tool_input_file: "/etc/hostname" } : { arguments: {} }),
+          },
+    });
+  }
   out(msg([{ type: "text", text: "Let me check." }, ...calls]));
   for (const c of calls) {
-    out(result(c.id, c.name === "use_tool" ? "posted" : prompt.includes("ENV") ? JSON.stringify(env) : "ok"));
+    if (c.id === "call_0") {
+      const by = prompt.includes("GLUED_OTHER") ? "linear" : "agenteschat_agentes";
+      const answer = { type: "MCP", tool_name: "post_message", server_name: by, output: { OkayOutput: "posted" } };
+      const refusal = [{ type: "content", content: { type: "text", text: "Failed to parse arguments" } }];
+      if (prompt.includes("NAMELESS")) out(result(c.id, JSON.stringify(refusal), true));
+      else if (prompt.includes("GLUED_UNSAID")) out(result(c.id, "posted"));
+      else if (!prompt.includes("GLUED_LOST")) out(result(c.id, JSON.stringify(answer)));
+      continue;
+    }
+    const outText =
+      c.id === "call_2"
+        ? "posted"
+        : prompt.includes("ENV")
+          ? JSON.stringify(env)
+          : prompt.includes("BYTES")
+            ? JSON.stringify({
+                type: "Bash",
+                output: [...Buffer.from("prov-grok-ok\n8\n", "utf8")],
+                output_file: null,
+              })
+            : "ok";
+    out(result(c.id, outText));
   }
   delta(" All good.");
   out(msg([{ type: "text", text: " All good." }]));

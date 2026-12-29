@@ -11,13 +11,16 @@ import {
   askRunStatus,
   createFakeJudge,
   createSetStatusToolSource,
+  drainOutbox,
   followWork,
   listMembers,
   loadAgentStatuses,
   memberPresence,
   memberStatus,
+  openDm,
   postPersonMessage,
   setMyStatus,
+  soleStatusPick,
   startRunStatus,
   statusCandidates,
   touchLastSeen,
@@ -180,9 +183,15 @@ test("set_status: the agent's line lasts while its run does (or its minutes), bu
   if (!tool) throw new Error("no tool");
   const run = await runOf(f);
 
-  await tool.execute({ text: "Rodando a migração", emoji: "🛠️", busy: true }, ctxOf(f, run.id));
+  await tool.execute({ text: "Rodando a migração", icon: "code", busy: true }, ctxOf(f, run.id));
   let s = await presenceOf(f);
-  expect(s).toMatchObject({ presence: "busy", status: { text: "Rodando a migração", emoji: "🛠️", until: null } });
+  expect(s).toMatchObject({
+    presence: "busy",
+    status: { text: "Rodando a migração", emoji: null, icon: "code", until: null },
+  });
+  // A name off our list (an emoji) reads as none: the apps draw the line's own icon.
+  await tool.execute({ text: "Rodando a migração", icon: "🛠️" }, ctxOf(f, run.id));
+  expect((await presenceOf(f))?.status).toMatchObject({ emoji: null, icon: null });
   expect(events.at(-1)?.event).toMatchObject({ type: "agent.status", agentId: f.agent.id });
 
   await finish(f, run.id);
@@ -218,6 +227,31 @@ test("a running run whose worker died stops counting at once: no line, and the a
   expect(s?.status).toBeNull();
 });
 
+test("a run whose only line is its task's shows it at once; a sole line of where it answers or a tool waits for Jev", () => {
+  const one = (kind: "task" | "mission" | "channel" | "browsing") => [{ key: "c0", kind, subject: "x", text: "x" }];
+  expect(soleStatusPick(one("task"))).toEqual({ line: "c0", heavy: 0, worth: 1 });
+  expect(soleStatusPick(one("mission"))?.line).toBe("c0");
+  // Whether "Answering in #general" or "Browsing" is worth a line depends on the message: a quick reply says nothing.
+  expect(soleStatusPick(one("channel"))).toBeNull();
+  expect(soleStatusPick(one("browsing"))).toBeNull();
+  expect(soleStatusPick([...one("task"), { key: "c1", kind: "channel", subject: "g", text: "g" }])).toBeNull();
+});
+
+test("a run on a task in a DM shows the task's line at once, without asking Jev", async () => {
+  f = await setup();
+  const judge = f.context.judge as ReturnType<typeof createFakeJudge>;
+  const [issue] = await f.db
+    .insert(schema.issues)
+    .values({ orgId: f.org.id, number: 1, title: "Login", createdByType: "person", createdById: f.owner.id })
+    .returning();
+  const dm = await openDm(f.db, f.owner.id, f.org.id, { agentId: f.agent.id });
+  await postPersonMessage({ db: f.db, pubsub: f.pubsub }, f.owner.id, f.org.id, dm.id, { body: "oi" });
+  await f.db.update(schema.agentRuns).set({ issueId: issue?.id ?? null });
+  await drainOutbox(f.db, f.handlers);
+  expect(judge.calls.map((c) => c.kind)).not.toContain("agent_status");
+  expect((await f.db.select().from(schema.agents).where(eq(schema.agents.id, f.agent.id)))[0]?.statusKind).toBe("task");
+});
+
 test("a waiting run says what it waits on, and keeps the agent online, not busy", async () => {
   f = await setup();
   const run = await runOf(f, { status: "waiting_approval" });
@@ -245,6 +279,46 @@ test("the run's line: public channels by name, nothing for a private conversatio
   const lines = await statusCandidates(f.db, run, []);
   expect(lines.map((l) => [l.kind, l.subject])).toEqual([["channel", f.general.name]]);
   expect(await statusCandidates(f.db, { ...run, channelId: crypto.randomUUID() }, [])).toEqual([]);
+});
+
+test("the run's line names a routine only when everyone may see where it reports", async () => {
+  f = await setup();
+  const dm = await openDm(f.db, f.owner.id, f.org.id, { agentId: f.agent.id });
+  const [secret] = await f.db
+    .insert(schema.channels)
+    .values({ orgId: f.org.id, name: "segredo", visibility: "private", createdByUserId: f.owner.id })
+    .returning();
+  const run = await runOf(f);
+  const tag = { id: crypto.randomUUID(), name: "Relatório", runId: crypto.randomUUID() };
+  const named = async (runIn: string, meta: Record<string, unknown>) => {
+    await f.db.update(schema.messages).set({ meta }).where(eq(schema.messages.id, run.triggerMessageId));
+    const lines = await statusCandidates(f.db, { ...run, channelId: runIn, background: true }, []);
+    return lines.some((l) => l.kind === "routine" && l.subject === tag.name);
+  };
+  // A firing runs in a room of the routine's own, never where it reports.
+  const fired = (reportsTo: string, extra: Record<string, unknown> = {}) =>
+    named(crypto.randomUUID(), {
+      routine: tag,
+      routineBrief: {
+        routineId: tag.id,
+        routineRunId: tag.runId,
+        name: tag.name,
+        deliverTo: { channelId: reportsTo, threadId: null },
+        ...extra,
+      },
+    });
+  expect(await fired(f.general.id)).toBe(true);
+  expect(await fired(dm.id)).toBe(false);
+  expect(await fired(secret?.id ?? "")).toBe(false);
+  // A Drive file's routine reports to its creator's DM only for want of a conversation.
+  expect(await fired(dm.id, { toDrive: true })).toBe(true);
+  // A widget's routine is named by the widget's title, which may sit on a board closed to who reads the line.
+  const widget = { widgetId: crypto.randomUUID(), dashboardId: crypto.randomUUID() };
+  expect(await fired(dm.id, { widget })).toBe(false);
+  expect(await fired(f.general.id, { widget })).toBe(false);
+  // Called by a message the routine tagged: that conversation is where it reports.
+  expect(await named(f.general.id, { routine: tag })).toBe(true);
+  expect(await named(dm.id, { routine: tag })).toBe(false);
 });
 
 test("Jev's pick shows only when worth it; its weight sets busy; without Jev only a task line; own words kept", async () => {
@@ -419,7 +493,21 @@ test("an agent idle for weeks reads as idle since then; only one with no finishe
   expect((await presenceOf(f))?.presence).toBe("away");
 });
 
-test("the right hand never idles away: it is where the workspace's people come to talk to it", async () => {
+test("a run parked on an approval keeps the agent online only for a while after its last change", async () => {
+  f = await setup();
+  const run = await runOf(f, { status: "waiting_approval" });
+  expect((await presenceOf(f))?.presence).toBe("online");
+  expect(AGENT_AWAY_AFTER_MS).toBe(10 * 60_000);
+  const later = new Date(Date.now() + AGENT_AWAY_AFTER_MS + 1000);
+  expect((await presenceOf(f, later))?.presence).toBe("away");
+  // Its line still says what it waits on.
+  expect((await presenceOf(f, later))?.status).toMatchObject({ by: "wait", kind: "waiting_approval" });
+  // A change to the run (an answer came, it asked again) counts as activity.
+  await f.db.update(schema.agentRuns).set({ updatedAt: later }).where(eq(schema.agentRuns.id, run.id));
+  expect((await presenceOf(f, later))?.presence).toBe("online");
+});
+
+test("the right hand idles away like any agent", async () => {
   f = await setup({ rightHand: true });
   const [lodi] = await f.db
     .select({ id: schema.agents.id })
@@ -427,7 +515,7 @@ test("the right hand never idles away: it is where the workspace's people come t
     .where(eq(schema.agents.builtin, "right_hand"));
   const later = new Date(Date.now() + 5 * AGENT_AWAY_AFTER_MS);
   const all = await loadAgentStatuses(f.db, f.org.id, later);
-  expect(all.find((s) => s.agentId === lodi?.id)?.presence).toBe("online");
+  expect(all.find((s) => s.agentId === lodi?.id)?.presence).toBe("away");
   expect(all.find((s) => s.agentId === f.agent.id)?.presence).toBe("away");
   // Held by the operators, it is offline as any agent.
   await f.db

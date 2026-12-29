@@ -2,25 +2,39 @@ import { connectorOAuthApps } from "@agenteschat/config";
 import {
   acceptCustomSuggestion,
   CONNECTOR_EVENTS,
+  type ConnectorConnection,
   type CustomDeps,
   composioConnectorsOf,
   connectCustomServer,
   connectOverHttp,
   connectorIconFile,
   connectorListing,
+  connectorsInReview,
+  isAgentesCloud,
+  isCustom,
   listCustomServers,
   MCP_PRESETS,
   mcpPreset,
   NotFoundError,
+  ownOAuthClient,
+  presetOf,
   refreshCustomServer,
+  removeOwnOAuthClient,
   requirePermission,
   revokeConnection,
   saveCustomTools,
+  setConnectionCodingMode,
+  setOwnOAuthClient,
+  settleConnectCards,
+  syncCustomTools,
   ValidationError,
   withComposio,
 } from "@agenteschat/engine";
+import { CODING_MODES } from "@agenteschat/providers/coding";
+import { markSurface } from "@agenteschat/tokens/mark-surface";
 import { createRoute, z } from "@hono/zod-openapi";
 import { imageFile } from "../../http/image-file";
+import { trustedLoopbackOrigin } from "../../http/native-hosts";
 import {
   type AppDeps,
   body,
@@ -29,6 +43,7 @@ import {
   json,
   noContent,
   OrgParams,
+  requestLoopback,
   requireSession,
   security,
 } from "./context";
@@ -39,6 +54,28 @@ const Access = z.enum(["read", "write", "approval"]);
 const Decision = z.enum(["read", "write", "approval", "off"]);
 /** What connecting did: a new account, a new sign-in for one, or the same account again (nothing new). */
 export const Outcome = z.enum(["connected", "reconnected", "same_account"]);
+
+/** The person's own connection, which any member adds, instead of the team's (who manages connectors). */
+export const Personal = z.boolean().optional().openapi({
+  description:
+    "The person's own connection, which any member adds (who manages connectors adds the team's): only they see its details, and agents use it for them. GitHub connects for the team only.",
+});
+
+/**
+ * `others=1`: also everyone else's personal connections (who manages connectors only), as read-only rows. A client
+ * that doesn't send it (an older app) never gets one, so it can't show someone's as the team's.
+ */
+export const OthersQuery = z.object({
+  others: z
+    .enum(["0", "1"])
+    .optional()
+    .openapi({ description: "`1`: also everyone else's personal ones, for who manages connectors." }),
+});
+
+const CodingMode = z.enum(CODING_MODES).openapi("CodingMode", {
+  description:
+    "A coding app's connection (ADR 0320 addendum of 2026-12-26): how much the app does on its own in a session an agent starts, `ask` asks in the app before each action, `edits` accepts file edits, `auto` (the default) lets the AI approve routine actions and ask about risky ones, `full` runs everything. When the app refuses `auto`, the session starts in `edits`, or in `ask` if it refuses that too, never in anything looser. When it refuses `full`, it starts in the app's own default.",
+});
 
 const CustomServer = z
   .object({
@@ -60,6 +97,10 @@ const CustomServer = z
     via: z.literal("composio").optional().openapi({
       description: "A service through Composio (ADR 0107): its address means nothing to people, so the apps hide it.",
     }),
+    preset: z.string().optional().openapi({
+      description:
+        "The catalog id of the one-click server it is at an address of one's own (`address` in the catalog), or of its service through Composio.",
+    }),
     status: z.enum(["active", "needs_reconnect"]).openapi({
       description:
         "`needs_reconnect`: its Composio account stopped working, and agents get no tool of it until Reconectar.",
@@ -76,8 +117,11 @@ const CustomServer = z
         name: z.string(),
         description: z.string(),
         readOnlyHint: z.boolean().nullable(),
-        suggestedAccess: Access.nullable().openapi({ description: "Our suggestion until an admin decides." }),
-        access: Decision.nullable().openapi({ description: "Null = not classified yet: hidden from agents." }),
+        suggestedAccess: Access.nullable().openapi({ description: "What the classifier says." }),
+        access: Decision.nullable().openapi({
+          description:
+            "The level agents get it at; a tool comes in with one. Null only on a tool stored before that and not listed since: hidden from agents.",
+        }),
         level: Decision.openapi({ description: "The decision, else the suggestion." }),
         suggestionSource: z.enum(["annotation", "verb", "preset", "judge", "judge_failed"]).nullable().openapi({
           description: "Where the suggestion came from: the server's hints, the name's verb, or the judge.",
@@ -89,7 +133,7 @@ const CustomServer = z
         sensitive: z.boolean().openapi({ description: "May only ask for approval or be off." }),
         pending: z
           .boolean()
-          .openapi({ description: "The name couldn't decide it and no one confirmed the suggestion yet." }),
+          .openapi({ description: "Its level was a guess (it came in asking for approval) and no one set it yet." }),
         off: z.boolean(),
         nameParts: z
           .object({ verb: z.string().nullable(), words: z.array(z.string()) })
@@ -99,8 +143,30 @@ const CustomServer = z
         firstSeenAt: z.string(),
       }),
     ),
+    instructions: z
+      .object({
+        text: z.string(),
+        cut: z.boolean().openapi({ description: "The server said more than agents read: `text` ends at `maxChars`." }),
+        maxChars: z.number().int(),
+      })
+      .nullable()
+      .openapi({
+        description:
+          "What the server said in `initialize` on how to use it (MCP's `instructions`), as agents read it. Null when it said nothing, and for a reader who doesn't manage connectors.",
+      }),
+    useInstructions: z.boolean().openapi({
+      description: "Agents granted its tools get `instructions`, after their own (on unless turned off).",
+    }),
+    codingMode: CodingMode,
     reviewedAt: z.string().nullable(),
     createdAt: z.string(),
+    ownerUserId: z.string().nullable().openapi({
+      description:
+        "A personal connection's person (ADR 0099 addendum): only they see its details and give it to agents, and its tools serve runs that person is behind. Someone else's comes with its name, service and person only, to who manages connectors. Null: the team's.",
+    }),
+    agentIds: z.array(z.uuid()).optional().openapi({
+      description: "A personal connection's agents (a grant of their own on it), in the list only.",
+    }),
   })
   .openapi("CustomServer");
 
@@ -108,7 +174,22 @@ const ServerParams = OrgParams.extend({ serverId: z.uuid() });
 
 const ConnectStart = z.union([
   z.object({ status: z.literal("connected"), server: CustomServer, outcome: Outcome }),
-  z.object({ status: z.literal("oauth"), authorizeUrl: z.string() }),
+  z.object({
+    status: z.literal("oauth"),
+    authorizeUrl: z.string(),
+    via: z.literal("computer").optional().openapi({
+      description:
+        "The vendor sends the sign-in back only to an app on the person's computer: it returns through the desktop app (ADR 0299), which the person's open apps were told of (`connector.relay.arm`). Open `authorizeUrl` on that computer, or send it there with `oauth/relay-open`.",
+    }),
+    pendingId: z
+      .uuid()
+      .optional()
+      .openapi({ description: "With `via`: the sign-in, for `oauth/relay-open` and the `connector.relay.*` events." }),
+    ifRefused: z.enum(["own_app", "computer"]).optional().openapi({
+      description:
+        "What is left to try should the server's own page refuse this sign-in: `own_app`, the workspace's own app there, which it went with; `computer`, the same sign-in with `viaComputer`. Absent: only this sign-in again.",
+    }),
+  }),
   z.object({
     status: z.literal("needs_key"),
     reason: z.literal("not_approved").optional().openapi({
@@ -118,30 +199,42 @@ const ConnectStart = z.union([
       description:
         "With `not_approved`: how the server refused our registration, in its own words (`error: error_description`, at most 200 characters).",
     }),
+    cimdUnreachable: z.literal(true).optional().openapi({
+      description:
+        "With `not_approved`: the server would let in this server's client ID metadata document (ADR 0297), but `PUBLIC_URL` isn't a public https address it can fetch.",
+    }),
   }),
 ]);
+/** Shared with `POST …/connectors/{connector}/oauth/start`. */
+export const ViaComputer = z.boolean().optional().openapi({
+  description:
+    "Sign in through the person's desktop app (ADR 0299): the server's own page refused our return address. One whose registration refuses it, or a vendor known to need it, gets it anyway.",
+});
+/** The agents a first connection is for. A workspace has no limit of agents, and taking one off names all the rest. */
+export const InitialAgentIds = z.array(z.uuid()).max(10_000).optional().openapi({
+  description:
+    "The agents a new connection is for, whole (`connector:*`): every agent when absent, none with an empty list. Ids that aren't this organization's agents (your own, for a personal connection) give nothing. Connecting again what is already connected keeps its access.",
+});
 const ReconnectId = z.uuid().optional().openapi({
   description:
     "Reconectar: the account whose sign-in or key this replaces (same address; its name, tools and grants stay). Without it a new account comes in.",
 });
 
-/**
- * Custom MCP servers by URL (admins): MCP-native OAuth (discovery + dynamic
- * client registration + PKCE + resource) or an API key; tools stay hidden
- * until an admin classifies each as read, write or approval. Agents get
- * `custom:{serverId}:read` / `:write` scopes.
- */
-export function customConnectorRoutes(deps: AppDeps) {
+/** What connecting a server, or any connector, takes on this server: the same for every route and MCP tool that connects one. */
+export function customDepsOf(deps: AppDeps): CustomDeps {
   const { db, config, adapters } = deps;
-  const app = createAppRouter(deps);
-  app.use("/organizations/*", requireSession(deps.auth));
-  app.use("/connector-icons/*", requireSession(deps.auth));
   const composio = composioConnectorsOf(adapters.mail);
-  const custom: CustomDeps = {
+  return {
     db,
-    keyWrappers: [adapters.keyWrapper, ...adapters.legacyKeyWrappers],
+    keyWrappers: [adapters.keyWrapper],
     oauthApps: connectorOAuthApps(config),
+    inReview: connectorsInReview(
+      connectorOAuthApps(config),
+      isAgentesCloud(config.PUBLIC_URL),
+      config.CONNECTOR_META_ADS_APPROVED,
+    ),
     publicUrl: config.PUBLIC_URL,
+    loopbackUrl: trustedLoopbackOrigin(config),
     http: deps.extras?.http,
     resolveHost: deps.extras?.resolveHost,
     connect: withComposio(deps.extras?.mcpConnect ?? connectOverHttp, composio),
@@ -149,20 +242,53 @@ export function customConnectorRoutes(deps: AppDeps) {
     judge: deps.extras?.context?.judge,
     blobs: adapters.platformBlobs,
     log: deps.log,
+    pubsub: adapters.pubsub,
+    onConnected: (connection) => void settleConnectCards({ db, pubsub: adapters.pubsub }, connection),
   };
+}
+
+/**
+ * After an OAuth return: a server by address lists its tools, and a one-click one takes our suggested classification.
+ * A catalog connector needs neither.
+ */
+export async function afterOAuthConnected(custom: CustomDeps, connection: ConnectorConnection, userId: string) {
+  if (!isCustom(connection)) return;
+  await syncCustomTools(custom, connection).catch(() => {});
+  if (presetOf(connection)) {
+    await acceptCustomSuggestion(custom, userId, connection.orgId, connection.id).catch(() => {});
+  }
+}
+
+/**
+ * Custom MCP servers by URL (admins): MCP-native OAuth (discovery + dynamic
+ * client registration + PKCE + resource) or an API key; tools come in working
+ * at the classifier's level (approval when sensitive or a guess) and an admin
+ * changes any of them. Agents get `custom:{serverId}:read` / `:write` scopes.
+ */
+export function customConnectorRoutes(deps: AppDeps) {
+  const { db, config, adapters } = deps;
+  const app = createAppRouter(deps);
+  app.use("/organizations/*", requireSession(deps.auth));
+  app.use("/connector-icons/*", requireSession(deps.auth));
+  const composio = composioConnectorsOf(adapters.mail);
+  const custom = customDepsOf(deps);
 
   // A server's icon, for the org's members.
-  app.get("/connector-icons/:orgId/:connectionId/:file", async (c) =>
-    imageFile(
+  app.get("/connector-icons/:orgId/:connectionId/:file", async (c) => {
+    const on = markSurface(c.req.query("on"));
+    return imageFile(
       await connectorIconFile(
         { db, blobs: adapters.platformBlobs },
         c.get("user").id,
         c.req.param("orgId"),
         c.req.param("connectionId"),
         c.req.param("file"),
+        on,
       ),
-    ),
-  );
+      // Its name is the file's hash, but how it is drawn for a surface can change with the server.
+      on && { "cache-control": "private, max-age=86400" },
+    );
+  });
 
   app.openapi(
     createRoute({
@@ -171,10 +297,18 @@ export function customConnectorRoutes(deps: AppDeps) {
       tags,
       security,
       summary: "Custom MCP servers and their tools",
-      request: { params: OrgParams },
+      request: { params: OrgParams, query: OthersQuery },
       responses: { 200: json(z.object({ servers: z.array(CustomServer) })), ...errors },
     }),
-    async (c) => c.json({ servers: await listCustomServers(db, c.get("user").id, c.req.valid("param").orgId) }, 200),
+    async (c) =>
+      c.json(
+        {
+          servers: await listCustomServers(db, c.get("user").id, c.req.valid("param").orgId, {
+            others: c.req.valid("query").others === "1",
+          }),
+        },
+        200,
+      ),
   );
 
   app.openapi(
@@ -185,7 +319,7 @@ export function customConnectorRoutes(deps: AppDeps) {
       security,
       summary: "Connect an https MCP server: connected, OAuth to finish, or an API key is needed",
       description:
-        "A server's account is every agent's, whole (`connector:*`): its tools reach them once classified, and sensitive ones still ask for approval. The same address again is another account (\"Stripe 2\"), every agent's too; the same account again (the provider says) refreshes its sign-in (`outcome: same_account`). With `connectionId`, that account gets the new sign-in in place (`reconnected`); signing in to another account there is a 409 `connector.other_account`, and a sign-in whose account can't be checked a 409 `connector.account_unknown` (try again). `headers` (ADR 0186) are sent with every request to the server, the key's `Authorization` on top; without a key, a server that answers with them is connected by them alone, and one that asks for a sign-in is a 400 `connector.headers_with_sign_in`. A header that isn't taken is a 400 whose `params` name it (`header`, and `index`, its place in the list): `connector.header_name`, `connector.header_value`, `connector.header_reserved`, `connector.header_twice`, `connector.header_and_key` (`Authorization` beside a key), or `connector.headers_too_many`. With `connectionId` and no `headers`, saved ones that can no longer be read are a 400 `connector.headers_unreadable`: send them again, or `[]`.",
+        "A server's account is every agent's, whole (`connector:*`), or only `initialAgentIds`': its tools reach them once classified, and sensitive ones still ask for approval. The same address again is another account (\"Stripe 2\"), every agent's too; the same account again (the provider says) refreshes its sign-in (`outcome: same_account`). With `connectionId`, that account gets the new sign-in in place (`reconnected`); signing in to another account there is a 409 `connector.other_account`, and a sign-in whose account can't be checked a 409 `connector.account_unknown` (try again). `headers` (ADR 0186) are sent with every request to the server, the key's `Authorization` on top; without a key, a server that answers with them is connected by them alone, and one that asks for a sign-in is a 400 `connector.headers_with_sign_in`. A header that isn't taken is a 400 whose `params` name it (`header`, and `index`, its place in the list): `connector.header_name`, `connector.header_value`, `connector.header_reserved`, `connector.header_twice`, `connector.header_and_key` (`Authorization` beside a key), or `connector.headers_too_many`. With `connectionId` and no `headers`, saved ones that can no longer be read are a 400 `connector.headers_unreadable`: send them again, or `[]`.",
       request: {
         params: OrgParams,
         body: body(
@@ -195,6 +329,13 @@ export function customConnectorRoutes(deps: AppDeps) {
             label: z.string().max(80).optional(),
             returnTo: z.string().max(500).optional(),
             connectionId: ReconnectId,
+            personal: Personal,
+            initialAgentIds: InitialAgentIds,
+            viaComputer: ViaComputer,
+            preset: z.string().max(80).optional().openapi({
+              description:
+                "A one-click server typed at an address of one's own (`address` in the catalog): its id. The connection keeps it, so its tools are classed as that server's.",
+            }),
             headers: z
               .array(z.object({ name: z.string(), value: z.string() }))
               .optional()
@@ -209,7 +350,8 @@ export function customConnectorRoutes(deps: AppDeps) {
     }),
     async (c) => {
       const started = await connectCustomServer(
-        custom,
+        // Asked at the server's loopback origin: the sign-in comes back there (ADR 0265 §5).
+        { ...custom, atLoopback: requestLoopback(config, c.req.raw.headers) !== null },
         c.get("user").id,
         c.req.valid("param").orgId,
         c.req.valid("json"),
@@ -226,6 +368,9 @@ export function customConnectorRoutes(deps: AppDeps) {
       icon: z.string(),
       serverUrl: z.string(),
       soon: z.boolean().openapi({ description: "The vendor hasn't approved agentes.chat yet: it can't be connected." }),
+      viaComputer: z.boolean().openapi({
+        description: "It signs in through the person's desktop app (ADR 0299): the phone hands it to a computer.",
+      }),
     })
     .openapi("McpPreset");
   app.openapi(
@@ -247,6 +392,7 @@ export function customConnectorRoutes(deps: AppDeps) {
         icon: p.icon,
         serverUrl: p.serverUrl,
         soon: p.soon === true,
+        viaComputer: Boolean(p.returnsToComputer),
       }));
       return c.json({ presets }, 200);
     },
@@ -258,12 +404,21 @@ export function customConnectorRoutes(deps: AppDeps) {
       path: "/organizations/{orgId}/connectors/presets/{presetId}/connect",
       tags,
       security,
-      summary: "Connect a one-click connector (admins): returns the OAuth URL to open",
+      summary:
+        "Connect a one-click connector (the team's by admins, a personal one by any member): returns the OAuth URL to open",
       description:
         "After the OAuth, our suggested classification is applied to its tools (admins can change it). No app registration needed. Accounts and `connectionId` as in `POST …/connectors/custom`. It connects by the way the catalog lists for it (the vendor's server, or Composio, ADR 0107). A `soon` one Composio doesn't serve here is refused (400 `connector.not_approved`): its vendor hasn't approved agentes.chat yet.",
       request: {
         params: OrgParams.extend({ presetId: z.string().max(60) }),
-        body: body(z.object({ returnTo: z.string().max(500).optional(), connectionId: ReconnectId })),
+        body: body(
+          z.object({
+            returnTo: z.string().max(500).optional(),
+            connectionId: ReconnectId,
+            personal: Personal,
+            initialAgentIds: InitialAgentIds,
+            viaComputer: ViaComputer,
+          }),
+        ),
       },
       responses: { 200: json(ConnectStart), ...errors },
     }),
@@ -271,18 +426,22 @@ export function customConnectorRoutes(deps: AppDeps) {
       const { orgId, presetId } = c.req.valid("param");
       const preset = mcpPreset(presetId);
       if (!preset) throw new NotFoundError("Unknown connector");
-      const way = connectorListing({ oauthApps: custom.oauthApps ?? {}, composio }).find((e) => e.id === preset.id);
+      const way = connectorListing({ ...custom, oauthApps: custom.oauthApps ?? {} }).find((e) => e.id === preset.id);
       if (way?.soon) {
         throw new ValidationError(`${preset.label} hasn't approved agentes.chat yet`, "connector.not_approved", {
           connector: preset.id,
         });
       }
-      const { returnTo, connectionId } = c.req.valid("json");
-      const started = await connectCustomServer(custom, c.get("user").id, orgId, {
+      const { returnTo, connectionId, personal, initialAgentIds, viaComputer } = c.req.valid("json");
+      const atLoopback = requestLoopback(config, c.req.raw.headers) !== null;
+      const started = await connectCustomServer({ ...custom, atLoopback }, c.get("user").id, orgId, {
         serverUrl: way?.serverUrl ?? preset.serverUrl,
         label: preset.label,
         returnTo,
         connectionId,
+        personal,
+        initialAgentIds,
+        viaComputer,
       });
       return c.json(started, 200);
     },
@@ -294,7 +453,7 @@ export function customConnectorRoutes(deps: AppDeps) {
       path: "/organizations/{orgId}/connectors/custom/{serverId}/refresh",
       tags,
       security,
-      summary: "List the server's tools again (new ones come back unclassified)",
+      summary: "List the server's tools again (new ones come in at the classifier's level)",
       request: { params: ServerParams },
       responses: { 200: json(CustomServer), ...errors },
     }),
@@ -312,12 +471,13 @@ export function customConnectorRoutes(deps: AppDeps) {
       security,
       summary: "Save the label and the classification of each tool",
       description:
-        "Sensitive tools may only be `approval` or `off` (400 otherwise). `confirmed: false` applies a suggestion but leaves an ambiguous tool waiting for a decision.",
+        "Sensitive tools may only be `approval` or `off` (400 otherwise). Only the tools given change. `confirmed: false` gives a level to a tool that has none, which stays marked new, and leaves any other as it is. `useInstructions`, when given, turns the server's own instructions on or off for agents.",
       request: {
         params: ServerParams,
         body: body(
           z.object({
             label: z.string().max(80),
+            useInstructions: z.boolean().optional(),
             tools: z
               .array(
                 z.object({
@@ -341,11 +501,30 @@ export function customConnectorRoutes(deps: AppDeps) {
 
   app.openapi(
     createRoute({
+      method: "put",
+      path: "/organizations/{orgId}/connectors/custom/{serverId}/coding-mode",
+      tags,
+      security,
+      summary: "Set how much a coding app does on its own in the sessions agents start through this connection",
+      description:
+        "Only on a connection whose server launches coding work (400 otherwise), by who may change it. An agent whose approvals level is `always` still launches as `ask`.",
+      request: { params: ServerParams, body: body(z.object({ mode: CodingMode }).strict()) },
+      responses: { 200: json(CustomServer), ...errors },
+    }),
+    async (c) => {
+      const { orgId, serverId } = c.req.valid("param");
+      const { mode } = c.req.valid("json");
+      return c.json(await setConnectionCodingMode(deps.db, c.get("user").id, orgId, serverId, mode), 200);
+    },
+  );
+
+  app.openapi(
+    createRoute({
       method: "post",
       path: "/organizations/{orgId}/connectors/custom/{serverId}/accept-suggestion",
       tags,
       security,
-      summary: "Classify every pending tool as suggested, in one call; lists agents that could get access",
+      summary: "Apply the suggestion to every tool with no level yet, in one call; lists agents that could get access",
       request: { params: ServerParams },
       responses: {
         200: json(
@@ -377,6 +556,94 @@ export function customConnectorRoutes(deps: AppDeps) {
     async (c) => {
       const { orgId, serverId } = c.req.valid("param");
       await revokeConnection(db, c.get("user").id, orgId, serverId, composio);
+      return c.body(null, 204);
+    },
+  );
+
+  const OwnClient = z
+    .object({
+      redirectUri: z.string().openapi({ description: "The redirect URI to register in the app: our OAuth callback." }),
+      issuer: z.string().openapi({ description: "The authorization server the MCP server named." }),
+      client: z
+        .object({
+          clientId: z.string(),
+          hasSecret: z.boolean().openapi({ description: "A secret is saved (sealed: it is never returned)." }),
+          scopes: z
+            .string()
+            .nullable()
+            .openapi({ description: "What every sign-in asks for; null: what the server lists." }),
+        })
+        .nullable()
+        .openapi({
+          description:
+            "The workspace's own client for that issuer; null: none (a registration of ours, or nothing yet).",
+        }),
+    })
+    .openapi("OwnOAuthClient");
+  const ownClientDoc =
+    "A workspace's own OAuth client (ADR 0016 addendum 2026-11-21), for an MCP server that takes only clients it approved (`needs_key` with `not_approved`): one per authorization server, used by every sign-in there and never replaced by a registration of ours. Who manages connectors only. The server is asked (without credentials) which authorization server it uses; one that doesn't sign in with OAuth is a 400 `connector.no_oauth`, one whose OAuth details can't be read a 400 `connector.oauth_discovery`.";
+
+  app.openapi(
+    createRoute({
+      method: "get",
+      path: "/organizations/{orgId}/connector-oauth-clients",
+      tags,
+      security,
+      summary: "The workspace's own OAuth client for an MCP server, and the redirect URI to register",
+      description: ownClientDoc,
+      request: { params: OrgParams, query: z.object({ serverUrl: z.string().min(1).max(500) }) },
+      responses: { 200: json(OwnClient), ...errors },
+    }),
+    async (c) =>
+      c.json(
+        await ownOAuthClient(custom, c.get("user").id, c.req.valid("param").orgId, c.req.valid("query").serverUrl),
+        200,
+      ),
+  );
+
+  app.openapi(
+    createRoute({
+      method: "put",
+      path: "/organizations/{orgId}/connector-oauth-clients",
+      tags,
+      security,
+      summary: "Save the workspace's own OAuth client for an MCP server",
+      description: `${ownClientDoc} The same \`clientId\` again keeps the saved secret unless one is sent. Another \`clientId\` while accounts sign in with the saved one is a 409 \`connector.oauth_client_in_use\` (their tokens belong to it); a client id that isn't printable ASCII is a 400 \`connector.oauth_client_id\`.`,
+      request: {
+        params: OrgParams,
+        body: body(
+          z.object({
+            serverUrl: z.string().min(1).max(500),
+            clientId: z.string().min(1).max(500),
+            clientSecret: z.string().max(2000).optional(),
+            scopes: z
+              .string()
+              .max(1000)
+              .optional()
+              .openapi({ description: "Space- or comma-separated; absent: what the server lists." }),
+          }),
+        ),
+      },
+      responses: { 200: json(OwnClient), ...errors },
+    }),
+    async (c) =>
+      c.json(await setOwnOAuthClient(custom, c.get("user").id, c.req.valid("param").orgId, c.req.valid("json")), 200),
+  );
+
+  app.openapi(
+    createRoute({
+      method: "delete",
+      path: "/organizations/{orgId}/connector-oauth-clients",
+      tags,
+      security,
+      summary: "Remove the workspace's own OAuth client for an authorization server",
+      description:
+        "Refused with a 409 `connector.oauth_client_in_use` while accounts sign in with it: disconnect them first.",
+      request: { params: OrgParams, query: z.object({ issuer: z.string().min(1).max(500) }) },
+      responses: { 204: noContent[204], ...errors },
+    }),
+    async (c) => {
+      await removeOwnOAuthClient(custom, c.get("user").id, c.req.valid("param").orgId, c.req.valid("query").issuer);
       return c.body(null, 204);
     },
   );

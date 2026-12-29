@@ -38,8 +38,10 @@ export const organizations = pgTable("organizations", {
    * rules). Goes into the system prompt of every agent of the organization.
    */
   context: text().notNull().default(""),
-  /** The workspace logo (`/api/app/org-logos/{orgId}/{hash}.{ext}`), uploaded by an admin; null = the agent mark. */
+  /** The workspace logo (`/api/app/org-logos/{orgId}/{hash}.{ext}`, then `#ink=light` when its ink is light); null = the agent mark. */
   logo: text(),
+  /** The workspace's accent, a lower-case "#rrggbb" (ADR 0193): the agent colors its apps derive; null = the default. */
+  accent: text(),
   /**
    * Set by the people who run this server through the operator API (ADR 0056): `hold` stops its agents,
    * `suspended` the whole workspace. With the notice `silent` the workspace is told only that it is paused,
@@ -76,6 +78,14 @@ export const organizations = pgTable("organizations", {
   limitStorageBytes: bigint({ mode: "number" }),
   limitUploadBytesPerDay: bigint({ mode: "number" }),
   limitPlatformNanoUsd: bigint({ mode: "number" }),
+  /** What vendors that bill this server per call (X) may charge for the workspace in a UTC month (ADR 0079). */
+  limitConnectorNanoUsd: bigint({ mode: "number" }),
+  /** A bigger computer another plan gives, offered while agents wait for room on this one (ADR 0079); null: none. */
+  limitBiggerComputer: jsonb().$type<{ cpus: number; memoryGb: number }>(),
+  /** A bigger disk another plan gives, offered once its computer's disk is almost full (ADR 0079); null: none. */
+  limitBiggerDisk: jsonb().$type<{ gb: number }>(),
+  /** Calls one connection of an AI app may make to `/mcp` in 10 minutes (ADR 0119); null: the server's default. */
+  limitMcpCallsPer10Min: integer(),
   /** When a limit last changed; null: never set. */
   limitsUpdatedAt: timestamp({ withTimezone: true }),
   /** The month (`YYYY-MM`) and highest share (50, 100) of the platform's AI already told (`platform_ai.threshold`). */
@@ -91,6 +101,18 @@ export const organizations = pgTable("organizations", {
   /** The operator's deletion hold (a legal hold): the deletion waits while it is set. Never shown to the workspace. */
   deletionHoldAt: timestamp({ withTimezone: true }),
   deletionHoldReason: text(),
+  /**
+   * Set while an admin keeps every agent and routine of the workspace paused, and who did (`agents-pause.ts` in the
+   * engine). A person's own switch: never read nor written by the operator's `standing`.
+   */
+  agentsPausedAt: timestamp({ withTimezone: true }),
+  agentsPausedByUserId: text().references(() => users.id, { onDelete: "set null" }),
+  /**
+   * Set while an owner's reset is under way (`org.reset` job): its content goes and it starts over as a new one. The
+   * job clears both in the transaction that erases it, so a retry after that erases nothing new.
+   */
+  resetRequestedAt: timestamp({ withTimezone: true }),
+  resetRequestedBy: text().references(() => users.id, { onDelete: "set null" }),
   createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -169,8 +191,8 @@ export const organizationMembers = pgTable(
      */
     chatPrefs: jsonb().$type<Record<string, unknown>>().notNull().default({}),
     /**
-     * The dashboard Início shows instead of the person's own home board (ADR 0135 §18); null = their own. No foreign
-     * key: read against the boards they see, so one deleted or no longer shown to them falls back to their own.
+     * The person's choice for Início (ADR 0135 §24), including their own home board. Null or a board they no longer
+     * see follows the workspace default, which in turn falls back to their own home.
      */
     homeDashboardId: uuid(),
     /**
@@ -179,6 +201,13 @@ export const organizationMembers = pgTable(
      * default. Read through `lodiPrefsOf` and saved by merging (packages/engine/src/right-hand-prefs.ts).
      */
     teamWeek: jsonb().$type<Record<string, unknown>>().notNull().default({}),
+    /**
+     * Who the person works for, when they come from outside the workspace (ADR 0191): shown beside their name. Not
+     * null marks an outside collaborator, who never counts toward the workspace's limit of people (`limits.ts`).
+     */
+    outsideOf: text(),
+    /** Since when Lodi goes, unasked, to every outside meeting this person organizes and invites it to; null: it asks. */
+    alwaysMeetingsAt: timestamp({ withTimezone: true }),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
@@ -274,6 +303,11 @@ export const organizationInvitations = pgTable(
      */
     agentIds: uuid().array().notNull().default(sql`'{}'::uuid[]`),
     expiresAt: timestamp({ withTimezone: true }).notNull(),
+    /**
+     * Its last email could never be delivered (`suppressed`: the mail provider stopped mailing the address after a
+     * bounce; `rejected`: the address was refused), set by the `email.send` job; null again on each sending.
+     */
+    undelivered: text().$type<"suppressed" | "rejected">(),
     acceptedAt: timestamp({ withTimezone: true }),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
   },
@@ -284,8 +318,8 @@ export const organizationInvitations = pgTable(
  * An invite link (ADR 0068, 0184): whoever opens it can only ask to join (`organization_join_requests`), until it
  * expires or is turned off. A workspace has many; the `plain` one is the workspace's link.
  * Its token is an HMAC of its id (`inviteLinkToken`), so it can be shown again; only the token's hash is stored. Links
- * made before that carry a random token and can't be shown again. `uses` counts the people approved through it;
- * `role` is unused (the role is picked at approval). "Não expira" is a far-future `expires_at`
+ * made before that carry a random token and can't be shown again. `uses` counts the people approved through it
+ * (the role is picked at approval). "Não expira" is a far-future `expires_at`
  * (`INVITE_LINK_NEVER`), so every `expires_at > now` check holds.
  */
 export const organizationInviteLinks = pgTable(
@@ -295,7 +329,6 @@ export const organizationInviteLinks = pgTable(
     orgId: uuid()
       .notNull()
       .references(() => organizations.id, { onDelete: "cascade" }),
-    role: memberRoleEnum().notNull().default("member"),
     tokenHash: text().notNull().unique(),
     createdByUserId: text().references(() => users.id, { onDelete: "set null" }),
     expiresAt: timestamp({ withTimezone: true }).notNull(),
@@ -367,6 +400,12 @@ export const organizationJoinRequests = pgTable(
     passwordHash: text(),
     /** sha256 of the key the asking page keeps, traded once for a sign-in after an approval (ADR 0090). */
     claimHash: text(),
+    /**
+     * Who the person works for, on a request the operator API filed for an outside collaborator (ADR 0191): an
+     * approval lets `userId` in with it, past the workspace's limit of people. Unlike other requests, one that ran out
+     * is stored as `closed` by the daily sweep, which tells the operator once.
+     */
+    outsideOf: text(),
     expiresAt: timestamp({ withTimezone: true }).notNull(),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
   },
@@ -416,4 +455,35 @@ export const organizationJoinCodeEvents = pgTable(
     at: timestamp({ withTimezone: true }).notNull(),
   },
   (t) => [index().on(t.mailbox, t.at), index().on(t.at)],
+);
+
+/**
+ * One person blocking another in a workspace (ADR 0347), read only by who blocked. Leaving the workspace, or deleting
+ * either account, takes the row with the membership.
+ */
+export const personBlocks = pgTable(
+  "person_blocks",
+  {
+    orgId: uuid()
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    blockerId: text().notNull(),
+    blockedId: text().notNull(),
+    createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.blockerId, t.blockedId] }),
+    // Who blocked the author of what is about to notify people.
+    index().on(t.orgId, t.blockedId),
+    foreignKey({
+      name: "person_blocks_blocker_fk",
+      columns: [t.orgId, t.blockerId],
+      foreignColumns: [organizationMembers.orgId, organizationMembers.userId],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "person_blocks_blocked_fk",
+      columns: [t.orgId, t.blockedId],
+      foreignColumns: [organizationMembers.orgId, organizationMembers.userId],
+    }).onDelete("cascade"),
+  ],
 );

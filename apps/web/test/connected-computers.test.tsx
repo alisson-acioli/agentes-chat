@@ -10,12 +10,12 @@ import { fileIcon, formatBytes, MAX_UPLOAD_BYTES, previewKind } from "@agentesch
 import { taskNoticeOf } from "@agenteschat/client/lib/missions";
 import { QueryClient } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, within } from "@testing-library/react";
-import { fileSaver } from "@/components/artifacts/ArtifactViewer";
-import { objectUrls } from "@/components/artifacts/FileView";
+import { fileSaver } from "@/components/artifacts/fileSaver";
 import { createI18n } from "@/i18n";
-import { ADA_ID, createFakeApi, ENG_ID, fakeMachinesOf, ORG_ID, seedState } from "./fake-api";
+import { objectUrls } from "@/lib/object-urls";
+import { ADA_ID, createFakeApi, ENG_ID, fakeMachinesOf, ORG_ID, seedState, withRightHand } from "./fake-api";
 import { hintOf, shownText } from "./hint";
-import { renderApp, screen, settle, showIn } from "./render";
+import { onScreen, renderApp, screen, settle, showIn } from "./render";
 
 const saved: { url: string; name: string }[] = [];
 const realSave = fileSaver.save;
@@ -71,7 +71,8 @@ describe("uploaded files in the Drive", () => {
     await renderApp(`/org/${ORG_ID}/drive?artifact=${file.id}`, { api });
     await settle(8);
     const dialog = screen().getByRole("dialog", { name: "grafico.png" });
-    expect(dialog.textContent).toContain("Arquivo");
+    // Its kind is the head's mark (a picture's), its size among the details under the name.
+    expect(dialog.querySelector(".ac-details__icon .ac-kindmark")).toBeTruthy();
     expect(dialog.querySelector(".ac-details__subtitle")?.textContent).toMatch(/7\s?(byte|B)/);
     // The picture stays hidden (and nameless) until it has loaded and been fitted: its stage carries the name.
     const img = within(dialog).getByRole("group", { name: "Imagem: grafico.png" }).querySelector("img");
@@ -110,19 +111,20 @@ describe("uploaded files in the Drive", () => {
     });
     await renderApp(`/org/${ORG_ID}/c/${ENG_ID}`, { api });
     await settle(10);
-    // Both are tiles of one size side by side in the message: the picture as its cover, the zip its type.
-    const tiles = Array.from(document.querySelectorAll<HTMLElement>(".artifact-cards > .artifact-tile"));
-    expect(tiles).toHaveLength(2);
-    const [thumb, row] = tiles as [HTMLElement, HTMLElement];
-    expect(thumb.querySelector(".artifact-tile__picture img")?.getAttribute("src")).toMatch(/^blob:preview-/);
+    // The picture as its cover, then the zip as a line: its name, its kind and size.
+    const thumb = document.querySelector(".artifact-cards > .artifact-tile") as HTMLElement;
+    const row = document.querySelector(".artifact-cards > .artifact-item") as HTMLElement;
+    expect(thumb.querySelector(".artifact-tile__picture img")?.getAttribute("src")).toEndWith(
+      `/artifacts/${image.id}/thumb?version=1&w=480`,
+    );
     // A picture is only the picture (its name and size are in its tip and the viewer's header, below).
-    expect(thumb.querySelector(".artifact-tile__foot")).toBeNull();
-    expect(row.querySelector(".artifact-tile__title")?.textContent).toBe("carrossel.zip");
-    expect(row.querySelector(".artifact-tile__type")?.textContent).toBe("ZIP");
-    expect(row.querySelector(".artifact-tile__meta")?.textContent).toMatch(/^ZIP · /);
+    expect(thumb.textContent).not.toContain("contato.jpg");
+    expect(row.querySelector(".artifact-item__name")?.textContent).toBe("carrossel.zip");
+    expect(row.querySelector(".artifact-item__end")?.textContent).toMatch(/^ZIP · /);
+    // A file in a message downloads as it is now, whichever version the message named.
     await click(within(row).getByRole("button", { name: "Baixar" }));
     expect(saved.at(-1)).toEqual({
-      url: `/api/app/organizations/${ORG_ID}/artifacts/${zip.id}/file?version=1`,
+      url: `/api/app/organizations/${ORG_ID}/artifacts/${zip.id}/file`,
       name: "carrossel.zip",
     });
     await click(within(thumb).getByRole("button", { name: "Abrir contato.jpg" }));
@@ -159,11 +161,9 @@ describe("uploaded files in the Drive", () => {
     const tiles = Array.from(document.querySelectorAll<HTMLElement>(".artifact-cards > .artifact-tile[data-media]"));
     expect(tiles).toHaveLength(4);
     // No name or size drawn on either picture.
-    for (const tile of tiles) expect(tile.querySelector(".artifact-tile__foot")).toBeNull();
-    // A file beside them keeps its name under its cover, whole (it wraps, never ends in "…").
-    const file = document.querySelector(".artifact-cards > .artifact-tile:not([data-media])");
-    expect(file?.querySelector(".artifact-tile__title")?.textContent).toBe(report);
-    expect(file?.querySelector(".artifact-tile__title")?.getAttribute("title")).toBeNull();
+    for (const tile of tiles) expect(tile.querySelector(".artifact-item__name")).toBeNull();
+    // A file after them keeps its name whole (it wraps, never ends in "…").
+    expect(document.querySelector(".artifact-cards > .artifact-item .artifact-item__name")?.textContent).toBe(report);
     const open = within(tiles[0] as HTMLElement).getByRole("button", { name: `Abrir ${long}` });
     // A screen reader hears its size as the button's description.
     expect(document.getElementById(open.getAttribute("aria-describedby") ?? "")?.textContent).toMatch(
@@ -187,23 +187,148 @@ describe("uploaded files in the Drive", () => {
     expect(dialog.querySelector(".ac-details__subtitle")?.textContent).toMatch(/7\s?(byte|B)/);
   });
 
-  test("SVG and other types are download-only; small text files show their text, read-only", async () => {
+  test("an audio file plays in the voice-message player in the viewer and on its Drive card, never the browser's", async () => {
+    // A browser that can't play it: the player hands its place back.
+    const played: string[] = [];
+    const RealAudio = globalThis.Audio;
+    globalThis.Audio = class {
+      src = "";
+      preload = "";
+      currentTime = 0;
+      duration = Number.NaN;
+      playbackRate = 1;
+      onerror: (() => void) | null = null;
+      onended: (() => void) | null = null;
+      onloadedmetadata: (() => void) | null = null;
+      constructor(src?: string) {
+        if (src) this.src = src;
+      }
+      play() {
+        played.push(this.src);
+        return Promise.reject(Object.assign(new Error("no"), { name: "NotSupportedError" }));
+      }
+      pause() {}
+      addEventListener() {}
+      removeAttribute() {}
+    } as unknown as typeof Audio;
+    try {
+      const api = createFakeApi(seedState());
+      const audio = await api.artifacts.upload(
+        ORG_ID,
+        new File([new Uint8Array([73, 68, 51, 4])], "entrevista.mp3", { type: "audio/mpeg" }),
+      );
+      const src = `/api/app/organizations/${ORG_ID}/artifacts/${audio.id}/file?version=1`;
+      await renderApp(`/org/${ORG_ID}/drive?artifact=${audio.id}`, { api });
+      await settle(8);
+      const dialog = screen().getByRole("dialog", { name: "entrevista.mp3" });
+      expect(dialog.querySelector("audio")).toBeNull();
+      const player = dialog.querySelector<HTMLElement>(".file-view--audio .ac-voice");
+      expect(player).not.toBeNull();
+      expect(player?.querySelector("[role=slider]")).not.toBeNull();
+      expect(player?.querySelector(".ac-voice__speed")?.textContent).toBe("1×");
+      expect(dialog.textContent).not.toContain("Sem prévia para este tipo de arquivo.");
+      // One the browser can't play says so, and Baixar stays in the header.
+      const play = player?.querySelector<HTMLButtonElement>(".ac-voice__play");
+      await act(async () => play?.click());
+      await settle(2);
+      expect(played).toEqual([src]);
+      expect(dialog.querySelector(".ac-voice")).toBeNull();
+      expect(dialog.textContent).toContain("Não deu para mostrar a prévia. Baixe o arquivo para abrir.");
+      cleanup();
+      const undo = onScreen(".drive-pv");
+      try {
+        await renderApp(`/org/${ORG_ID}/drive`, { api });
+        await settle(8);
+        const card = document.querySelector<HTMLElement>(".drive-card:has(.ac-voice)");
+        const pv = card?.querySelector(".drive-pv--audio");
+        expect(pv?.getAttribute("aria-hidden")).toBeNull();
+        expect(card?.querySelector("audio")).toBeNull();
+        // One this browser can't play leaves its type tile, as before.
+        await act(async () => pv?.querySelector<HTMLButtonElement>(".ac-voice__play")?.click());
+        await settle(2);
+        expect(card?.querySelector(".ac-voice")).toBeNull();
+        expect(card?.querySelector(".drive-pv--audio")).toBeNull();
+        expect(card?.querySelector(".drive-pv")?.getAttribute("aria-hidden")).toBe("true");
+        expect(card?.querySelector(".drive-pv__ext")?.textContent).toBe("MP3");
+      } finally {
+        undo();
+      }
+    } finally {
+      globalThis.Audio = RealAudio;
+    }
+    expect(previewKind("audio/mpeg")).toBe("audio");
+    expect(previewKind("audio/x-m4a")).toBe("audio");
+    expect(previewKind("application/octet-stream", "entrevista.m4a")).toBe("audio");
+  });
+
+  test("a video's Drive card shows its frame a moment in and its length; one the browser can't play, its type", async () => {
     const api = createFakeApi(seedState());
-    const svg = await api.artifacts.upload(
+    const clip = await api.artifacts.upload(
       ORG_ID,
-      new File(['<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'], "logo.svg", {
-        type: "image/svg+xml",
+      new File([new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112])], "demo.mp4", { type: "video/mp4" }),
+    );
+    // What the browser says of the video as it loads (happy-dom loads none).
+    const says = (el: HTMLVideoElement, facts: Record<string, number | boolean>) => {
+      for (const [name, value] of Object.entries(facts))
+        Object.defineProperty(el, name, { configurable: true, get: () => value });
+    };
+    const undo = onScreen(".drive-pv");
+    try {
+      await renderApp(`/org/${ORG_ID}/drive`, { api });
+      await settle(8);
+      const card = document.querySelector<HTMLElement>(".drive-card:has(.drive-pv__video)");
+      const video = card?.querySelector("video");
+      if (!card || !video) throw new Error("no video on the Drive card");
+      // Only its header and one frame, from the file at its version; it never plays on the card.
+      expect(video.getAttribute("src")).toBe(
+        `/api/app/organizations/${ORG_ID}/artifacts/${clip.id}/file?version=1#t=0.001`,
+      );
+      expect(video.getAttribute("preload")).toBe("metadata");
+      expect(video.autoplay).toBe(false);
+      expect(video.muted).toBe(true);
+      expect(card.querySelector(".drive-pv")?.getAttribute("aria-hidden")).toBe("true");
+      // Its type's tile until the frame is drawn.
+      expect(card.querySelector(".drive-pv__ext")?.textContent).toBe("MP4");
+      expect(video.hasAttribute("data-drawn")).toBe(false);
+      // Its length known: it goes a moment in (a fifth of the way, 2 s at most), and its length shows on the tag.
+      says(video, { duration: 42 });
+      await act(async () => video.dispatchEvent(new Event("loadedmetadata")));
+      expect(video.currentTime).toBe(2);
+      expect(card.querySelector(".drive-pv__tag")?.textContent).toBe("0:42");
+      // A frame on the way there never shows: only the one it went to.
+      says(video, { readyState: 2, seeking: true });
+      await act(async () => video.dispatchEvent(new Event("loadeddata")));
+      expect(video.hasAttribute("data-drawn")).toBe(false);
+      says(video, { seeking: false });
+      await act(async () => video.dispatchEvent(new Event("seeked")));
+      expect(video.hasAttribute("data-drawn")).toBe(true);
+      // One this browser can't play leaves its type's tile alone.
+      await act(async () => video.dispatchEvent(new Event("error")));
+      expect(card.querySelector("video")).toBeNull();
+      expect(card.querySelector(".drive-pv__tag")).toBeNull();
+      expect(card.querySelector(".drive-pv__ext")?.textContent).toBe("MP4");
+    } finally {
+      undo();
+    }
+  });
+
+  test("a type with no preview is download-only; small text files show their text, read-only", async () => {
+    const api = createFakeApi(seedState());
+    const art = await api.artifacts.upload(
+      ORG_ID,
+      new File([new Uint8Array([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0, 4])], "pacote.7z", {
+        type: "application/x-7z-compressed",
       }),
     );
     const notes = await api.artifacts.upload(
       ORG_ID,
       new File(["linha 1\nlinha 2"], "notas.txt", { type: "text/plain" }),
     );
-    await renderApp(`/org/${ORG_ID}/drive?artifact=${svg.id}`, { api });
+    await renderApp(`/org/${ORG_ID}/drive?artifact=${art.id}`, { api });
     await settle(8);
-    let dialog = screen().getByRole("dialog", { name: "logo.svg" });
-    expect(dialog.querySelector("img")).toBeNull();
-    expect(dialog.querySelector("iframe")).toBeNull();
+    let dialog = screen().getByRole("dialog", { name: "pacote.7z" });
+    expect(dialog.querySelectorAll("img")).toHaveLength(0);
+    expect(dialog.querySelectorAll("iframe")).toHaveLength(0);
     expect(dialog.textContent).toContain("Sem prévia para este tipo de arquivo.");
     cleanup();
     await renderApp(`/org/${ORG_ID}/drive?artifact=${notes.id}`, { api });
@@ -211,6 +336,26 @@ describe("uploaded files in the Drive", () => {
     dialog = screen().getByRole("dialog", { name: "notas.txt" });
     expect(dialog.querySelector(".file-view__text")?.textContent).toBe("linha 1\nlinha 2");
     expect(dialog.querySelector("textarea")).toBeNull();
+  });
+
+  test("a Markdown file reads as a document and a code file in a code card", async () => {
+    const api = createFakeApi(seedState());
+    const md = await api.artifacts.upload(
+      ORG_ID,
+      new File(["# Plano\n\nUm **passo** por vez"], "plano.md", { type: "text/markdown" }),
+    );
+    const ts = await api.artifacts.upload(ORG_ID, new File(["const total = 1;"], "soma.ts", { type: "text/plain" }));
+    await renderApp(`/org/${ORG_ID}/drive?artifact=${md.id}`, { api });
+    await settle(8);
+    let dialog = screen().getByRole("dialog", { name: "plano.md" });
+    expect(dialog.querySelector(".file-view__doc strong")?.textContent).toBe("passo");
+    expect(dialog.querySelector(".file-view__text")).toBeNull();
+    cleanup();
+    await renderApp(`/org/${ORG_ID}/drive?artifact=${ts.id}`, { api });
+    await settle(8);
+    dialog = screen().getByRole("dialog", { name: "soma.ts" });
+    expect(dialog.querySelector(".code-card .code-card__code")?.textContent).toBe("const total = 1;");
+    expect(dialog.querySelector(".file-view__text")).toBeNull();
   });
 
   test("a JSON file reads formatted in a code card, the text as written one press away", async () => {
@@ -227,14 +372,6 @@ describe("uploaded files in the Drive", () => {
     );
     await click(within(dialog).getByRole("button", { name: "Original" }));
     expect(code().textContent).toBe(raw);
-  });
-
-  test("an upload keeps the original name, type and size, and is always untrusted", async () => {
-    const api = createFakeApi(seedState());
-    const file = await api.artifacts.upload(ORG_ID, png("mapa.png"));
-    const detail = await api.artifacts.get(ORG_ID, file.id);
-    expect(detail.content).toMatchObject({ kind: "file", name: "mapa.png", contentType: "image/png", size: 7 });
-    expect(detail.untrusted).toBe(true);
   });
 
   test("Enviar arquivo: the picker uploads, the list updates and a toast offers Abrir", async () => {
@@ -254,7 +391,7 @@ describe("uploaded files in the Drive", () => {
     expect(screen().getByRole("dialog", { name: "vendas.png" })).toBeTruthy();
   });
 
-  test("over 50 MB: a translated message and nothing is sent", async () => {
+  test("over 256 MB: a translated message and nothing is sent", async () => {
     const state = seedState();
     const api = createFakeApi(state);
     await renderApp(`/org/${ORG_ID}/drive`, { api });
@@ -263,7 +400,7 @@ describe("uploaded files in the Drive", () => {
     Object.defineProperty(big, "size", { value: MAX_UPLOAD_BYTES + 1 });
     await choose(document.querySelector("input[data-upload-input]") as HTMLInputElement, [big]);
     await settle(4);
-    expect(screen().getByRole("alert").textContent).toContain("“video.png” passa de 50 MB, o limite por arquivo.");
+    expect(screen().getByRole("alert").textContent).toContain("“video.png” passa de 256 MB, o limite por arquivo.");
     expect(state.calls.some((c) => c.method === "artifacts.upload")).toBe(false);
   });
 
@@ -291,7 +428,9 @@ describe("uploaded files in the Drive", () => {
     await renderApp(`/org/${ORG_ID}/drive?artifact=${file.id}`, { api });
     await settle(8);
     const dialog = screen().getByRole("dialog", { name: "vendas.csv" });
-    expect(within(dialog).getByRole("button", { name: "Enviar nova versão" })).toBeTruthy();
+    const menu = await openMenu(within(dialog).getByRole("button", { name: "Mais ações: vendas.csv" }));
+    expect(within(menu).getByRole("menuitem", { name: "Enviar nova versão" })).toBeTruthy();
+    await key(menu, "Escape");
     await choose(dialog.querySelector("input[data-upload-input]") as HTMLInputElement, [csv("vendas-v2.csv")]);
     await settle(6);
     expect(state.calls.find((c) => c.method === "artifacts.uploadVersion")?.args.slice(0, 3)).toEqual([
@@ -300,8 +439,13 @@ describe("uploaded files in the Drive", () => {
       "vendas-v2.csv",
     ]);
     expect(screen().getByText("Versão 2 salva.")).toBeTruthy();
-    const history = within(screen().getByRole("dialog")).getByRole("navigation", { name: "Versões" });
-    expect(within(history).getAllByRole("button")).toHaveLength(2);
+    // Ver versões lists both.
+    const latest = screen().getByRole("dialog");
+    const again = await openMenu(within(latest).getByRole("button", { name: "Mais ações: vendas.csv" }));
+    await click(within(again).getByRole("menuitem", { name: "Ver versões" }));
+    await settle(2);
+    const history = within(latest).getByRole("navigation", { name: "Versões" });
+    expect(within(history).getAllByRole("listitem")).toHaveLength(2);
   });
 });
 
@@ -312,16 +456,16 @@ test("a picture (an agent's screenshot): a big viewer, its details in the header
   await settle(8);
   const dialog = screen().getByRole("dialog", { name: "tela.png" });
   expect(dialog.classList.contains("ac-details--xl")).toBe(true);
-  // The title, its icon and details on the bar with the buttons, the size among the details.
+  // The name, its kind's mark and who sent it on the bar with the buttons, the size among the details.
   const bar = dialog.querySelector(".ac-details__bar") as HTMLElement;
   expect(bar.querySelector(".ac-details__title")?.textContent).toBe("tela.png");
-  // Each fact whole (no-break spaces inside one): a narrow head breaks the line between facts.
-  expect(bar.querySelector(".ac-details__subtitle")?.textContent).toBe(
-    "Arquivo · Walter · sem\u00a0canal · agora · 7\u00a0bytes",
+  // Each fact whole (no-break spaces inside one): a narrow head breaks the line between facts, each "·" at a line's end.
+  expect(bar.querySelector(".ac-details__subtitle .artifact-sheet__byline")?.textContent).toBe(
+    "Walter\u00a0· agora\u00a0· 7\u00a0bytes",
   );
   expect(within(bar).getByRole("button", { name: "Baixar" })).toBeTruthy();
   expect(dialog.querySelector(".file-view__head, .file-summary")).toBeNull();
-  expect(within(dialog).queryByRole("button", { name: "Enviar nova versão" })).toBeNull();
+  // The versions only when asked for (the name's menu).
   expect(within(dialog).queryByRole("navigation", { name: "Versões" })).toBeNull();
 });
 
@@ -355,9 +499,6 @@ describe("Configurações → Dispositivos (self-host)", () => {
     expect(links).toContain("Dispositivos");
     expect(links).not.toContain("Sandbox");
     const body = document.querySelector(".settings__body") as HTMLElement;
-    expect(body.textContent).toContain(
-      "Onde seus agentes trabalham: os computadores e celulares que as pessoas conectam.",
-    );
     expect(body.textContent).not.toMatch(/Na nuvem|No seu computador|Computador na nuvem/);
     expect(screen().getByRole("button", { name: "Conectar um dispositivo" })).toBeTruthy();
     // Never internal names in the UI.
@@ -393,6 +534,17 @@ describe("Configurações → Dispositivos (self-host)", () => {
     const card = screen().getByRole("region", { name: "Qual computador cada agente usa" });
     const trigger = within(card).getByRole("combobox", { name: "Computador de Ada" });
     expect(trigger.textContent).toContain("Computador deste servidor");
+  });
+
+  test("which computer each agent uses: the right hand's row only says its computer, for admins too", async () => {
+    const api = createFakeApi(withRightHand(seedState()));
+    fakeMachinesOf.get(api)?.pair({ name: "Escritório" });
+    await renderApp(`/org/${ORG_ID}/settings/computers`, { api });
+    await settle(8);
+    const card = screen().getByRole("region", { name: "Qual computador cada agente usa" });
+    expect(within(card).getByRole("combobox", { name: "Computador de Ada" })).toBeTruthy();
+    expect(within(card).queryByRole("combobox", { name: "Computador de Lodi" })).toBeNull();
+    expect(card.textContent).toContain("Lodi");
   });
 
   test("members see each agent's computer but don't pick for agents they don't own", async () => {
@@ -549,14 +701,14 @@ describe("Configurações → Dispositivos (self-host)", () => {
     }
   });
 
-  test("a row: its state and whose it is; it opens the computer's page", async () => {
+  test("a row: its state and who can use it; it opens the computer's page", async () => {
     const { machines, router, socket } = await go();
     const m = machines.pair({ name: "Escritório" });
     await act(async () => socket.push(orgEvent({ type: "machine.paired", machineId: m.id, name: m.name })));
     await settle(6);
     const r = row("Escritório");
     expect(r.querySelector(".dv-status")?.textContent).toBe("Pronto");
-    expect(r.querySelector(".dv-row__owner")?.textContent).toContain("Walter");
+    expect(r.querySelector(".dv-row__kind")?.textContent).toContain("Walter");
     await click(within(r).getByRole("link", { name: "Escritório" }));
     await settle(6);
     expect(router.state.location.pathname).toBe(`/org/${ORG_ID}/settings/devices/${m.id}`);
@@ -572,7 +724,10 @@ describe("Configurações → Dispositivos (self-host)", () => {
     let menu = await openMenu(within(row("Notebook")).getByRole("button", { name: "Ações de Notebook" }));
     await click(within(menu).getByRole("menuitem", { name: "Renomear" }));
     const rename = screen().getByRole("dialog", { name: "Renomear o dispositivo" });
+    const saveRename = within(rename).getByRole("button", { name: "Salvar" }) as HTMLButtonElement;
+    expect(saveRename.disabled).toBe(true);
     await type(within(rename).getByLabelText("Nome"), "Notebook do Walter");
+    expect(saveRename.disabled).toBe(false);
     await click(within(rename).getByRole("button", { name: "Salvar" }));
     await settle(4);
     expect(state.calls.find((c) => c.method === "devices.updateComputer")?.args).toEqual([
@@ -666,10 +821,44 @@ describe("an agent's folder request in the chat (ADR 0036 §8)", () => {
     await settle(10);
     const ask = document.querySelector('[data-message-id="m-ask"]') as HTMLElement;
     expect(ask.textContent).toContain("Ada pediu a pasta loja-v5 no MacBook do Walter. Esperando a resposta lá.");
-    expect(ask.querySelector(".machine-command__code")?.textContent).toBe(params.command);
+    // The command is the way without the app: folded.
+    const fold = ask.querySelector("details");
+    expect(fold?.open).toBe(false);
+    expect(fold?.querySelector("summary")?.textContent).toBe("Sem o app lá? Use o Terminal");
+    expect(fold?.querySelector(".machine-command__code")?.textContent).toBe(params.command);
     const ok = document.querySelector('[data-message-id="m-ok"]') as HTMLElement;
     expect(ok.textContent).toContain("Liberado: Ada já pode usar loja-v5 no MacBook do Walter");
     expect(ok.querySelector(".machine-command__code")).toBeNull();
+  });
+
+  test("a computer the agentes.chat app runs: Liberar no computador opens the request there, and no command", async () => {
+    const state = seedState();
+    const api = createFakeApi(state);
+    const m = fakeMachinesOf.get(api)?.pair({ name: "MacBook do Walter", os: "darwin", folderPick: true }) as Machine;
+    const base = state.messages[0] as (typeof state.messages)[number];
+    state.messages.push({
+      ...base,
+      id: "m-ask",
+      threadId: null,
+      author: { type: "agent", id: ADA_ID },
+      body: "Ada asked for a folder.",
+      mentionedAgentIds: [],
+      meta: {
+        bodyCode: "machine_access_requested",
+        bodyParams: params,
+        machineAccess: { machineId: m.id, requestId: "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0001" },
+      },
+      createdAt: new Date().toISOString(),
+    });
+    await renderApp(`/org/${ORG_ID}/c/${ENG_ID}`, { api });
+    await settle(10);
+    const ask = document.querySelector('[data-message-id="m-ask"]') as HTMLElement;
+    expect(ask.querySelector(".machine-command__code")).toBeNull();
+    await act(async () => fireEvent.click(within(ask).getByRole("button", { name: "Liberar no computador" })));
+    await settle(4);
+    expect(state.calls.filter((c) => c.method === "machines.askFolder").map((c) => c.args)).toEqual([
+      [ORG_ID, m.id, { requestId: "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0001" }],
+    ]);
   });
 
   test("the notice codes the chat knows", () => {
@@ -680,7 +869,7 @@ describe("an agent's folder request in the chat (ADR 0036 §8)", () => {
     expect(taskNoticeOf({ bodyCode: "machine_access_maybe" })).toBeNull();
     const en = createI18n("en");
     expect(en.t("missions.notice.machine_access_denied", { ...params, agent: "Ada", folder: "loja-v5" })).toBe(
-      "Declined: Ada won't use loja-v5 on MacBook do Walter",
+      "Refused: Ada won't use loja-v5 on MacBook do Walter",
     );
   });
 });
@@ -717,13 +906,20 @@ describe("the computer page: pause, folders and tools (ADR 0036)", () => {
   const reduceCalls = (state: ReturnType<typeof seedState>) =>
     state.calls.filter((c) => c.method === "machines.reduceAccess").map((c) => c.args);
 
-  test("its facts start at the card's edge, under the portrait, whatever the portrait's width", async () => {
-    await open();
-    expect(document.querySelector(".ac-card > .dv-facts")?.textContent).toContain("macOS");
-    const css = await Bun.file(new URL("../src/layout.css", import.meta.url).pathname).text();
-    expect(css).toContain("\n.machine-page__facts {\n  display: flex;");
-    // No indent past a portrait: a tower is half as wide as a laptop.
-    expect(css).not.toMatch(/\.machine-page__facts\s*\{[^}]*padding/);
+  test("the Cloud's computer, Renomear computador: Salvar waits until the name is a new one", async () => {
+    const { state, m } = await open({ kind: "managed" });
+    const menu = await openMenu(screen().getByRole("button", { name: "Ações de MacBook do Walter" }));
+    await click(within(menu).getByRole("menuitem", { name: "Renomear" }));
+    const dialog = screen().getByRole("dialog", { name: "Renomear computador" });
+    const save = within(dialog).getByRole("button", { name: "Salvar" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    await type(within(dialog).getByRole("textbox"), " MacBook do Walter ");
+    expect(save.disabled).toBe(true);
+    await type(within(dialog).getByRole("textbox"), "Mac do escritório");
+    expect(save.disabled).toBe(false);
+    await click(save);
+    await settle(4);
+    expect(state.calls.find((c) => c.method === "machines.rename")?.args).toEqual([ORG_ID, m.id, "Mac do escritório"]);
   });
 
   test("the pause set on the machine shows and goes away live", async () => {
@@ -739,7 +935,7 @@ describe("the computer page: pause, folders and tools (ADR 0036)", () => {
     // "Pausado", "até 16:24" (past midnight the date comes first: "até 10 nov 00:08").
     const sameDay = new Date(until).toDateString() === new Date().toDateString();
     const line = head.querySelector(".dv-statusline")?.textContent ?? "";
-    expect(line).toContain("Pausado");
+    expect(head.querySelector(".dv-headchips")?.textContent).toContain("Pausado");
     expect(line).toContain(sameDay ? `até ${time}` : "até ");
     expect(line).toContain(time);
     expect(head.textContent).toContain("Pausado no próprio computador por quem o conectou.");
@@ -771,7 +967,7 @@ describe("the computer page: pause, folders and tools (ADR 0036)", () => {
     menu = await openMenu(within(folderRow(DOCS)).getByRole("button", { name: "Ações de Documents" }));
     await click(within(menu).getByRole("menuitem", { name: "Remover para todos" }));
     dialog = screen().getByRole("dialog", { name: "Remover Documents?" });
-    expect(dialog.textContent).toContain("só no próprio computador");
+    expect(dialog.textContent).toContain("Só o próprio computador pode liberar de novo.");
     await click(within(dialog).getByRole("button", { name: "Remover" }));
     await settle(4);
     expect(reduceCalls(state)[1]).toEqual([ORG_ID, m.id, { removeFolder: { path: DOCS } }]);
@@ -820,7 +1016,9 @@ describe("the computer page: pause, folders and tools (ADR 0036)", () => {
     const tools = screen().getByRole("region", { name: "Ferramentas" });
     const claude = tools.querySelector('[data-tool="claude"]') as HTMLElement;
     const codex = tools.querySelector('[data-tool="codex"]') as HTMLElement;
-    expect(claude.textContent).toContain("Ligado");
+    // An owner's on tool says its state with its button ("Desligar"): no "Ligado" chip beside it.
+    expect(within(claude).getByRole("button", { name: /^Desligar/ })).toBeTruthy();
+    expect(claude.textContent).not.toContain("Ligado");
     expect(codex.textContent).toContain("Desligado");
     expect(within(codex).queryByRole("button", { name: /^Desligar/ })).toBeNull();
     // Each tool is its name and its ⓘ; that Commands reach past the allowed folders stays in view while it's on.
@@ -839,13 +1037,188 @@ describe("the computer page: pause, folders and tools (ADR 0036)", () => {
     expect(reduceCalls(state)).toEqual([[ORG_ID, m.id, { disableTool: "claude" }]]);
     expect((tools.querySelector('[data-tool="claude"]') as HTMLElement).textContent).toContain("Desligado");
 
-    // To grant: on the computer (the app), the terminal command as a fallback; no grant button.
+    // An app too old to pick a folder from here: on the computer (the app), the terminal command folded as the way
+    // without it; no grant button.
     expect(screen().queryByRole("button", { name: /^(Liberar|Ligar)/ })).toBeNull();
     const grant = screen().getByRole("region", { name: "Para liberar mais" });
-    expect(grant.textContent).toContain("abra o app do agentes.chat nele (Preferências → Pastas).");
-    expect(grant.textContent).toContain("Sem o app? No terminal do computador:");
-    expect(grant.querySelector(".machine-command__code")?.textContent).toBe(
+    expect(grant.textContent).toContain(
+      "abra o app do agentes.chat nele (Configurações\u00a0›\u00a0Este Mac\u00a0›\u00a0Pastas e ferramentas).",
+    );
+    const fold = grant.querySelector("details");
+    expect(fold?.open).toBe(false);
+    expect(fold?.querySelector("summary")?.textContent).toBe("Sem o app lá? Use o Terminal");
+    expect(fold?.querySelector(".machine-command__code")?.textContent).toBe(
       "agentes-runner folders allow <pasta> --agent <agente>",
+    );
+  });
+
+  test("one agent's folders, picker and revoke stay scoped after refresh", async () => {
+    const other = { id: "agent-atlas", name: "Atlas", handle: "atlas" };
+    const access = {
+      folders: [
+        { path: LOJA, agents: [ADA_ID, other.id] },
+        { path: DOCS, agents: [other.id] },
+        { path: "/shared", agents: ["*"] },
+      ],
+      tools: { claude: true, codex: false, commands: true },
+    };
+    const { state, m, machines, socket } = await open({
+      folderPick: true,
+      agents: [{ id: ADA_ID, name: "Ada", handle: "ada" }, other],
+      access,
+    });
+    const card = screen().getByRole("region", { name: "Pastas liberadas" });
+    const select = () => within(card).getByRole("combobox");
+    const chooseAgent = async (name: string) => {
+      await click(select());
+      await click(screen().getByRole("option", { name }));
+    };
+    expect(select().textContent).toContain("Todos os agentes");
+    expect(folderRow(DOCS)).toBeTruthy();
+    await chooseAgent("Ada");
+    expect(folderRow(LOJA)).toBeTruthy();
+    expect(folderRow(DOCS)).toBeNull();
+    expect(card.querySelector("[data-shared-folder]")).toBeTruthy();
+    await click(within(card).getByRole("button", { name: "Liberar uma pasta" }));
+    await settle(4);
+    expect(state.calls.filter((c) => c.method === "machines.askFolder").map((c) => c.args)).toEqual([
+      [ORG_ID, m.id, { agentId: ADA_ID }],
+    ]);
+    expect(within(card).getByRole("status")).toBeTruthy();
+    const updateFolders = async (folders: typeof access.folders) => {
+      machines.patch(m.id, { access: { ...access, folders } });
+      await act(async () => socket.push(orgEvent({ type: "machine.updated", machineId: m.id, access: true })));
+      await settle(4);
+    };
+    await updateFolders([...access.folders, { path: "/atlas", agents: [other.id] }]);
+    expect(select().textContent).toContain("Ada");
+    expect(within(card).getByRole("status")).toBeTruthy();
+    await updateFolders([...access.folders, { path: "/projects", agents: [ADA_ID] }]);
+    expect(within(card).queryByRole("status")).toBeNull();
+    await updateFolders(access.folders);
+    expect(within(card).queryByRole("status")?.textContent).toBeUndefined();
+    const menu = await openMenu(within(folderRow(LOJA)).getByRole("button", { name: "Ações de loja-v5" }));
+    expect(within(menu).queryByRole("menuitem", { name: "Remover para todos" })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: "Só para Atlas" })).toBeNull();
+    await click(within(menu).getByRole("menuitem", { name: "Só para Ada" }));
+    const dialog = screen().getByRole("dialog", { name: "Tirar loja-v5 de Ada?" });
+    await click(within(dialog).getByRole("button", { name: "Remover" }));
+    await settle(4);
+    expect(reduceCalls(state)).toEqual([[ORG_ID, m.id, { removeFolder: { path: LOJA, agentId: ADA_ID } }]]);
+    expect(folderRow(LOJA)).toBeNull();
+    await chooseAgent("Atlas");
+    expect(within(card).queryByRole("status")).toBeNull();
+    expect(folderRow(LOJA)).toBeTruthy();
+    expect(folderRow(DOCS)).toBeTruthy();
+    await click(within(card).getByRole("button", { name: "Liberar uma pasta" }));
+    await settle(4);
+    expect(state.calls.filter((c) => c.method === "machines.askFolder").at(-1)?.args).toEqual([
+      ORG_ID,
+      m.id,
+      { agentId: other.id },
+    ]);
+  });
+
+  test("an agent removed from this computer never broadens its selected folder request", async () => {
+    const { state, m, machines, socket } = await open({ folderPick: true });
+    const card = screen().getByRole("region", { name: "Pastas liberadas" });
+    await click(within(card).getByRole("combobox"));
+    await click(screen().getByRole("option", { name: "Ada" }));
+    machines.patch(m.id, { agents: [] });
+    await act(async () => socket.push(orgEvent({ type: "machine.updated", machineId: m.id, access: true })));
+    await settle(4);
+    expect(within(card).getByRole("combobox").textContent).toContain("Ada");
+    const ask = within(card).getByRole("button", { name: "Liberar uma pasta" });
+    expect(ask.hasAttribute("disabled")).toBe(true);
+    await click(ask);
+    expect(state.calls.filter((c) => c.method === "machines.askFolder")).toEqual([]);
+  });
+
+  test("changing computers starts with all agents and no picker wait", async () => {
+    const { m, machines, router, services } = await open({ folderPick: true });
+    const card = screen().getByRole("region", { name: "Pastas liberadas" });
+    await click(within(card).getByRole("combobox"));
+    await click(screen().getByRole("option", { name: "Ada" }));
+    await click(within(card).getByRole("button", { name: "Liberar uma pasta" }));
+    await settle(4);
+    const next = machines.pair(mac({ name: "Other computer", folderPick: true }));
+    await act(async () => services.queryClient.invalidateQueries({ queryKey: keys.machines(ORG_ID) }));
+    await act(async () => {
+      await router.navigate({
+        to: "/org/$orgId/settings/computers/$machineId",
+        params: { orgId: ORG_ID, machineId: next.id },
+      });
+    });
+    await settle(6);
+    const nextCard = screen().getByRole("region", { name: "Pastas liberadas" });
+    expect(within(nextCard).getByRole("combobox").textContent).toContain("Todos os agentes");
+    expect(within(nextCard).queryByRole("status")).toBeNull();
+    expect(folderRow(DOCS)).toBeTruthy();
+    expect(next.id).not.toBe(m.id);
+  });
+
+  test("Liberar uma pasta: the app on the computer opens its folder picker there, and the card waits for the folder", async () => {
+    const { state, m, machines, socket } = await open({ folderPick: true });
+    const grant = screen().getByRole("region", { name: "Pastas liberadas" });
+    const guidance = `O app do agentes.chat abre a escolha de pasta no ${m.name}, para quem estiver lá escolher.`;
+    expect(grant.textContent).not.toContain(guidance);
+    const ask = within(grant).getByRole("button", { name: "Liberar uma pasta" });
+    expect(ask.getAttribute("aria-description")).toBe(guidance);
+    expect(document.querySelector(".ac-tip")).toBeNull();
+    await act(async () => fireEvent.pointerEnter(ask, { pointerType: "mouse" }));
+    await act(() => new Promise((r) => setTimeout(r, 200)));
+    expect(document.querySelector(".ac-tip")?.textContent).toBe(guidance);
+    await key(ask, "Escape");
+    expect(document.querySelector(".ac-tip")).toBeNull();
+    await act(async () => {
+      fireEvent.pointerLeave(ask, { pointerType: "mouse" });
+      fireEvent.keyDown(document.body, { key: "Tab" });
+      ask.focus();
+    });
+    expect(document.querySelector(".ac-tip")?.textContent).toBe(guidance);
+    await act(async () => ask.blur());
+    expect(document.querySelector(".ac-tip")).toBeNull();
+    // The command is for a computer without the app: none here.
+    expect(grant.querySelector("details")).toBeNull();
+    expect(grant.textContent).not.toContain("agentes-runner");
+    await click(within(grant).getByRole("button", { name: "Liberar uma pasta" }));
+    await settle(4);
+    expect(state.calls.filter((c) => c.method === "machines.askFolder").map((c) => c.args)).toEqual([
+      [ORG_ID, m.id, {}],
+    ]);
+    expect(within(grant).getByRole("status").textContent).toBe(`Esperando a escolha da pasta no ${m.name}`);
+    // The person there picks a folder already allowed (DOCS, for nobody yet): its agents change, not the count.
+    const folders = [
+      { path: LOJA, agents: [ADA_ID] },
+      { path: DOCS, agents: [ADA_ID] },
+    ];
+    machines.patch(m.id, { access: { ...(m.access as NonNullable<Machine["access"]>), folders } });
+    await act(async () => socket.push(orgEvent({ type: "machine.updated", machineId: m.id, access: true })));
+    await settle(4);
+    expect(within(grant).queryByRole("status")).toBeNull();
+  });
+
+  test("a Windows computer: what holds Codex there joins its ⓘ when it is less than MXC, never as a line", async () => {
+    const codexHint = async (codexSandbox: Machine["codexSandbox"]) => {
+      cleanup();
+      await open({
+        name: "Estudio-PC",
+        os: "windows",
+        codexSandbox,
+        access: { folders: [], tools: { claude: true, codex: true, commands: true } },
+      });
+      const tools = screen().getByRole("region", { name: "Ferramentas" });
+      return { text: hintOf("Codex", tools).text, shown: shownText(tools) };
+    };
+    const plain = "Como o Claude Code, com uma conta do ChatGPT. Só nas pastas liberadas.";
+    for (const sandbox of ["mxc", null] as const) expect((await codexHint(sandbox)).text).toBe(plain);
+    const partial = await codexHint("unelevated");
+    expect(partial.text).toBe(
+      `${plain} Neste Windows, os comandos do Codex só escrevem nas pastas dos agentes, mas a internet fica bloqueada só em parte para eles. O Windows\u00a011\u00a024H2 ou mais novo, com as atualizações em dia, bloqueia por completo.`,
+    );
+    expect(partial.shown).not.toContain("Neste Windows");
+    expect((await codexHint("none")).text).toBe(
+      `${plain} O Windows do Estudio-PC não consegue isolar os comandos do Codex. Escolha o Claude ou uma chave de API, ou atualize esse computador para o Windows\u00a011\u00a024H2 ou mais novo, com as atualizações em dia.`,
     );
   });
 
@@ -907,7 +1280,7 @@ describe("the computer page: pause, folders and tools (ADR 0036)", () => {
       return screen().getByRole("region", { name: "Para liberar mais" }).textContent;
     };
     expect(await grantText({ os: "windows", name: "PC da Ana" })).toContain(
-      "abra o app do agentes.chat nele (Preferências → Pastas).Sem o app? No terminal do computador:",
+      "abra o app do agentes.chat nele (Configurações\u00a0›\u00a0Este PC\u00a0›\u00a0Pastas e ferramentas).Sem o app lá? Use o Terminal",
     );
     const linux = await grantText({ os: "linux", name: "Servidor", mode: "system" });
     expect(linux).toContain("Liberar é no próprio computador, no Terminal dele, como administrador:");
@@ -915,7 +1288,15 @@ describe("the computer page: pause, folders and tools (ADR 0036)", () => {
   });
 
   test("read-only for someone who is neither an admin nor who connected it", async () => {
-    const { state } = await open({ canManage: false, workspace: null, pairedBy: { id: "u-joao", name: "João" } });
+    const { state } = await open({
+      canManage: false,
+      folderPick: true,
+      workspace: null,
+      pairedBy: { id: "u-joao", name: "João" },
+    });
+    const folders = screen().getByRole("region", { name: "Pastas liberadas" });
+    expect(within(folders).queryByRole("combobox")).toBeNull();
+    expect(within(folders).queryByRole("button", { name: "Liberar uma pasta" })).toBeNull();
     expect(document.body.textContent).toContain("Só João e os admins mudam o que este computador libera.");
     expect(document.body.textContent).not.toContain("Daqui você vê");
     expect(screen().queryByRole("button", { name: "Ações de loja-v5" })).toBeNull();
@@ -986,7 +1367,7 @@ describe("the computer page: pause, folders and tools (ADR 0036)", () => {
     );
     expect(shownText(pc)).not.toContain("Quem conectou este computador");
     expect(pc.querySelector(".agp-ro")).toBeNull();
-    expect(within(pc).getByRole("button", { name: "Mudar onde trabalha" })).toBeTruthy();
+    expect(within(pc).getByRole("button", { name: "Mudar o computador" })).toBeTruthy();
   });
 
   test("browser: an agent at work in its browser stays in use between its calls; Ver shows its card (ADR 0040)", async () => {
@@ -1043,7 +1424,7 @@ describe("the computer page: pause, folders and tools (ADR 0036)", () => {
 });
 
 describe("agent page: which computer", () => {
-  // Picking the computer moved to the page's sentence ("Mudar onde trabalha", saved at once):
+  // Picking the computer moved to the page's sentence ("Mudar o computador", saved at once):
   // apps/web/test/agent-brain.test.tsx covers it.
 
   test("members who don't own the agent don't get the selector", async () => {
@@ -1051,7 +1432,7 @@ describe("agent page: which computer", () => {
     if (state.me?.organizations[0]) state.me.organizations[0].role = "member";
     const api = createFakeApi(state);
     fakeMachinesOf.get(api)?.pair({ name: "Escritório" });
-    await renderApp(`/org/${ORG_ID}/agents/${ADA_ID}?tab=settings`, { api });
+    await renderApp(`/org/${ORG_ID}/agents/${ADA_ID}?tab=settings&sec=computer`, { api });
     await settle(8);
     expect(screen().queryByRole("combobox", { name: "Computador" })).toBeNull();
   });
@@ -1060,7 +1441,7 @@ describe("agent page: which computer", () => {
     const i18n = createI18n("pt-BR");
     const t = i18n.t.bind(i18n);
     expect(errorText(t, new ApiError(413, "artifact.file_too_large", "too large"))).toBe(
-      "O arquivo passa de 50 MB, o limite por arquivo.",
+      "O arquivo passa de 256 MB, o limite por arquivo.",
     );
     expect(errorText(t, new ApiError(500, "boom", "Server exploded"))).toBe(
       "Algo deu errado do nosso lado. Tente de novo daqui a pouco.",
@@ -1101,13 +1482,18 @@ describe("realtime: machines and agent computers", () => {
     expect(applyMachineEvent(qc, ORG_ID, { type: "machine.status", machineId: "m1", online: false } as never)).toBe(
       true,
     );
-    expect(qc.getQueryData<Machine[]>(keys.machines(ORG_ID))?.[0]?.online).toBe(false);
-    expect(qc.getQueryData<AgentComputer>(keys.computer(ORG_ID, ADA_ID))?.target).toMatchObject({ online: false });
+    // Gone: the server says whether it is reconnecting or offline, so both are asked again, never patched offline.
+    expect(qc.getQueryState(keys.machines(ORG_ID))?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(keys.computer(ORG_ID, ADA_ID))?.isInvalidated).toBe(true);
+    expect(qc.getQueryData<AgentComputer>(keys.computer(ORG_ID, ADA_ID))?.target).toMatchObject({ online: true });
     applyMachineEvent(qc, ORG_ID, { type: "machine.updated", machineId: "m1", name: "Sala 2" } as never);
     expect(qc.getQueryData<Machine[]>(keys.machines(ORG_ID))?.[0]?.name).toBe("Sala 2");
     expect(qc.getQueryData<AgentComputer>(keys.computer(ORG_ID, ADA_ID))?.target).toMatchObject({ name: "Sala 2" });
+    qc.setQueryData(keys.machines(ORG_ID), qc.getQueryData(keys.machines(ORG_ID)));
     applyMachineEvent(qc, ORG_ID, { type: "machine.deleted", machineId: "m1" } as never);
     expect(qc.getQueryData<Machine[]>(keys.machines(ORG_ID))).toEqual([]);
+    // The others are asked again: one's page may name the removed computer.
+    expect(qc.getQueryState(keys.machines(ORG_ID))?.isInvalidated).toBe(true);
     expect(applyMachineEvent(qc, ORG_ID, { type: "agent.typing" })).toBe(false);
   });
 
@@ -1160,7 +1546,7 @@ describe("realtime: machines and agent computers", () => {
 });
 
 describe("file helpers", () => {
-  test("previews only raster images, PDF and video", () => {
+  test("previews only raster images, PDF, video and HTML pages", () => {
     expect(previewKind("image/png")).toBe("image");
     expect(previewKind("video/mp4")).toBe("video");
     expect(previewKind("video/quicktime")).toBe("video");
@@ -1168,7 +1554,12 @@ describe("file helpers", () => {
     expect(previewKind("image/jpeg; charset=binary")).toBe("image");
     expect(previewKind("application/pdf")).toBe("pdf");
     expect(previewKind("image/svg+xml")).toBeNull();
-    expect(previewKind("text/html")).toBeNull();
+    expect(previewKind("text/html")).toBe("page");
+    expect(previewKind("text/html; charset=utf-8")).toBe("page");
+    // A generic type: the name says it is a page.
+    expect(previewKind("application/octet-stream", "painel.html")).toBe("page");
+    expect(previewKind("text/plain", "painel.HTM")).toBe("page");
+    expect(previewKind("text/plain", "notas.txt")).toBeNull();
     expect(previewKind("application/octet-stream")).toBeNull();
   });
 

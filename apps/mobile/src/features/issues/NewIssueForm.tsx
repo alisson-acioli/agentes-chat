@@ -8,41 +8,59 @@ import {
   useIssueProjects,
 } from "@agenteschat/client";
 import { FIELD_LIMITS } from "@agenteschat/client/lib/field-limits";
+import { dueLabel, upperFirst } from "@agenteschat/client/lib/format";
 import { pickableProjects } from "@agenteschat/client/lib/issue-projects";
 import { assigneeNames, PRIORITIES } from "@agenteschat/client/lib/issues";
 import { aiStateOf } from "@agenteschat/client/lib/no-ai";
-import { EVERYONE } from "@agenteschat/client/lib/who-sees";
-import { useLocalSearchParams, usePreventRemove } from "expo-router";
-import { useRef, useState } from "react";
+import { type AudienceChoice, EVERYONE } from "@agenteschat/client/lib/who-sees";
+import { useLocalSearchParams } from "expo-router";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Alert, ScrollView, StyleSheet, View } from "react-native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { Filters, GroupedFooter, GroupedHeader, GroupedList, GroupedRow, Locked, OPTION_ROW, useToast } from "@/ui";
+import { StyleSheet, View } from "react-native";
+import { GROUPED_ROW, GroupedFooter, GroupedHeader, GroupedList, GroupedRow, useToast } from "@/ui";
+import { NAME_MOST } from "../new/write";
+import { wholeOf } from "../new/written";
+import { chooseAction, SettingsPage, useUnsavedGuard } from "../settings/parts";
 import { Face } from "../shared/Face";
-import { useColors, useDirectory, useMeId, useOrgId } from "../shared/hooks";
-import { goBack, PushedHeader, successHaptic } from "../shared/parts";
+import { useDirectory, useErrorToast, useMeId, useOrgId } from "../shared/hooks";
+import { goBack, successHaptic } from "../shared/parts";
+import { SheetHostProvider, useSheet } from "../shared/SheetHost";
 import { overLimit, TextArea } from "../shared/TextArea";
-import { useWhoSeesDraft, useWhoSeesLabel, WhoSeesRows } from "../shared/WhoSees";
-import { columnOfIssue, DUE_CHOICES, type DueChoice, dueDateOf } from "./logic";
+import { TitleArea } from "../shared/TitleArea";
+import { useWhoSeesLabel, WhoWillSeeTray } from "../shared/WhoSees";
+import { columnOfIssue } from "./logic";
 import { ProjectDot, useColumnLabel } from "./parts";
+import { pickDue } from "./pick-due";
 import { useStartAgent } from "./useStartAgent";
+import { useTaskPicks } from "./useTaskPicks";
 
-type Open = "who" | "project" | "priority" | "due" | "sees" | null;
-
+const TITLE_LIMIT = { max: NAME_MOST.task };
 const DESCRIPTION_LIMIT = { max: FIELD_LIMITS.issueDescription };
 const close = () => goBack("/issues");
 
 /**
- * "Nova tarefa", a screen pushed over Tarefas (the native bar: back, the title, "Criar"): the title, a
- * description, who does it (an agent picked here is asked right away, as on the web: it starts and the status
- * moves on its own), its project, the priority and the due date. From a board column's "+" (`column`), it goes in
- * that column; from a project's tasks (`project`), it starts in that project.
+ * "Nova tarefa", a screen pushed over Tarefas (the native bar: back, the title, "Criar"), on the settings' form page
+ * (`SettingsPage`: a focused field scrolls clear of the keyboard on both systems, the bar over the keyboard walks
+ * the fields): the title (the person taps it: the keyboard never comes up on its own), a description, who does it
+ * (several at once, ADR 0188; the first agent picked is asked right away, as on the web: it starts and the status moves
+ * on its own), its project, the priority, the due date and who sees it, each picked where it is pressed. From a board
+ * column's "+" (`column`), it goes in that column; from a project's tasks (`project`), it starts in that project; from
+ * an agent (`agent`), with them on the task; from the line it was begun in (`written`), it goes on with what was there.
  */
 export function NewIssueForm() {
-  const { t } = useTranslation();
-  const c = useColors();
-  const insets = useSafeAreaInsets();
+  return (
+    <SheetHostProvider>
+      <TaskForm />
+    </SheetHostProvider>
+  );
+}
+
+function TaskForm() {
+  const { t, i18n } = useTranslation();
+  const sheet = useSheet();
+  const locale = i18n.language;
   const toast = useToast();
+  const failed = useErrorToast();
   const dir = useDirectory();
   const meId = useMeId();
   const orgId = useOrgId();
@@ -51,38 +69,36 @@ export function NewIssueForm() {
   const ai = useAiStatus(orgId);
   const columns = useIssueColumns(orgId);
   const columnLabel = useColumnLabel();
-  const { column: columnId, project: fromProject } = useLocalSearchParams<{ column?: string; project?: string }>();
+  const from = useLocalSearchParams<{ column?: string; project?: string; agent?: string; written?: string }>();
+  const [begun] = useState(() => wholeOf("task", from.written));
   const projects = pickableProjects(useIssueProjects(orgId).data?.projects ?? []);
-  const [projectId, setProjectId] = useState<string | null>(fromProject ?? null);
+  const [projectId, setProjectId] = useState<string | null>(begun?.projectId ?? from.project ?? null);
   const project = projects.find((p) => p.id === projectId) ?? null;
-  const column = columnId ? columns.data?.find((c) => c.id === columnId) : undefined;
-  const [title, setTitle] = useState("");
-  const [text, setText] = useState("");
-  const [who, setWho] = useState<Actor[]>([]);
-  const [priority, setPriority] = useState<IssuePriority>("normal");
-  const [due, setDue] = useState<DueChoice>("none");
-  const [open, setOpen] = useState<Open>(null);
-  const sees = useWhoSeesDraft(EVERYONE);
+  const column = from.column ? columns.data?.find((c) => c.id === from.column) : undefined;
+  const [title, setTitle] = useState(begun?.title ?? "");
+  const [text, setText] = useState(begun?.description ?? "");
+  // Until somebody is picked, the agent it was begun from, once the workspace's agents are known.
+  const [picked, setPicked] = useState<Actor[] | null>(begun?.who ?? null);
+  const who: Actor[] =
+    picked ?? (from.agent && dir.agentById.has(from.agent) ? [{ type: "agent", id: from.agent }] : []);
+  const [priority, setPriority] = useState<IssuePriority>(begun?.priority ?? "normal");
+  const [due, setDue] = useState<string | null>(begun?.due ?? null);
+  const [audience, setAudience] = useState<AudienceChoice>(EVERYONE);
   const seesLabel = useWhoSeesLabel();
-  const ready = title.trim().length > 0 && !overLimit(text, DESCRIPTION_LIMIT) && !action.isPending && sees.ready;
+  const { pickWho, pickProject } = useTaskPicks();
+  const ready =
+    title.trim().length > 0 &&
+    !overLimit(title, TITLE_LIMIT) &&
+    !overLimit(text, DESCRIPTION_LIMIT) &&
+    !action.isPending;
   // A back swipe with a task half written asks first, as the web's dialog keeps it from a stray click.
-  const done = useRef(false);
-  usePreventRemove(title.trim() !== "" || text.trim() !== "", ({ repeat }) => {
-    if (done.current) return repeat();
-    Alert.alert(t("edit.unsaved"), undefined, [
-      { text: t("edit.keepEditing"), style: "cancel" },
-      { text: t("edit.discard"), style: "destructive", onPress: repeat },
-    ]);
-  });
-  const toggle = (o: Exclude<Open, null>) => setOpen((v) => (v === o ? null : o));
-  const agents = dir.agents.filter((a) => a.canTalk !== false);
+  const leave = useUnsavedGuard(title.trim() !== "" || text.trim() !== "");
   const whoName = (a: Actor | null) =>
     !a ? t("mobile.issues.nobody") : a.type === "person" && a.id === meId ? t("mobile.issues.you") : dir.nameOf(a);
   const [only] = who;
   const whoRole = who.length === 1 && only?.type === "agent" ? (dir.agentById.get(only.id)?.role ?? "") : "";
   // The first agent picked starts on the task once it exists; the others it is given to only have it.
   const starter = who.find((a) => a.type === "agent");
-  const picked = (a: Actor) => who.some((w) => w.type === a.type && w.id === a.id);
 
   const submit = () => {
     if (!ready) return;
@@ -94,9 +110,9 @@ export function NewIssueForm() {
           description: text.trim(),
           assignees: who.filter((a) => a !== starter),
           priority,
-          dueDate: dueDateOf(due),
+          dueDate: due,
           ...(project ? { projectId: project.id } : {}),
-          audience: sees.choice,
+          audience,
         },
       },
       {
@@ -104,7 +120,7 @@ export function NewIssueForm() {
           const issue = created as Issue;
           // New tasks land in A fazer's first column; another one was picked by its "+" (an agent's moves on).
           if (column && !starter && columnOfIssue(issue, columns.data ?? [])?.id !== column.id)
-            action.mutate({ type: "update", id: issue.id, patch: { columnId: column.id } });
+            void action.mutateAsync({ type: "update", id: issue.id, patch: { columnId: column.id } }).catch(failed);
           // An agent picked here starts right away: assigned, its run linked, in progress (as on the web).
           if (starter) start.run(issue, starter.id, { created: true });
           successHaptic();
@@ -112,189 +128,128 @@ export function NewIssueForm() {
             title: t("mobile.issues.form.created", { number: issue.number }),
             ...(starter ? { agentId: starter.id } : {}),
           });
-          done.current = true;
+          leave();
           close();
         },
-        onError: () => toast({ title: t("mobile.issues.form.createFailed"), icon: "x" }),
+        onError: failed,
       },
     );
   };
 
-  const choices: Actor[] = [
-    ...agents.map((a) => ({ type: "agent" as const, id: a.id })),
-    ...(meId ? [{ type: "person" as const, id: meId }] : []),
-  ];
+  const pickPriority = () =>
+    chooseAction(
+      t("issues.form.priority"),
+      PRIORITIES.map((p) => ({
+        label: t(`issues.priority.${p}`),
+        checked: p === priority,
+        onPress: () => setPriority(p),
+      })),
+      t("common.cancel"),
+    );
+  const askDue = async () => {
+    const day = await pickDue(t, due);
+    if (day !== undefined) setDue(day);
+  };
   return (
-    <View style={[styles.screen, { backgroundColor: c.grouped }]}>
-      <PushedHeader
-        title={t("mobile.issues.form.title")}
-        solid={false}
-        grouped
-        action={{ label: t("mobile.issues.form.create"), disabled: !ready, onPress: submit }}
-      />
-      <ScrollView
-        contentInsetAdjustmentBehavior="automatic"
-        keyboardShouldPersistTaps="handled"
-        automaticallyAdjustKeyboardInsets
-        contentContainerStyle={[styles.in, { paddingBottom: 24 + insets.bottom }]}
-      >
-        <Locked when={action.isPending} style={styles.fields}>
-          <TextArea
-            value={title}
-            onChangeText={setTitle}
-            placeholder={t("mobile.issues.form.titlePlaceholder")}
-            accessibilityLabel={t("issues.form.title")}
-            multiline={false}
-            minHeight={50}
-            autoFocus
-            returnKeyType="next"
-            maxLength={300}
-          />
-          <TextArea
-            value={text}
-            onChangeText={setText}
-            placeholder={t("mobile.issues.form.description")}
-            accessibilityLabel={t("mobile.issues.form.description")}
-            minHeight={96}
-            limit={DESCRIPTION_LIMIT}
-          />
-          <View>
-            <GroupedHeader>{t("mobile.issues.form.who")}</GroupedHeader>
-            <GroupedList>
-              <GroupedRow
-                label={
-                  only
-                    ? assigneeNames(
-                        t,
-                        who.map((a) => whoName(a)),
-                      )
-                    : whoName(null)
-                }
-                leading={only ? <Face who={only} size={OPTION_ROW.face} live={false} /> : undefined}
-                icon={only ? undefined : "agent"}
-                value={whoRole || undefined}
-                chevron
-                onPress={() => toggle("who")}
-              />
-              {/* Open, every choice with a check on the picked ones: a tap adds or takes one off, and it stays open. */}
-              {open === "who"
-                ? choices.map((a) => (
-                    <GroupedRow
-                      key={`${a.type}:${a.id}`}
-                      label={whoName(a)}
-                      leading={<Face who={a} size={OPTION_ROW.face} live={false} />}
-                      value={a.type === "agent" ? (dir.agentById.get(a.id)?.role ?? undefined) : undefined}
-                      checked={picked(a)}
-                      onPress={() =>
-                        setWho(picked(a) ? who.filter((w) => !(w.type === a.type && w.id === a.id)) : [...who, a])
-                      }
-                    />
-                  ))
-                : null}
-            </GroupedList>
-            {starter ? (
-              <GroupedFooter>
-                {/* "Starts as soon as it's created" isn't true for an agent with no AI: it waits for one. */}
-                {aiStateOf(ai.data, starter.id) === "no_ai"
-                  ? t("mobile.ai.taskNoAi", { name: dir.agentById.get(starter.id)?.name ?? "" })
-                  : t("mobile.issues.form.agentStarts")}
-              </GroupedFooter>
+    <SettingsPage
+      title={t("mobile.issues.form.title")}
+      action={{ label: t("mobile.issues.form.create"), disabled: !ready, onPress: submit }}
+      locked={action.isPending}
+      toolbar
+    >
+      <View style={styles.fields}>
+        <TitleArea
+          title={title}
+          onTitle={setTitle}
+          placeholder={t("mobile.issues.form.titlePlaceholder")}
+          accessibilityLabel={t("issues.form.title")}
+          limit={TITLE_LIMIT}
+        />
+        <TextArea
+          value={text}
+          onChangeText={setText}
+          placeholder={t("mobile.issues.form.description")}
+          accessibilityLabel={t("mobile.issues.form.description")}
+          minHeight={96}
+          limit={DESCRIPTION_LIMIT}
+        />
+        <View>
+          <GroupedHeader>{t("mobile.issues.form.who")}</GroupedHeader>
+          <GroupedList>
+            <GroupedRow
+              label={
+                only
+                  ? assigneeNames(
+                      t,
+                      who.map((a) => whoName(a)),
+                    )
+                  : whoName(null)
+              }
+              leading={only ? <Face who={only} size={GROUPED_ROW.lead} live={false} /> : undefined}
+              icon={only ? undefined : "agent"}
+              value={whoRole || undefined}
+              menu
+              onPress={() => void pickWho(who, setPicked)}
+            />
+          </GroupedList>
+          {starter ? (
+            <GroupedFooter>
+              {/* "Starts as soon as it's created" isn't true for an agent with no AI: it waits for one. */}
+              {aiStateOf(ai.data, starter.id) === "no_ai"
+                ? t("mobile.ai.taskNoAi", { name: dir.agentById.get(starter.id)?.name ?? "" })
+                : t("mobile.issues.form.agentStarts")}
+            </GroupedFooter>
+          ) : null}
+        </View>
+        {/* Its facts under a list of their own, with no heading: each row names itself. */}
+        <View style={styles.details}>
+          <GroupedList>
+            {column ? (
+              <GroupedRow icon="circle" label={t("issues.column")} sub={columnLabel(column)} subLines={0} />
             ) : null}
-          </View>
-          <View>
-            <GroupedHeader>{t("mobile.issues.form.details")}</GroupedHeader>
-            <GroupedList>
-              {column ? (
-                <GroupedRow icon="circle" label={t("issues.column")} sub={columnLabel(column)} subLines={0} />
-              ) : null}
-              {projects.length > 0 ? (
-                <GroupedRow
-                  leading={<ProjectDot color={project?.color} />}
-                  label={t("issues.projects.label")}
-                  value={project?.name ?? t("issues.projects.none")}
-                  chevron
-                  onPress={() => toggle("project")}
-                />
-              ) : null}
-              {open === "project"
-                ? [...projects, null]
-                    .filter((p) => (p?.id ?? null) !== (project?.id ?? null))
-                    .map((p) => (
-                      <GroupedRow
-                        key={p?.id ?? "none"}
-                        leading={<ProjectDot color={p?.color} />}
-                        label={p?.name ?? t("issues.projects.none")}
-                        onPress={() => {
-                          setProjectId(p?.id ?? null);
-                          setOpen(null);
-                        }}
-                      />
-                    ))
-                : null}
+            {projects.length > 0 ? (
               <GroupedRow
-                icon="flag"
-                label={t("issues.form.priority")}
-                value={t(`issues.priority.${priority}`)}
-                chevron
-                onPress={() => toggle("priority")}
+                logo={<ProjectDot color={project?.color} />}
+                label={t("issues.projects.label")}
+                value={project?.name ?? t("issues.projects.none")}
+                menu
+                onPress={() => void pickProject(project, setProjectId)}
               />
-              {open === "priority" ? (
-                <View style={styles.inline}>
-                  <Filters
-                    items={PRIORITIES.map((p) => ({ key: p, label: t(`issues.priority.${p}`) }))}
-                    value={priority}
-                    onChange={(k) => {
-                      setPriority(k as IssuePriority);
-                      setOpen(null);
-                    }}
-                  />
-                </View>
-              ) : null}
-              <GroupedRow
-                icon="clock"
-                label={t("mobile.issues.form.due")}
-                value={t(`mobile.issues.form.dueChoice.${due}`)}
-                chevron
-                onPress={() => toggle("due")}
-              />
-              {open === "due" ? (
-                <View style={styles.inline}>
-                  <Filters
-                    items={DUE_CHOICES.map((d) => ({ key: d, label: t(`mobile.issues.form.dueChoice.${d}`) }))}
-                    value={due}
-                    onChange={(k) => {
-                      setDue(k as DueChoice);
-                      setOpen(null);
-                    }}
-                  />
-                </View>
-              ) : null}
-              <GroupedRow
-                icon={sees.choice.mode === "everyone" ? "globe" : "lock"}
-                label={t("whoSees.label")}
-                value={seesLabel(sees.choice)}
-                chevron
-                onPress={() => toggle("sees")}
-              />
-            </GroupedList>
-            {open === "sees" ? (
-              <View style={styles.seesRows}>
-                <WhoSeesRows draft={sees} />
-                <GroupedFooter>{t("whoSees.admins")}</GroupedFooter>
-              </View>
             ) : null}
-          </View>
-        </Locked>
-      </ScrollView>
-    </View>
+            <GroupedRow
+              icon="flag"
+              label={t("issues.form.priority")}
+              value={t(`issues.priority.${priority}`)}
+              menu
+              onPress={pickPriority}
+            />
+            <GroupedRow
+              icon="clock"
+              label={t("mobile.issues.form.due")}
+              value={due ? upperFirst(dueLabel(t, locale, due), locale) : t("mobile.issues.form.dueChoice.none")}
+              menu
+              onPress={() => void askDue()}
+            />
+            <GroupedRow
+              icon={audience.mode === "everyone" ? "globe" : "lock"}
+              label={t("whoSees.label")}
+              value={seesLabel(audience)}
+              wholeValue
+              menu
+              onPress={() =>
+                sheet.open(<WhoWillSeeTray title={t("whoSees.taskTitle")} value={audience} apply={setAudience} />)
+              }
+            />
+          </GroupedList>
+        </View>
+      </View>
+    </SettingsPage>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1 },
-  // A form's 16 pt sides, as Nova rotina's.
-  in: { paddingHorizontal: 16, paddingTop: 8, gap: 12 },
-  fields: { gap: 12 },
-  inline: { paddingVertical: 10, marginHorizontal: -2 },
-  seesRows: { gap: 12, marginTop: 12 },
+  // Under the page's own 4 pt top: the fields 8 under the bar, 12 apart.
+  fields: { paddingTop: 4, gap: 12 },
+  // A header's room above the list, so it stands apart from the one over it.
+  details: { paddingTop: 12 },
 });

@@ -89,8 +89,8 @@ test("team items: who manages credentials creates and edits; a member sees them 
     website: "https://acme.example",
     username: "ops@acme.example",
     hasSecret: true,
-    // A new team item: everyone in the workspace sees it, no agent uses it yet.
-    access: { everyone: true, allAgents: false, agentIds: [] },
+    // A new team item: everyone in the workspace sees it, every agent uses it.
+    access: { everyone: true, allAgents: true, agentIds: [] },
     can: { edit: true, delete: true },
   });
   const key = await create(w.owner, w.vault, {
@@ -129,6 +129,45 @@ test("team items: who manages credentials creates and edits; a member sees them 
   const audit = await (await w.owner(`/api/app/organizations/${w.orgId}/audit?kind=change`)).text();
   expect(audit).not.toContain(PASSWORD);
   expect(audit).not.toContain(KEY_VALUE);
+});
+
+test("a certificate: saved with its file, replaced by a new one, its refusals in codes, and never sent back", async () => {
+  const w = await workspace();
+  const file = Buffer.from("not a real certificate").toString("base64");
+  const certificate = { fileName: "acme.pfx", file, password: "fake password" };
+  const input = { kind: "certificate", scope: "team", title: "", keyName: "ACME_SIGNING", certificate };
+  const made = await create(w.owner, w.vault, input);
+  expect(made.status).toBe(201);
+  expect(made.item).toMatchObject({ kind: "certificate", keyName: "ACME_SIGNING", keyHint: "acme.pfx" });
+  const at = `${w.vault}/items/${made.item?.id}`;
+  const renewed = Buffer.from("another fake").toString("base64");
+  const patched = await w.owner(at, {
+    method: "PATCH",
+    json: { certificate: { fileName: "renewed.pem", file: renewed } },
+  });
+  expect(patched.status).toBe(200);
+  const seen = [
+    made.text,
+    await patched.text(),
+    await (await w.owner(at)).text(),
+    (await overviewOf(w.ana, w.vault)).text,
+  ];
+  for (const secret of [file, renewed, "fake password"]) expect(seen.join()).not.toContain(secret);
+  expect(seen.at(-1)).toContain("renewed.pem");
+  const refused = async (over: object) => {
+    const r = await create(w.owner, w.vault, { ...input, keyName: "OTHER", ...over });
+    return [r.status, (JSON.parse(r.text) as { error?: { code?: string } }).error?.code];
+  };
+  expect(await refused({ certificate: { ...certificate, fileName: "acme.crt" } })).toEqual([
+    400,
+    "vault.certificate_type",
+  ]);
+  const large = Buffer.alloc(32 * 1024 + 1).toString("base64");
+  expect(await refused({ certificate: { ...certificate, file: large } })).toEqual([400, "vault.certificate_too_large"]);
+  expect(await refused({ kind: "key", keyName: "ACME_SIGNING_PASSWORD", secret: KEY_VALUE })).toEqual([
+    409,
+    "vault.certificate_password_name",
+  ]);
 });
 
 test("a team item shared with some people: only they and its managers see it", async () => {
@@ -358,6 +397,36 @@ test("importing a passwords file: a dry run only counts; HTTPS logins with a pas
   expect((await w.owner(`${w.vault}/import`, { json: { csv: huge, scope: "personal", dryRun: true } })).status).toBe(
     400,
   );
+});
+
+test("a team import with its own access, then many items restricted and deleted in one call each", async () => {
+  const w = await workspace();
+  const csv = ["url,username,password", "https://a.example,ops,pw-a-51c0", "https://b.example,ops,pw-b-7e22"].join(
+    "\n",
+  );
+  const onlyOwner = { everyone: false, roleIds: [], userIds: [w.ownerId], allAgents: false, agentIds: [] };
+  const imported = await w.owner(`${w.vault}/import`, {
+    json: { csv, scope: "team", dryRun: false, access: onlyOwner },
+  });
+  expect(imported.status).toBe(200);
+  // Shared with the owner alone: Ana sees none of them.
+  expect((await overviewOf(w.ana, w.vault)).overview.items).toEqual([]);
+  const ids = (await overviewOf(w.owner, w.vault)).overview.items.map((i) => i.id);
+  expect(ids).toHaveLength(2);
+
+  const everyone = { everyone: true, roleIds: [], userIds: [], allAgents: false, agentIds: [] };
+  const bulk = `${w.vault}/items/bulk`;
+  // Ana doesn't manage credentials: nothing of the team's changes for her.
+  const refused = await w.ana(`${bulk}/access`, { method: "PUT", json: { ids, access: everyone } });
+  expect(await refused.json()).toEqual({ changed: 0, kept: 2 });
+  const opened = await w.owner(`${bulk}/access`, { method: "PUT", json: { ids, access: everyone } });
+  expect(await opened.json()).toEqual({ changed: 2, kept: 0 });
+  expect((await overviewOf(w.ana, w.vault)).overview.items).toHaveLength(2);
+  expect((await w.owner(`${bulk}/access`, { method: "PUT", json: { ids: [], access: everyone } })).status).toBe(400);
+
+  const deleted = await w.owner(`${bulk}/delete`, { json: { ids } });
+  expect(await deleted.json()).toEqual({ deleted: 2, kept: 0 });
+  expect((await overviewOf(w.owner, w.vault)).overview.items).toEqual([]);
 });
 
 test("several keys in one save: all or none, the team's only with the permission, and never a value back", async () => {

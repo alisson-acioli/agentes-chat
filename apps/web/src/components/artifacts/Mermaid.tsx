@@ -1,4 +1,4 @@
-import { Button } from "@agenteschat/ui";
+import { BoundedMap, Button, cx } from "@agenteschat/ui";
 import { type CSSProperties, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { CodeBlock } from "@/components/CodeBlock";
@@ -7,6 +7,9 @@ import { type Drawing, drawWithMermaid, mermaidDrawable, mermaidRunsApart, svgDr
 
 /** Source → SVG markup in the page's theme. Swappable for tests (the real one needs a browser layout engine). */
 export type MermaidRenderer = (id: string, source: string, dark: boolean) => Promise<string>;
+
+/** Drawings kept for the page's life: each is a whole SVG, and a long session meets many. */
+const DRAWINGS_KEPT = 50;
 
 let renderer: MermaidRenderer = drawWithMermaid;
 let runsApart = mermaidRunsApart;
@@ -18,7 +21,17 @@ let queue: Promise<void> = Promise.resolve();
  * Diagrams already drawn, by theme and source, and those mermaid couldn't draw (null): shown again (the streamed answer
  * giving way to the message, a page opened again) they show at once, and mermaid isn't asked again.
  */
-const drawn = new Map<string, Drawing | null>();
+const drawn = new BoundedMap<string, Drawing | null>(DRAWINGS_KEPT);
+
+/** On a shared thread, only small diagrams of these types start automatically on wiki pages. */
+function smallWikiDiagram(source: string): boolean {
+  if (source.length > 2000 || /%%\{|@\{|^\s*---\s*$/m.test(source)) return false;
+  return (
+    /^(?:(?:flowchart|graph)[ \t]+(?:TB|TD|BT|RL|LR)|sequenceDiagram|erDiagram|stateDiagram(?:-v2)?)[ \t]*$/m.test(
+      source.trimStart().split(/\r\n?|\n/, 1)[0] ?? "",
+    ) && (source.match(/[\n;&]|--|==|\.\./g)?.length ?? 0) <= 100
+  );
+}
 
 /** Tests: a renderer in mermaid's place (null for mermaid), and whether it draws unasked (see `mermaidRunsApart`). */
 export function setMermaidRenderer(next: MermaidRenderer | null, apart = true) {
@@ -33,21 +46,24 @@ export function setMermaidRenderer(next: MermaidRenderer | null, apart = true) {
  * theme is being drawn, the block keeps what it showed last. Where mermaid would draw on the page's own thread
  * (`mermaidRunsApart`) a diagram waits for the viewer: `asked`, or `draw` while it's set.
  */
-function useMermaid(source: string, asked = false): { drawing: Drawing | null | undefined; draw?: () => void } {
+function useMermaid(
+  source: string,
+  { asked = false, autoDraw = false, enabled = true } = {},
+): { drawing: Drawing | null | undefined; draw?: () => void } {
   const dark = useDarkTheme();
   const key = `${dark ? "dark" : "light"}\n${source}`;
   const drawable = mermaidDrawable(source);
   const [last, setLast] = useState<Drawing | null | undefined>(() => drawn.get(key));
   const [pressed, setPressed] = useState(false);
   const wanted = asked || pressed;
-  const [held, setHeld] = useState(false);
+  const [held, setHeld] = useState<string>();
   const typed = useRef<string | undefined>(undefined);
   useEffect(() => {
     // A source being edited (the wiki's side-by-side preview) is drawn once the typing stops. Noted before the early
     // returns: a block that mounts with its drawing already made still waits on the first edit.
     const wait = typed.current === undefined || typed.current === key ? 0 : 300;
     typed.current = key;
-    if (!drawable) return;
+    if (!drawable || !enabled) return;
     if (drawn.has(key)) {
       setLast(drawn.get(key));
       return;
@@ -62,10 +78,11 @@ function useMermaid(source: string, asked = false): { drawing: Drawing | null | 
           setLast(drawn.get(key));
           return;
         }
-        if (!wanted && !(await runsApart())) {
-          if (live) setHeld(true);
+        if (!wanted && !(autoDraw && smallWikiDiagram(source)) && !(await runsApart())) {
+          if (live) setHeld(key);
           return;
         }
+        if (!live) return;
         let drawing: Drawing | null;
         try {
           drawing = svgDrawing(await renderer(`mmd-${++counter}`, source, dark));
@@ -86,9 +103,9 @@ function useMermaid(source: string, asked = false): { drawing: Drawing | null | 
       live = false;
       clearTimeout(timer);
     };
-  }, [key, source, dark, drawable, wanted]);
+  }, [key, source, dark, drawable, wanted, autoDraw, enabled]);
   if (!drawable) return { drawing: null };
-  if (held && !wanted) return { drawing: undefined, draw: () => setPressed(true) };
+  if (held === key && !wanted && !drawn.has(key)) return { drawing: undefined, draw: () => setPressed(true) };
   return { drawing: drawn.has(key) ? drawn.get(key) : last };
 }
 
@@ -99,10 +116,10 @@ function useMermaid(source: string, asked = false): { drawing: Drawing | null | 
  */
 export function MermaidDiagram({ source, label, compact }: { source: string; label: string; compact?: boolean }) {
   const { t } = useTranslation();
-  const { drawing, draw } = useMermaid(source, !compact);
+  const { drawing, draw } = useMermaid(source, { asked: !compact });
   if (drawing === null || draw) {
     return (
-      <div className="artifact-diagram artifact-diagram--failed">
+      <div className={cx("artifact-diagram artifact-diagram--failed", compact && "artifact-diagram--compact")}>
         {!compact && <p className="small muted">{t("artifacts.diagramFailed")}</p>}
         <pre className="md__code">
           <code>{source}</code>
@@ -125,16 +142,28 @@ export function MermaidDiagram({ source, label, compact }: { source: string; lab
 
 /**
  * A ```mermaid block in a message or page: its code card shows the diagram ("Código" flips to the source, copy is
- * always there). Until it's drawn, or when it can't be, the card shows the code like any other block, and "Ver
- * diagrama" while the drawing waits for the viewer (`mermaidRunsApart`).
+ * always there). Wiki pages start with the preview loading. Elsewhere the card shows the source while it waits,
+ * with "Ver diagrama" if the viewer needs to start the drawing. A failed drawing shows its source.
  */
-export function MermaidOrCode({ text }: { text: string }) {
+export function MermaidOrCode({ text, autoDraw = false }: { text: string; autoDraw?: boolean }) {
   const { t } = useTranslation();
-  const { drawing, draw } = useMermaid(text);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const [near, setNear] = useState(typeof IntersectionObserver !== "function");
+  useEffect(() => {
+    const card = cardRef.current;
+    if (!autoDraw || !card || typeof IntersectionObserver !== "function") return;
+    const observer = new IntersectionObserver(([entry]) => setNear(entry?.isIntersecting ?? false), {
+      rootMargin: "200px 0px",
+    });
+    observer.observe(card);
+    return () => observer.disconnect();
+  }, [autoDraw]);
+  const { drawing, draw } = useMermaid(text, { autoDraw, enabled: !autoDraw || near });
   return (
     <CodeBlock
       lang="mermaid"
       text={text}
+      cardRef={cardRef}
       action={
         draw && (
           <Button variant="ghost" size="sm" onClick={draw}>
@@ -150,6 +179,10 @@ export function MermaidOrCode({ text }: { text: string }) {
             aria-description={drawing.description}
             style={drawing.width ? ({ "--w": `${drawing.width}px` } as CSSProperties) : undefined}
           />
+        ) : autoDraw && drawing === undefined && !draw ? (
+          <span className="small muted" role="status">
+            {t("artifacts.rendering")}
+          </span>
         ) : undefined
       }
     />

@@ -1,62 +1,63 @@
+import { errorText } from "@agenteschat/client/lib/errors";
 import {
   moveErrorOf,
   pickedTargetKey,
+  planDroppedText,
   type TargetOption,
   targetOptions,
 } from "@agenteschat/client/lib/machine-outages";
 import { type ReactNode, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ActivityIndicator, StyleSheet, View } from "react-native";
+import { StyleSheet, View } from "react-native";
 import {
   Button,
+  GROUPED_ROW,
   GroupedFooter,
   GroupedHeader,
   GroupedList,
   GroupedRow,
   LineIcon,
   Locked,
-  OPTION_ROW,
   ProviderLogo,
+  SheetFoot,
   SheetScreen,
+  SheetTitle,
+  SkeletonList,
   Text,
   useToast,
 } from "@/ui";
+import { openConnectAi } from "../ai/NoAiCard";
 import { AgentFace } from "../shared/Face";
-import { useColors } from "../shared/hooks";
-import { SheetTitle } from "../shared/PromptForm";
+import { LoadFailed } from "../shared/FirstUse";
 import { successHaptic, tapHaptic } from "../shared/parts";
-import { computerIcon, type MachineOutage, moveToast, sheetDesc, targetText, waitingText } from "./logic";
+import { computerIcon, type MachineOutage, moveToast, targetText, waitingText } from "./logic";
 import { useMachineOutages, useMoveAgents } from "./queries";
 
 /**
  * "Trocar o computador", a native form sheet: "Para onde" (only the
  * targets that can run the waiting agents' brains; one that can't take them now is disabled with the reason),
  * "Quem troca" (a switch per agent with what it has waiting), the plain hint that a task that already changed
- * files on the old computer waits for it, then "Trocar N agentes" and "Agora não". The result is a toast.
+ * files on the old computer waits for it, then "Trocar N agentes". The result is a toast.
  */
 export function SwitchComputerSheet({ machineId, onClose }: { machineId: string; onClose: () => void }) {
   const { t } = useTranslation();
-  const c = useColors();
   const q = useMachineOutages();
   const outage = q.data?.outages.find((o) => o.machineId === machineId) ?? null;
 
   let body: ReactNode;
   if (!q.data) {
-    body = q.isError ? <Text tone="muted">{t("mobile.app.failed")}</Text> : <ActivityIndicator color={c.muted} />;
+    body = q.isError ? <LoadFailed error={q.error} onRetry={() => void q.refetch()} /> : <SkeletonList rows={3} />;
   } else if (!outage || outage.agents.length === 0) {
     body = (
-      <>
-        <Text variant="body" tone="muted">
-          {outage ? t("mobile.outage.sheet.gone", { computer: outage.name }) : t("mobile.outage.card.backSome")}
-        </Text>
-        <Button variant="secondary" wide label={t("mobile.common.close")} onPress={onClose} />
-      </>
+      <Text variant="body" tone="ink2">
+        {outage ? t("mobile.outage.sheet.gone", { computer: outage.name }) : t("mobile.outage.card.backSome")}
+      </Text>
     );
   } else {
     body = <SwitchForm key={outage.machineId} outage={outage} targets={q.targets} onClose={onClose} />;
   }
   return (
-    <SheetScreen>
+    <SheetScreen fit>
       <SheetTitle title={t("mobile.outage.sheet.title")} />
       {body}
     </SheetScreen>
@@ -103,11 +104,23 @@ function SwitchForm({
       {
         onSuccess: (r) => {
           const said = moveToast(t, r, o.name);
+          const nameOf = (agentId: string) => o.agents.find((a) => a.agentId === agentId)?.name ?? "";
+          const plans = planDroppedText(t, r, { from: o.name, to: target.name, nameOf });
+          const subtitle = [...plans.lines, said.subtitle].filter(Boolean).join(" · ");
+          const signIn = plans.signIn;
           if (said.ok) successHaptic();
           toast({
             title: said.title,
-            ...(said.subtitle ? { subtitle: said.subtitle } : {}),
+            ...(subtitle ? { subtitle } : {}),
             icon: said.ok ? "check" : "x",
+            ...(signIn
+              ? {
+                  action: {
+                    label: t("outage.done.signIn", { name: target.name }),
+                    onPress: () => openConnectAi({ agentId: signIn.agentId, plan: signIn.plan }),
+                  },
+                }
+              : {}),
           });
           onClose();
         },
@@ -116,7 +129,7 @@ function SwitchForm({
           toast({
             title: code
               ? t(`mobile.outage.error.${code.slice("machine.".length)}`, { computer: o.name })
-              : t("mobile.app.failed"),
+              : errorText(t, err),
             icon: "x",
           });
         },
@@ -126,10 +139,6 @@ function SwitchForm({
 
   return (
     <>
-      <Text variant="body" tone="muted">
-        {sheetDesc(t, o, chosen)}
-      </Text>
-
       {/* Settings' groups: each header on its group and each note under it, at the groups' own spacing. */}
       <Locked when={move.isPending}>
         <GroupedHeader>{t("mobile.outage.sheet.where")}</GroupedHeader>
@@ -160,12 +169,19 @@ function SwitchForm({
         </GroupedList>
         {!options.some((x) => x.enabled) ? <GroupedFooter>{t("mobile.outage.sheet.none")}</GroupedFooter> : null}
 
-        <GroupedHeader>{t("mobile.outage.sheet.who")}</GroupedHeader>
+        <GroupedHeader
+          hint={{
+            name: t("common.about", { label: t("mobile.outage.sheet.who") }),
+            text: t("mobile.outage.sheet.hint", { computer: o.name }),
+          }}
+        >
+          {t("mobile.outage.sheet.who")}
+        </GroupedHeader>
         <GroupedList>
           {o.agents.map((a) => (
             <GroupedRow
               key={a.agentId}
-              leading={<AgentFace agentId={a.agentId} size={OPTION_ROW.face} mode="rest" live={false} />}
+              leading={<AgentFace agentId={a.agentId} size={GROUPED_ROW.lead} mode="rest" live={false} />}
               label={a.name}
               value={waitingText(t, a)}
               toggle={chosen.has(a.agentId)}
@@ -173,10 +189,9 @@ function SwitchForm({
             />
           ))}
         </GroupedList>
-        <GroupedFooter>{t("mobile.outage.sheet.hint", { computer: o.name })}</GroupedFooter>
       </Locked>
 
-      <View style={styles.acts}>
+      <SheetFoot>
         <Button
           variant="primary"
           wide
@@ -185,8 +200,7 @@ function SwitchForm({
           disabled={!target || count === 0}
           onPress={submit}
         />
-        <Button variant="ghost" wide label={t("mobile.outage.sheet.later")} onPress={onClose} />
-      </View>
+      </SheetFoot>
     </>
   );
 }
@@ -210,6 +224,5 @@ function BrainsLine({ brains, text }: { brains: TargetOption["brains"]; text: st
 const styles = StyleSheet.create({
   // The marks stay on the first of its two lines.
   descLine: { flexDirection: "row", alignItems: "flex-start", gap: 6, minWidth: 0 },
-  acts: { gap: 8, marginTop: 4 },
   shrink: { flexShrink: 1 },
 });

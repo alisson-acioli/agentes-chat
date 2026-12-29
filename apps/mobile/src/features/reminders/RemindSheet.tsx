@@ -3,23 +3,37 @@ import { textOrMedia } from "@agenteschat/client/lib/media";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { StyleSheet, View } from "react-native";
-import { Button, Card, Filters, Icon, IconButton, type IconName, Locked, Text, useToast } from "@/ui";
+import {
+  Button,
+  Card,
+  Disclosure,
+  Filters,
+  IconButton,
+  type IconName,
+  Locked,
+  SheetFoot,
+  SheetTitle,
+  Text,
+  useToast,
+} from "@/ui";
+import { DayPick } from "../calendar/DayPick";
 import { Face } from "../shared/Face";
-import { useColors, useOrgId, useWhen } from "../shared/hooks";
+import { useOrgId, useWhen } from "../shared/hooks";
+import { useKeptText } from "../shared/kept-text";
 import { previewOf } from "../shared/logic";
-import { SheetTitle } from "../shared/PromptForm";
-import { ActionList, successHaptic, Tile, useSurface } from "../shared/parts";
+import { ActionList, successHaptic, useSurface } from "../shared/parts";
 import { useSheet } from "../shared/SheetHost";
 import { TextArea } from "../shared/TextArea";
 import {
   atDayTime,
-  type ClockTime,
   checkWhen,
+  dayAfter,
   dayChoices,
   dayOffsetOf,
   defaultCustom,
   deviceTimezone,
   isoWithOffset,
+  MAX_AHEAD_MS,
   MINUTE_STEP,
   type ReminderPreset,
   reminderErrorKey,
@@ -28,6 +42,9 @@ import {
 } from "./logic";
 
 const PRESET_ICON: Record<ReminderPreset, IconName> = { inHour: "clock", tonight: "moon", tomorrowMorning: "sun" };
+
+/** The choice after the week's days: any other, on a month's grid. */
+const PICK_DAY = "pick";
 
 /** "Hoje, 19:00", "Amanhã, 9:00", "sexta, 23 de out., 14:30". */
 export function useWhenLabel() {
@@ -43,45 +60,22 @@ export function useWhenLabel() {
   };
 }
 
-/**
- * "Lembrar": what (a message, or a line of text from the composer) and when
- * (a quick time, or a day and time picked here). An agent of the
- * conversation posts the reminder where it was asked.
- */
-export function RemindSheet({
+/** Sets a reminder for this conversation: the toast says when, or why it couldn't; `onDone` once it is set. */
+function useCreateReminder({
   channelId,
   threadId,
   message,
-  initialText = "",
 }: {
   channelId: string;
-  /** The thread on screen (the reminder lands there). */
   threadId: string | null;
-  /** "Lembrar disso" on a message: its text is what to remember. */
-  message?: Message | null;
-  initialText?: string;
+  message: Message | null;
 }) {
   const { t } = useTranslation();
-  const orgId = useOrgId();
-  const c = useColors();
   const toast = useToast();
-  const sheet = useSheet();
-  const surface = useSurface();
   const whenLabel = useWhenLabel();
-  const { locale } = useWhen();
-  const action = useReminderAction(orgId);
-  const [text, setText] = useState(initialText);
-  const [custom, setCustom] = useState<{ dayOffset: number; time: ClockTime } | null>(null);
-  // The quick times and the days are fixed while the sheet is open.
-  const now = useMemo(() => new Date(), []);
-  const presets = useMemo(() => reminderPresets(now), [now]);
-  const days = useMemo(() => dayChoices(now, 7), [now]);
-  // A message with no text of its own (a request card) still needs a line to remember.
-  const needsText = !message || !previewOf(message.body);
-  const ready = !needsText || text.trim().length > 0;
-
-  const submit = (at: Date) => {
-    if (!ready || action.isPending) return;
+  const action = useReminderAction(useOrgId());
+  const submit = (at: Date, text: string, onDone: () => void) => {
+    if (action.isPending) return;
     const check = checkWhen(at, new Date());
     if (check !== "ok") {
       toast({ title: t(`mobile.remind.error.${check}`), icon: "x" });
@@ -100,7 +94,7 @@ export function RemindSheet({
       { type: "create", input },
       {
         onSuccess: () => {
-          sheet.close();
+          onDone();
           successHaptic();
           toast({ title: t("mobile.remind.done"), subtitle: whenLabel(at), icon: "clock" });
         },
@@ -111,124 +105,219 @@ export function RemindSheet({
       },
     );
   };
+  return { submit, pending: action.isPending };
+}
 
-  const customAt = custom ? atDayTime(days[custom.dayOffset] ?? now, custom.time) : null;
-  const customCheck = customAt ? checkWhen(customAt, new Date()) : "ok";
-  const moveTime = (minutes: number) => setCustom((cur) => (cur ? { ...cur, time: stepTime(cur.time, minutes) } : cur));
+/**
+ * "Lembrar": what (a message, or a line of text from the composer; the person taps the field, the keyboard never
+ * comes up on its own) and when: a quick time, or "Escolher horário…", the tray's next page. An agent of the
+ * conversation posts the reminder where it was asked.
+ */
+export function RemindSheet({
+  channelId,
+  threadId,
+  message = null,
+  initialText = "",
+}: {
+  channelId: string;
+  /** The thread on screen (the reminder lands there). */
+  threadId: string | null;
+  /** "Lembrar disso" on a message: its text is what to remember. */
+  message?: Message | null;
+  initialText?: string;
+}) {
+  const { t } = useTranslation();
+  const sheet = useSheet();
+  const surface = useSurface();
+  const whenLabel = useWhenLabel();
+  const remind = useCreateReminder({ channelId, threadId, message });
+  const { text, write, forget } = useKeptText(`reminder:${threadId ?? channelId}:${message?.id ?? ""}`, initialText);
+  const done = () => {
+    forget();
+    sheet.close();
+  };
+  // The quick times are fixed while the sheet is open.
+  const now = useMemo(() => new Date(), []);
+  const presets = useMemo(() => reminderPresets(now), [now]);
+  // A message with no text of its own (a request card) still needs a line to remember.
+  const needsText = !message || !previewOf(message.body);
+  const ready = !needsText || text.trim().length > 0;
+  const what = message ? previewOf(textOrMedia(t, message.body, message.meta)) || t("mobile.chat.approvalPreview") : "";
 
   return (
     <>
-      <SheetTitle leading={<Tile icon="clock" />} title={t("mobile.remind.title")} subtitle={t("mobile.remind.sub")} />
+      <SheetTitle title={t("mobile.remind.title")} subtitle={t("mobile.remind.sub")} />
       {message ? (
         <View style={[styles.preview, surface]}>
           <Face who={message.author} size={24} live={false} />
           <Text variant="small" tone="ink2" numberOfLines={3} style={styles.grow}>
-            {previewOf(textOrMedia(t, message.body, message.meta)) || t("mobile.chat.approvalPreview")}
+            {what}
           </Text>
         </View>
       ) : null}
       {needsText ? (
-        <Locked when={action.isPending}>
+        <Locked when={remind.pending}>
           <TextArea
             value={text}
-            onChangeText={setText}
+            onChangeText={write}
             placeholder={t("mobile.remind.placeholder")}
             accessibilityLabel={t("mobile.remind.what")}
             minHeight={64}
-            autoFocus={!initialText}
           />
         </Locked>
       ) : null}
-      {custom === null ? (
-        <ActionList
+      <ActionList
+        items={[
+          ...presets.map(({ preset, at }) => ({
+            key: preset,
+            icon: PRESET_ICON[preset],
+            label: t(`mobile.remind.preset.${preset}`),
+            hint: whenLabel(at, now),
+            disabled: !ready || remind.pending,
+            onPress: () => remind.submit(at, text, done),
+          })),
+          {
+            key: "custom",
+            icon: "pen" as const,
+            label: t("mobile.remind.custom"),
+            trailing: <Disclosure />,
+            disabled: !ready,
+            onPress: () =>
+              sheet.push(
+                <RemindAt
+                  channelId={channelId}
+                  threadId={threadId}
+                  message={message}
+                  text={text}
+                  what={text.trim() || what}
+                  onDone={done}
+                />,
+              ),
+          },
+        ]}
+      />
+    </>
+  );
+}
+
+/**
+ * "Escolher horário…", over the quick times: the day (today, the next six, or any within a year from a
+ * month's grid) and the time, stepped in 15 minutes,
+ * said back in words (or why it can't be), and "Lembrar neste horário". Set, every step of the sheet closes.
+ */
+function RemindAt({
+  channelId,
+  threadId,
+  message,
+  text,
+  what,
+  onDone,
+}: {
+  channelId: string;
+  threadId: string | null;
+  message: Message | null;
+  /** What was written on the step before. */
+  text: string;
+  /** What is remembered, under the title. */
+  what: string;
+  /** Once it is set. */
+  onDone: () => void;
+}) {
+  const { t } = useTranslation();
+  const whenLabel = useWhenLabel();
+  const { locale } = useWhen();
+  const remind = useCreateReminder({ channelId, threadId, message });
+  // The days are fixed while the sheet is open.
+  const now = useMemo(() => new Date(), []);
+  const days = useMemo(() => dayChoices(now, 7), [now]);
+  const sheet = useSheet();
+  const [custom, setCustom] = useState(() => defaultCustom(now));
+  const day = dayAfter(now, custom.dayOffset);
+  const at = atDayTime(day, custom.time);
+  // Past the week, the day picked on the grid takes a choice of its own.
+  const further = custom.dayOffset >= days.length ? [day] : [];
+  const pickDay = () =>
+    sheet.push(
+      <DayPick
+        title={t("common.chooseDate")}
+        value={day}
+        min={now}
+        max={new Date(now.getTime() + MAX_AHEAD_MS)}
+        onPick={(picked) => {
+          setCustom((cur) => ({ ...cur, dayOffset: dayOffsetOf(picked, now) }));
+          sheet.back();
+        }}
+      />,
+    );
+  const check = checkWhen(at, new Date());
+  const moveTime = (minutes: number) => setCustom((cur) => ({ ...cur, time: stepTime(cur.time, minutes) }));
+  return (
+    <>
+      <SheetTitle title={t("mobile.remind.title")} subtitle={what || undefined} />
+      <Locked when={remind.pending} style={styles.custom}>
+        <Filters
           items={[
-            ...presets.map(({ preset, at }) => ({
-              key: preset,
-              icon: PRESET_ICON[preset],
-              label: t(`mobile.remind.preset.${preset}`),
-              hint: whenLabel(at, now),
-              disabled: !ready || action.isPending,
-              onPress: () => submit(at),
-            })),
-            {
-              key: "custom",
-              icon: "pen" as const,
-              label: t("mobile.remind.custom"),
-              trailing: <Icon name="right" size={18} color={c.faint} />,
-              disabled: !ready,
-              onPress: () => setCustom(defaultCustom(now)),
-            },
-          ]}
-        />
-      ) : (
-        <>
-          <Locked when={action.isPending} style={styles.custom}>
-            <Filters
-              items={days.map((d, i) => ({
-                key: String(i),
+            ...[...days, ...further].map((d) => {
+              const offset = dayOffsetOf(d, now);
+              return {
+                key: String(offset),
                 label:
-                  i === 0
+                  offset === 0
                     ? t("mobile.time.today")
-                    : i === 1
+                    : offset === 1
                       ? t("mobile.remind.tomorrow")
-                      : new Intl.DateTimeFormat(locale, { weekday: "short", day: "numeric" })
+                      : new Intl.DateTimeFormat(
+                          locale,
+                          offset < days.length
+                            ? { weekday: "short", day: "numeric" }
+                            : { day: "numeric", month: "short" },
+                        )
                           .format(d)
                           .replace(".", ""),
-              }))}
-              value={String(custom.dayOffset)}
-              onChange={(key) => setCustom((cur) => (cur ? { ...cur, dayOffset: Number(key) } : cur))}
+              };
+            }),
+            { key: PICK_DAY, label: t("common.chooseDate") },
+          ]}
+          value={String(custom.dayOffset)}
+          onChange={(key) => (key === PICK_DAY ? pickDay() : setCustom((cur) => ({ ...cur, dayOffset: Number(key) })))}
+        />
+        <Card>
+          <View style={styles.clock}>
+            <Stepper
+              value={String(custom.time.hour).padStart(2, "0")}
+              label={t("mobile.remind.hour")}
+              lessLabel={t("mobile.remind.hourLess")}
+              moreLabel={t("mobile.remind.hourMore")}
+              onLess={() => moveTime(-60)}
+              onMore={() => moveTime(60)}
             />
-            <Card>
-              <View style={styles.clock}>
-                <Stepper
-                  value={String(custom.time.hour).padStart(2, "0")}
-                  label={t("mobile.remind.hour")}
-                  lessLabel={t("mobile.remind.hourLess")}
-                  moreLabel={t("mobile.remind.hourMore")}
-                  onLess={() => moveTime(-60)}
-                  onMore={() => moveTime(60)}
-                />
-                <Text variant="display" tone="faint">
-                  :
-                </Text>
-                <Stepper
-                  value={String(custom.time.minute).padStart(2, "0")}
-                  label={t("mobile.remind.minute")}
-                  lessLabel={t("mobile.remind.minuteLess", { n: MINUTE_STEP })}
-                  moreLabel={t("mobile.remind.minuteMore", { n: MINUTE_STEP })}
-                  onLess={() => moveTime(-MINUTE_STEP)}
-                  onMore={() => moveTime(MINUTE_STEP)}
-                />
-              </View>
-            </Card>
-          </Locked>
-          <Text variant="small" tone={customCheck === "ok" ? "muted" : "danger"} style={styles.center}>
-            {customAt
-              ? customCheck === "ok"
-                ? whenLabel(customAt, now)
-                : t(`mobile.remind.error.${customCheck}`)
-              : ""}
-          </Text>
-          <Button
-            variant="primary"
-            wide
-            icon="clock"
-            label={t("mobile.remind.submit")}
-            loading={action.isPending}
-            disabled={!ready || !customAt || customCheck !== "ok"}
-            onPress={() => {
-              if (customAt) submit(customAt);
-            }}
-          />
-          <Button
-            variant="ghost"
-            wide
-            label={t("mobile.remind.quick")}
-            disabled={action.isPending}
-            onPress={() => setCustom(null)}
-          />
-        </>
-      )}
+            <Text variant="display" tone="faint">
+              :
+            </Text>
+            <Stepper
+              value={String(custom.time.minute).padStart(2, "0")}
+              label={t("mobile.remind.minute")}
+              lessLabel={t("mobile.remind.minuteLess", { n: MINUTE_STEP })}
+              moreLabel={t("mobile.remind.minuteMore", { n: MINUTE_STEP })}
+              onLess={() => moveTime(-MINUTE_STEP)}
+              onMore={() => moveTime(MINUTE_STEP)}
+            />
+          </View>
+        </Card>
+      </Locked>
+      <Text variant="small" tone={check === "ok" ? "muted" : "danger"} style={styles.center}>
+        {check === "ok" ? whenLabel(at, now) : t(`mobile.remind.error.${check}`)}
+      </Text>
+      <SheetFoot>
+        <Button
+          variant="primary"
+          wide
+          label={t("mobile.remind.submit")}
+          loading={remind.pending}
+          disabled={check !== "ok"}
+          onPress={() => remind.submit(at, text, onDone)}
+        />
+      </SheetFoot>
     </>
   );
 }

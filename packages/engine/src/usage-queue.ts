@@ -1,12 +1,17 @@
 import type { PubSub } from "@agenteschat/adapters";
 import { and, type Database, desc, eq, gt, gte, inArray, ne, schema, sql } from "@agenteschat/db";
+import { OWN_SIGN_IN } from "@agenteschat/providers/plans";
 import { planCheckedAt } from "@agenteschat/ui/plan-state";
+import { accountDisplayName, accountNameColumns } from "./ai-accounts/name";
+import { managesAgent, ownsAgent, REACH_COLUMNS } from "./audience";
 import { cancelRun, mayStopRun, runRequester } from "./cancel";
 import { writtenSince } from "./catch-up";
 import { ANSWER_ANYWAY_MS, type ClosedNote } from "./catch-up-triage";
 import { readableChannelIds } from "./channels";
 import { ForbiddenError, NotFoundError } from "./errors";
-import { can, requirePermission } from "./organizations";
+import { requirePermission } from "./organizations";
+import { isRightHand, isRightHandId, RIGHT_HAND } from "./right-hand";
+import { runState } from "./run-state";
 import { replyThreadOf } from "./runs";
 
 const { agentRuns, agents, agentWorks, channels, messages, routineRuns, routines } = schema;
@@ -62,6 +67,13 @@ export interface UsageQueue {
   resetsAt: string | null;
   /** A plan's line: when its plan was last read or asked about (`planCheckedAt`), which a limit lifted early needs. */
   checkedAt: string | null;
+  /**
+   * A plan's line: the account it waits on, which is another than the agent's own when its run went on with the next
+   * account of the order (ADR 0041 §6); null: the computer's own sign-in, or a budget.
+   */
+  account: { id: string; label: string } | null;
+  /** Every account of the order is at its limit: how many (`resetsAt` is when the first resets); null otherwise. */
+  chain: number | null;
   /** Other agents waiting in the same plan's line (it belongs to the sign-in, not the agent). */
   sharedWith: string[];
   rows: UsageQueueRow[];
@@ -73,7 +85,7 @@ export interface UsageQueue {
   closed: UsageQueueClosedRow[];
 }
 
-const USAGE_CODES = sql`(${agentRuns.transcript}->'waitingForBrain'->>'code' in ('plan_limit', 'budget', 'usage_pause'))`;
+const USAGE_CODES = sql`(${runState}->'waitingForBrain'->>'code' in ('plan_limit', 'budget', 'usage_pause'))`;
 
 /** People's conversations first, then long work, then routines, each by when it first paused. */
 const rank = (r: { background: boolean; workId: string | null }) => (r.background ? 2 : r.workId ? 1 : 0);
@@ -81,7 +93,7 @@ const rank = (r: { background: boolean; workId: string | null }) => (r.backgroun
 export async function usageQueue(db: Database, viewerId: string, orgId: string, agentId: string): Promise<UsageQueue> {
   const membership = await requirePermission(db, viewerId, orgId, "read");
   const [agent] = await db
-    .select({ id: agents.id, ownerUserId: agents.ownerUserId })
+    .select({ id: agents.id, builtin: agents.builtin, ...REACH_COLUMNS })
     .from(agents)
     .where(and(eq(agents.orgId, orgId), eq(agents.id, agentId)));
   if (!agent) throw new NotFoundError("Agent not found");
@@ -89,13 +101,14 @@ export async function usageQueue(db: Database, viewerId: string, orgId: string, 
     .select({
       run: agentRuns,
       requester: runRequester,
-      code: sql<string | null>`${agentRuns.transcript}->'waitingForBrain'->>'code'`,
-      source: sql<string | null>`${agentRuns.transcript}->'waitingForBrain'->>'source'`,
-      waitKey: sql<string | null>`${agentRuns.transcript}->'waitingForBrain'->>'waitKey'`,
-      plan: sql<string | null>`${agentRuns.transcript}->'waitingForBrain'->>'plan'`,
-      resetsAt: sql<string | null>`${agentRuns.transcript}->'waitingForBrain'->>'resetsAt'`,
-      since: sql<string>`coalesce(${agentRuns.transcript}->'waitingForBrain'->>'since',
-        ${agentRuns.transcript}->'usageWait'->>'since', ${agentRuns.transcript}->'catchUp'->>'since',
+      code: sql<string | null>`${runState}->'waitingForBrain'->>'code'`,
+      source: sql<string | null>`${runState}->'waitingForBrain'->>'source'`,
+      waitKey: sql<string | null>`${runState}->'waitingForBrain'->>'waitKey'`,
+      plan: sql<string | null>`${runState}->'waitingForBrain'->>'plan'`,
+      resetsAt: sql<string | null>`${runState}->'waitingForBrain'->>'resetsAt'`,
+      chain: sql<number | null>`(${runState}->'waitingForBrain'->>'chain')::int`,
+      since: sql<string>`coalesce(${runState}->'waitingForBrain'->>'since',
+        ${runState}->'usageWait'->>'since', ${runState}->'catchUp'->>'since',
         (extract(epoch from ${agentRuns.createdAt}) * 1000)::bigint::text)`,
       channelKind: channels.kind,
       channelName: channels.name,
@@ -108,7 +121,7 @@ export async function usageQueue(db: Database, viewerId: string, orgId: string, 
         eq(agentRuns.orgId, orgId),
         eq(agentRuns.agentId, agentId),
         sql`((${agentRuns.status} = 'waiting_input' and ${USAGE_CODES})
-          or (${agentRuns.status} = 'running' and ${agentRuns.transcript}->'catchUp' is not null))`,
+          or (${agentRuns.status} = 'running' and ${runState}->'catchUp' is not null))`,
       ),
     )
     .limit(500);
@@ -127,6 +140,9 @@ export async function usageQueue(db: Database, viewerId: string, orgId: string, 
     ordered.map((r) => r.run.channelId),
   );
   const shown = ordered.filter((r) => readable.has(r.run.channelId));
+  // The right hand's plans are each person's, and so is its line: what waits in others' conversations, and on whose
+  // account, isn't the viewer's to know.
+  const line = isRightHand(agent) ? shown : ordered;
   const workIds = shown.flatMap((r) => (r.run.workId ? [r.run.workId] : []));
   const bgIds = shown.filter((r) => r.run.background).map((r) => r.run.id);
   const pendingIds = shown.flatMap((r) => r.run.pendingMessageIds);
@@ -196,58 +212,75 @@ export async function usageQueue(db: Database, viewerId: string, orgId: string, 
           run: r.run,
           requester: r.requester,
           ownerUserId: agent.ownerUserId,
+          ownerRoleId: agent.ownerRoleId,
         })),
     });
   }
-  const head = ordered.find((r) => r.run.status === "waiting_input") ?? ordered[0];
-  const keys = [...new Set(ordered.flatMap((r) => (r.waitKey ? [r.waitKey] : [])))];
+  const head = line.find((r) => r.run.status === "waiting_input") ?? line[0];
+  const keys = [...new Set(line.flatMap((r) => (r.waitKey ? [r.waitKey] : [])))];
   const shared = keys.length
     ? await db
         .selectDistinct({ agentId: agentRuns.agentId })
         .from(agentRuns)
+        .innerJoin(agents, eq(agents.id, agentRuns.agentId))
         .where(
           and(
             eq(agentRuns.orgId, orgId),
             eq(agentRuns.status, "waiting_input"),
             ne(agentRuns.agentId, agentId),
-            inArray(sql<string>`${agentRuns.transcript}->'waitingForBrain'->>'waitKey'`, keys),
+            sql`${agents.builtin} is distinct from ${RIGHT_HAND}`,
+            inArray(sql<string>`${runState}->'waitingForBrain'->>'waitKey'`, keys),
           ),
         )
     : [];
   const budget = head?.code === "budget" || head?.source === "budget";
-  const checkedAt = !budget && head?.waitKey ? await planKeyCheckedAt(db, orgId, head.waitKey) : null;
-  const mayAll = agent.ownerUserId === viewerId || can(membership, "manage_agents");
+  const read = !budget && head?.waitKey ? await planKeyRead(db, orgId, head.waitKey, viewerId) : null;
+  // Its owner and who manages it (`managesAgent`, ADR 0085 addendum of 2026-11-17) stop all of it.
+  const mayAll = ownsAgent(agent, viewerId, membership.roleIds) || managesAgent(agent, viewerId, membership);
   return {
     agentId,
     reason: head ? (budget ? "budget" : "plan") : null,
     plan: head?.plan ?? null,
-    resetsAt: ordered.find((r) => r.resetsAt)?.resetsAt ?? null,
-    checkedAt,
+    resetsAt: line.find((r) => r.resetsAt)?.resetsAt ?? null,
+    checkedAt: read?.checkedAt ?? null,
+    account: read?.account ?? null,
+    chain: (!budget && head?.chain) || null,
     sharedWith: shared.map((s) => s.agentId),
     rows,
-    hidden: ordered.length - shown.length,
+    hidden: line.length - shown.length,
     mayStopAll: mayAll,
     closed: await closedRows(db, viewerId, orgId, agentId, mayAll),
   };
 }
 
-/** When the plan a line waits on (`usageWaitKey`: `plan:<computer>:<kind>:<account or own>`) was last read or asked about. */
-async function planKeyCheckedAt(db: Database, orgId: string, key: string): Promise<string | null> {
+/**
+ * The plan a line waits on (`usageWaitKey`: `plan:<computer>:<kind>:<account or own>`): its account, and when it was
+ * last read or asked about.
+ */
+async function planKeyRead(
+  db: Database,
+  orgId: string,
+  key: string,
+  viewerId: string,
+): Promise<{ checkedAt: string | null; account: { id: string; label: string } | null } | null> {
   const [, machineId, kind, account] = key.split(":");
   if (!machineId || !kind || !account) return null;
-  if (account !== "own") {
+  if (account !== OWN_SIGN_IN) {
     const [row] = await db
-      .select({ usage: schema.machineAccounts.usage })
+      .select({ usage: schema.machineAccounts.usage, ...accountNameColumns })
       .from(schema.machineAccounts)
       .where(and(eq(schema.machineAccounts.orgId, orgId), eq(schema.machineAccounts.id, account)));
-    return planCheckedAt(row?.usage as { at?: string; checkedAt?: string } | null | undefined);
+    return {
+      checkedAt: planCheckedAt(row?.usage as { at?: string; checkedAt?: string } | null | undefined),
+      account: row ? { id: account, label: accountDisplayName(row, viewerId) } : null,
+    };
   }
   const [row] = await db
     .select({ executors: schema.machines.executors })
     .from(schema.machines)
     .where(and(eq(schema.machines.orgId, orgId), eq(schema.machines.id, machineId)));
   const own = row?.executors.ownUsage as Record<string, { at?: string }> | undefined;
-  return planCheckedAt(own?.[kind]);
+  return { checkedAt: planCheckedAt(own?.[kind]), account: null };
 }
 
 const CLOSED_SHOWN_MS = 24 * 3600_000;
@@ -271,7 +304,7 @@ async function closedRows(
         eq(agentRuns.agentId, agentId),
         eq(agentRuns.status, "done"),
         gt(agentRuns.finishedAt, new Date(now - CLOSED_SHOWN_MS)),
-        sql`${agentRuns.transcript}->'catchUpTriage'->>'outcome' = 'closed'`,
+        sql`${runState}->'catchUpTriage'->>'outcome' = 'closed'`,
       ),
     )
     .orderBy(desc(agentRuns.finishedAt))
@@ -337,6 +370,7 @@ export async function cancelUsageQueue(
   const queue = await usageQueue(db, userId, orgId, agentId);
   if (!queue.mayStopAll)
     throw new ForbiddenError("Only the agent's owner or an admin can do this", "usage_queue.cancel_forbidden");
+  const lodi = await isRightHandId(db, orgId, agentId);
   const waitingNow = () =>
     db
       .select({ id: agentRuns.id })
@@ -347,6 +381,15 @@ export async function cancelUsageQueue(
           eq(agentRuns.agentId, agentId),
           eq(agentRuns.status, "waiting_input"),
           USAGE_CODES,
+          // What waits for the right hand in others' conversations isn't in the line this person stops.
+          ...(lodi
+            ? [
+                inArray(
+                  agentRuns.id,
+                  queue.rows.map((r) => r.runId),
+                ),
+              ]
+            : []),
         ),
       );
   const waiting = await waitingNow();

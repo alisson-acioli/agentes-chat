@@ -1,36 +1,46 @@
-import { useVault, type VaultConnection, type VaultItem, type VaultOverview } from "@agenteschat/client";
+import { useVault, useVaultBulk, type VaultConnection, type VaultItem, type VaultOverview } from "@agenteschat/client";
+import { errorText } from "@agenteschat/client/lib/errors";
 import { joinNames, relativeTime } from "@agenteschat/client/lib/format";
 import { webSettingsUrl } from "@agenteschat/client/lib/server";
-import { vaultNoAgents } from "@agenteschat/client/lib/vault";
+import { deleteWords, vaultNoAgents } from "@agenteschat/client/lib/vault";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ActivityIndicator, StyleSheet, View } from "react-native";
+import { StyleSheet, View } from "react-native";
 import { serverUrl } from "@/lib/server";
 import {
-  Button,
   Chip,
-  EmptyState,
+  confirmAction,
+  DOCK,
+  Dock,
   Filters,
   GroupedFooter,
   GroupedHeader,
   GroupedList,
   GroupedRow,
+  type HeaderMenuItem,
+  Icon,
   type IconName,
+  ROW_ICON,
   SearchField,
   Segmented,
+  SkeletonList,
   Text,
+  useToast,
 } from "@/ui";
 import { router } from "@/ui/navigation";
-import { Note, openPage } from "../ai/parts";
-import { Gap, SettingsPage } from "../settings/parts";
-import { FirstUse } from "../shared/FirstUse";
+import { openPage } from "../ai/parts";
+import { chooseAction, Gap, SettingsPage } from "../settings/parts";
+import { FirstUse, LoadFailed, NoResults } from "../shared/FirstUse";
 import { useColors, useNow, useOrgId } from "../shared/hooks";
-import { Loaded, MONO } from "../shared/parts";
+import { picksShape } from "../shared/PicksGlass";
+import { Loaded, MONO, successHaptic } from "../shared/parts";
+import { SiteIcon } from "../shared/SiteIcon";
 import {
   agentsSummary,
   connectionLine,
   connectionState,
   firstTab,
+  hostOf,
   itemLine,
   KIND_ICON,
   kindsIn,
@@ -41,6 +51,7 @@ import {
   vaultList,
 } from "./logic";
 import { useVaultNames } from "./parts";
+import { openDraftAccess } from "./VaultAccessScreen";
 
 /** Above this many items a tab gets its search (a few rows read faster than a search box). */
 const SEARCH_FROM = 6;
@@ -48,61 +59,196 @@ const SEARCH_FROM = 6;
 /**
  * Settings › Vault (ADR 0144), as the web's: the team's items, the person's own and the password managers connected,
  * one view at a time. Each row says what it is, which agents use it and when it was last used, and opens its page.
- * New items start here; importing a passwords file happens on a computer (the web), and a row says so.
+ * New items start here; importing a passwords file happens on a computer (the web), and a row says so. "Select"
+ * turns a tab's rows into choices, to change who has access to many items at once or delete them.
  */
 export function VaultScreen() {
-  const { t } = useTranslation();
-  const c = useColors();
+  const { t, i18n } = useTranslation();
   const orgId = useOrgId();
+  const toast = useToast();
   const vault = useVault(orgId);
+  const bulk = useVaultBulk(orgId);
   const [tab, setTab] = useState<VaultTab | null>(null);
+  // Choosing items to change or delete at once: null while the rows open their pages.
+  const [picked, setPicked] = useState<ReadonlySet<string> | null>(null);
+  // What the tab is narrowed to: "Select all" takes what is on screen, no more.
+  const [q, setQ] = useState("");
+  const [kind, setKind] = useState<VaultKindFilter>("all");
   const title = t("settings.section.vault");
   const data = vault.data;
   if (!data) {
     return (
       <SettingsPage title={title}>
         {vault.isError ? (
-          <View style={styles.note}>
-            <Note icon="x">{t("common.loadFailed")}</Note>
-          </View>
+          <LoadFailed error={vault.error} onRetry={() => void vault.refetch()} size="page" />
         ) : (
-          <ActivityIndicator color={c.muted} style={styles.loading} />
+          <SkeletonList rows={4} />
         )}
       </SettingsPage>
     );
   }
   const current = tab ?? firstTab(data);
   const counts = vaultCounts(data);
-  // A new item starts where the person is: the team's tab adds to the team when they may.
-  const newScope = current === "team" && data.canManageTeam ? "team" : "personal";
-  const tabEmpty = current === newScope && !data.items.some((i) => i.scope === current);
+  // A new item starts where the person is: the team's tab adds to the team when they may, the person's own always.
+  const adds = current === "personal" || (current === "team" && data.canManageTeam);
+  const create = () => router.push(vaultHref.create(current === "team" ? "team" : "personal") as never);
+  const inTab = current === "connections" ? [] : data.items.filter((i) => i.scope === current);
+  // Only who edits a tab's items chooses them: their own, or the team's with the permission.
+  const choosable = inTab.length > 0 && (current === "personal" || data.canManageTeam);
+  const chosen = picked ? inTab.filter((i) => picked.has(i.id)) : [];
+  const kinds = current === "connections" ? [] : kindsIn(data.items, current);
+  const shown = current === "connections" ? [] : vaultList(data.items, current, kinds.length > 1 ? kind : "all", q);
+  const toggle = (id: string) =>
+    setPicked((was) => {
+      const next = new Set(was);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  const failed = (err: unknown) => toast({ title: errorText(t, err, i18n.language), icon: "x" });
+  const remove = () =>
+    confirmAction({
+      title: t("vault.bulk.deleteTitle", { count: chosen.length }),
+      text: deleteWords(t, t("vault.bulk.deleteText"), chosen),
+      action: t("vault.bulk.deleteGo", { count: chosen.length }),
+      onConfirm: () =>
+        bulk.mutate(
+          { type: "delete", ids: chosen.map((i) => i.id) },
+          {
+            onSuccess: (r) => {
+              successHaptic();
+              toast({
+                title: [
+                  t("vault.bulk.deleted", { count: r.count }),
+                  r.kept ? t("vault.bulk.kept", { count: r.kept }) : "",
+                ]
+                  .filter(Boolean)
+                  .join(" "),
+              });
+              setPicked(null);
+            },
+            onError: failed,
+          },
+        ),
+    });
+  const changeAccess = () => {
+    const first = chosen[0];
+    if (!first || current === "connections") return;
+    openDraftAccess({ ids: chosen.map((i) => i.id), scope: current, access: first.access });
+    setPicked(null);
+  };
+  const addChoices: HeaderMenuItem[] =
+    current === "connections"
+      ? []
+      : [
+          ...(adds
+            ? [
+                {
+                  label: t("mobile.vault.newItem"),
+                  icon: "plus",
+                  sf: "plus",
+                  onPress: create,
+                } satisfies HeaderMenuItem,
+                {
+                  label: t("vault.env.open"),
+                  icon: "paste",
+                  sf: "doc.on.clipboard",
+                  onPress: () => router.push(vaultHref.env(current === "team" ? "team" : "personal") as never),
+                } satisfies HeaderMenuItem,
+              ]
+            : []),
+          {
+            label: t("mobile.vault.import.title"),
+            icon: "laptop",
+            sf: "laptopcomputer",
+            onPress: () => openPage(webSettingsUrl(serverUrl(), orgId, "vault")),
+          },
+        ];
+  const header = picked
+    ? {
+        actions: shown.some((i) => !picked.has(i.id))
+          ? [
+              {
+                icon: "checks" as const,
+                sf: "checkmark.circle" as const,
+                text: true,
+                label: t("mobile.picks.all"),
+                onPress: () => setPicked(new Set([...picked, ...shown.map((i) => i.id)])),
+              },
+            ]
+          : [],
+      }
+    : {
+        actions: [
+          ...(choosable
+            ? [
+                {
+                  icon: "checkc" as const,
+                  sf: "checkmark.circle" as const,
+                  label: t("vault.bulk.select"),
+                  onPress: () => setPicked(new Set()),
+                },
+              ]
+            : []),
+          // Adding is one "+": a new item, keys pasted or read from a file, or a computer's import (on the web, open to
+          // everyone as before). Its choices in the app's sheet too, where a pane's bar calls onPress (pane.tsx).
+          ...(addChoices.length > 0
+            ? [
+                {
+                  icon: "plus" as const,
+                  sf: "plus" as const,
+                  label: t("mobile.vault.newItem"),
+                  onPress: () => chooseAction(t("mobile.vault.newItem"), addChoices, t("common.cancel")),
+                  menu: addChoices,
+                },
+              ]
+            : []),
+        ],
+      };
   return (
-    <SettingsPage title={title}>
+    // "+" in the bar, as every list that adds: the tabs keep their place whichever tab is shown. Choosing items, the
+    // page's glass holds the choice and what to do with it.
+    <SettingsPage
+      title={title}
+      {...header}
+      locked={bulk.isPending}
+      dock={
+        <Dock
+          shape={
+            picked
+              ? picksShape({
+                  count: chosen.length,
+                  said: t("vault.bulk.selected", { count: chosen.length }),
+                  hint: t("vault.bulk.select"),
+                  act: { label: t("vault.bulk.access"), onPress: changeAccess },
+                  others: [{ icon: "trash", label: t("vault.bulk.delete"), onPress: remove }],
+                  busy: bulk.isPending,
+                  onClose: () => setPicked(null),
+                })
+              : null
+          }
+        />
+      }
+      dockHeight={picked ? DOCK.height : 0}
+    >
       <Loaded>
-        <GroupedFooter>{t("settings.sectionText.vault")}</GroupedFooter>
-        {/* Empty, the button in the tab's empty state is the one way to add. */}
-        {tabEmpty ? null : (
-          <>
-            <Gap />
-            <GroupedList>
-              <GroupedRow
-                icon="plus"
-                label={t("mobile.vault.newItem")}
-                chevron
-                onPress={() => router.push(vaultHref.create(newScope) as never)}
-              />
-            </GroupedList>
-          </>
-        )}
+        {/* Each tab says what it holds under it: no line for the whole page over the tabs. */}
         <View style={styles.tabs}>
           <Segmented
+            wide="fit"
+            size="page"
             items={[
               { key: "team", label: t("mobile.vault.tab.team"), count: counts.team },
               { key: "personal", label: t("mobile.vault.tab.personal"), count: counts.personal },
               { key: "connections", label: t("mobile.vault.tab.connections"), count: counts.connections },
             ]}
             value={current}
-            onChange={(key) => setTab(key as VaultTab)}
+            onChange={(key) => {
+              setTab(key as VaultTab);
+              setPicked(null);
+              setQ("");
+              setKind("all");
+            }}
           />
         </View>
         {/* Another tab's rows fade in where the last one's were. */}
@@ -110,7 +256,18 @@ export function VaultScreen() {
           {current === "connections" ? (
             <Connections data={data} />
           ) : (
-            <Items data={data} tab={current} onNew={() => router.push(vaultHref.create(newScope) as never)} />
+            <Items
+              data={data}
+              tab={current}
+              shown={shown}
+              kinds={kinds}
+              q={q}
+              onQ={setQ}
+              kind={kind}
+              onKind={setKind}
+              onNew={create}
+              {...(picked ? { picking: { picked, toggle } } : {})}
+            />
           )}
         </Loaded>
       </Loaded>
@@ -118,28 +275,42 @@ export function VaultScreen() {
   );
 }
 
-/** One tab of items: what it is for, a search and a kind filter when it holds enough, the rows. */
-function Items({ data, tab, onNew }: { data: VaultOverview; tab: "team" | "personal"; onNew: () => void }) {
+/** Items being chosen: which, and one chosen or let go. */
+interface Picking {
+  picked: ReadonlySet<string>;
+  toggle: (id: string) => void;
+}
+
+/** One tab of items: what it is for, a search and a kind filter when it holds enough, the rows (`shown`). */
+function Items({
+  data,
+  tab,
+  shown,
+  kinds,
+  q,
+  onQ,
+  kind,
+  onKind,
+  onNew,
+  picking,
+}: {
+  data: VaultOverview;
+  tab: "team" | "personal";
+  shown: VaultItem[];
+  kinds: VaultItem["kind"][];
+  q: string;
+  onQ: (q: string) => void;
+  kind: VaultKindFilter;
+  onKind: (kind: VaultKindFilter) => void;
+  onNew: () => void;
+  picking?: Picking;
+}) {
   const { t } = useTranslation();
-  const orgId = useOrgId();
   const now = useNow(60_000);
-  const [kind, setKind] = useState<VaultKindFilter>("all");
-  const [q, setQ] = useState("");
   const all = data.items.filter((i) => i.scope === tab);
-  const kinds = kindsIn(data.items, tab);
-  const shown = vaultList(data.items, tab, kinds.length > 1 ? kind : "all", q);
   const mayAdd = tab === "personal" || data.canManageTeam;
   return (
     <>
-      {all.length > 0 ? (
-        <GroupedFooter>
-          {tab === "personal"
-            ? t("mobile.vault.personalText")
-            : data.canManageTeam
-              ? t("mobile.vault.teamText")
-              : t("mobile.vault.teamReadText")}
-        </GroupedFooter>
-      ) : null}
       {all.length === 0 ? (
         <FirstUse
           place={tab === "personal" ? "vaultPersonal" : "vaultTeam"}
@@ -154,71 +325,52 @@ function Items({ data, tab, onNew }: { data: VaultOverview; tab: "team" | "perso
             <View style={styles.search}>
               <SearchField
                 value={q}
-                onChangeText={setQ}
+                onChangeText={onQ}
                 placeholder={t("mobile.vault.search")}
                 accessibilityLabel={t("mobile.vault.search")}
               />
             </View>
           ) : null}
-          {kinds.length > 1 ? (
+          {/* A short list reads faster than its filters: they come with the search. */}
+          {kinds.length > 1 && all.length > SEARCH_FROM ? (
             <View style={styles.filters}>
               <Filters
                 items={[
                   { key: "all", label: t("mobile.vault.kinds.all") },
-                  ...kinds.map((k) => ({ key: k, label: t(`mobile.vault.kinds.${k}`) })),
+                  ...kinds.map((k) => ({ key: k, label: t(`vault.kindPlural.${k}Title`) })),
                 ]}
                 value={kind}
-                onChange={(k) => setKind(k as VaultKindFilter)}
+                onChange={(k) => onKind(k as VaultKindFilter)}
               />
             </View>
           ) : (
             <Gap />
           )}
           {shown.length === 0 ? (
-            <EmptyState
-              size="inline"
-              title={t("mobile.vault.noResults", { q: q.trim() })}
-              action={
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  label={t("filters.clearAll")}
-                  onPress={() => {
-                    setQ("");
-                    setKind("all");
-                  }}
-                />
-              }
+            <NoResults
+              icon="filter"
+              title={q.trim() ? t("common.noMatch", { q: q.trim() }) : t("vault.list.noMatch")}
+              label={t("filters.clearAll")}
+              onPress={() => {
+                onQ("");
+                onKind("all");
+              }}
             />
           ) : (
             <GroupedList>
               {shown.map((item) => (
-                <ItemRow key={item.id} icon={KIND_ICON[item.kind]} item={item} now={now} />
+                <ItemRow
+                  key={item.id}
+                  icon={KIND_ICON[item.kind]}
+                  item={item}
+                  now={now}
+                  {...(picking ? { pick: { on: picking.picked.has(item.id), toggle: picking.toggle } } : {})}
+                />
               ))}
             </GroupedList>
           )}
         </>
       )}
-      <Gap />
-      <GroupedList>
-        {mayAdd ? (
-          <GroupedRow
-            icon="key"
-            label={t("vault.env.open")}
-            chevron
-            onPress={() => router.push(vaultHref.env(tab) as never)}
-          />
-        ) : null}
-        <GroupedRow
-          icon="laptop"
-          label={t("mobile.vault.import.title")}
-          sub={t("mobile.vault.import.text")}
-          subLines={4}
-          media
-          chevron
-          onPress={() => openPage(webSettingsUrl(serverUrl(), orgId, "vault"))}
-        />
-      </GroupedList>
     </>
   );
 }
@@ -227,7 +379,18 @@ function Items({ data, tab, onNew }: { data: VaultOverview; tab: "team" | "perso
  * An item's row: what it is, its source and state, which agents use it and its last use. `icon` is a prop of the row
  * itself so the list insets the line between rows past the icon, as it does for its own rows.
  */
-function ItemRow({ icon, item, now }: { icon: IconName; item: VaultItem; now: number }) {
+function ItemRow({
+  icon,
+  item,
+  now,
+  pick,
+}: {
+  icon: IconName;
+  item: VaultItem;
+  now: number;
+  /** Choosing items: a tap chooses this one or lets it go, instead of opening its page. */
+  pick?: { on: boolean; toggle: (id: string) => void };
+}) {
   const { t, i18n } = useTranslation();
   const c = useColors();
   const names = useVaultNames();
@@ -239,9 +402,16 @@ function ItemRow({ icon, item, now }: { icon: IconName; item: VaultItem; now: nu
       : t("mobile.vault.neverUsed"),
   ].join(" · ");
   const chips = item.sourceName !== null || item.missing;
+  const host = item.kind === "login" ? hostOf(item.website) : null;
   return (
     <GroupedRow
-      icon={icon}
+      {...(host
+        ? {
+            logo: (
+              <SiteIcon host={host} size={ROW_ICON} fallback={<Icon name={icon} size={ROW_ICON} color={c.ink2} />} />
+            ),
+          }
+        : { icon })}
       label={item.title}
       {...(line ? { sub: line } : {})}
       belowText={facts}
@@ -249,7 +419,7 @@ function ItemRow({ icon, item, now }: { icon: IconName; item: VaultItem; now: nu
       below={
         <>
           {item.kind === "key" && item.keyName ? (
-            <Text numberOfLines={1} style={[styles.code, { color: c.ink2 }]}>
+            <Text variant="caption" numberOfLines={1} style={[styles.code, { color: c.ink2 }]}>
               {item.keyName}
             </Text>
           ) : null}
@@ -261,8 +431,9 @@ function ItemRow({ icon, item, now }: { icon: IconName; item: VaultItem; now: nu
           ) : null}
         </>
       }
-      chevron
-      onPress={() => router.push(vaultHref.item(item.id) as never)}
+      {...(pick
+        ? { checked: pick.on, many: true, onPress: () => pick.toggle(item.id) }
+        : { chevron: true, onPress: () => router.push(vaultHref.item(item.id) as never) })}
     />
   );
 }
@@ -273,7 +444,6 @@ function Connections({ data }: { data: VaultOverview }) {
   const now = useNow(60_000);
   return (
     <>
-      <GroupedFooter>{t("mobile.vault.connections.text")}</GroupedFooter>
       {data.connections.length > 0 ? (
         <>
           <GroupedHeader>{t("mobile.vault.connections.connected")}</GroupedHeader>
@@ -348,12 +518,11 @@ function ConnectionRow({ icon, conn, now }: { icon: IconName; conn: VaultConnect
 }
 
 const styles = StyleSheet.create({
-  note: { paddingHorizontal: 4, paddingTop: 10 },
-  loading: { marginVertical: 16 },
-  tabs: { paddingTop: 20, paddingBottom: 4, paddingHorizontal: 4 },
+  // On the page's edge, where the cards under them start.
+  tabs: { paddingTop: 8, paddingBottom: 4 },
   search: { paddingTop: 12, paddingBottom: 4 },
   // The pills scroll to the screen's edges; their row has its own inset.
   filters: { marginHorizontal: -16, paddingTop: 10, paddingBottom: 10 },
   chips: { flexDirection: "row", flexWrap: "wrap", gap: 6, paddingTop: 4 },
-  code: { fontFamily: MONO, fontSize: 12, lineHeight: 17, paddingTop: 2 },
+  code: { fontFamily: MONO, paddingTop: 2 },
 });

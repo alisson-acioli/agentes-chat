@@ -50,7 +50,7 @@ them by hand:
 | `AGENTES_SECRET` | Signs sessions and encrypts every key an organization stores (model providers, connectors, mailboxes, databases). Never change it on a running instance. |
 | `SERVICE_PASSWORD_POSTGRES` | The database password, used only inside `DATABASE_URL`. |
 | `AGENTES_IMAGE` | The image to run. Defaults to `ghcr.io/agentes-chat/agentes:latest`; a version tag or a digest holds a version. |
-| `AGENTES_MEMORY` | The cap on the app's memory, swap included. Defaults to `8g`. |
+| `AGENTES_MEMORY` | The cap on the app's memory, swap included. Defaults to `8g`. The app brakes below it: past 70% its job slots stop growing, past 85% it sheds long jobs. |
 
 Coolify writes the resource's variables into `.env` in the deployment directory and passes that
 file to every container, so anything you add under Environment Variables reaches the app without
@@ -202,7 +202,7 @@ Scheduled Tasks.
 | Invitations or password resets never arrive | No `SMTP_URL` or `MILLIONSEND_API_KEY`. | Set one; until then the email is in the log, on purpose. |
 | Container restarts under load | `AGENTES_MEMORY` is at or above the host's RAM. | Lower it (`3g` on a 4 GB host). |
 | `/mcp` fails from claude.ai or ChatGPT, or `.well-known/oauth-*` 403s | A CDN in front is challenging bot-like paths. | Skip challenges and rate limits on `/mcp`, `/.well-known/*` and `/api/oauth/*`. |
-| Uploads over ~100 MB fail | A proxy in front has a body limit. | Coolify's Traefik has none; Cloudflare free has 100 MB. |
+| A large skill archive fails to upload | A proxy in front has a body limit. | Coolify's Traefik has none; Cloudflare free has 100 MB. Drive files go up in 8 MB parts and pass either. |
 | WebSockets drop every minute | A proxy in front is timing out idle sockets. | Read timeout of 60 s or more; the app pings every 30 s. |
 
 ## 11. Optional services
@@ -217,7 +217,7 @@ network from there into this file and set what its comments name (`LOCAL_SPEECH_
 The instance is meant to be reachable on the internet at your domain. A few things call it from
 outside and do not work otherwise: routines started by GitHub, Sentry or their own webhooks
 (`/api/webhooks/…`, `/api/hooks/…`), a GitHub App's events
-(`/api/github-app/webhook`), Composio's events, and AI apps that call `/mcp` from their own
+(`/api/github-app/webhook`: without them, agents read GitHub every minute instead, with less), Composio's events, and AI apps that call `/mcp` from their own
 servers (claude.ai, ChatGPT). Claude Code, Cursor and VS Code call from your computer, so they
 also work on a private instance.
 

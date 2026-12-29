@@ -3,26 +3,29 @@ import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import * as ImagePicker from "expo-image-picker";
 import { type ReactNode, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
-import { ActionSheetIOS, Alert, Platform, ScrollView, StyleSheet, View } from "react-native";
-import { KeyboardAvoidingView } from "react-native-keyboard-controller";
+import { StyleSheet } from "react-native";
 import { LayoutAnimationConfig } from "react-native-reanimated";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useOrg } from "@/providers/org";
-import { Locked, useToast } from "@/ui";
-import { useColors, useDirectory, useMeId } from "../shared/hooks";
-import { type HeaderWordAction, PushedHeader } from "../shared/parts";
+import { Locked, SCREEN_X, useToast } from "@/ui";
+import { chooseAction } from "../settings/parts";
+import { useDirectory, useMeId, usePullRefresh } from "../shared/hooks";
+import { PaperScreen } from "../shared/PaperScreen";
+import { type HeaderWordAction, successHaptic } from "../shared/parts";
 import { type AccountDraft, PHOTO_MAX_BASE64, photoContentType } from "./logic";
 
+const NOTHING_TO_READ = () => Promise.resolve();
+
 /**
- * One screen of Você's (Conta, Membros, Notificações…), pushed with the platform's push: the native bar (its back
- * button and edge swipe, the title, a word that saves on the right) over the grouped gray, which scrolls under it.
- * `footer`: a button that stays at the bottom, over the keyboard, with the page scrolling above it.
+ * One screen of Você's (Conta, Membros, Notificações…): a page (`PaperScreen`) whose rows and cards stand 16 in.
+ * `footer`: its one action, at its foot and over the keyboard. `onRefresh`: a list read from the server is read again on
+ * a pull.
  */
 export function Page({
   title,
   action,
   footer,
   locked = false,
+  onRefresh,
   children,
 }: {
   title: string;
@@ -30,36 +33,17 @@ export function Page({
   footer?: ReactNode;
   /** The page's form is sending: its controls are off, the page still scrolls. */
   locked?: boolean;
+  /** A pull reads the page's lists again; the spinner shows only for the person's own pull (`usePullRefresh`). */
+  onRefresh?: () => Promise<unknown>;
   children?: ReactNode;
 }) {
-  const c = useColors();
-  const insets = useSafeAreaInsets();
-  const scroll = (
-    <ScrollView
-      style={styles.fill}
-      contentInsetAdjustmentBehavior="automatic"
-      keyboardShouldPersistTaps="handled"
-      automaticallyAdjustKeyboardInsets={!footer}
-      contentContainerStyle={[styles.body, { paddingBottom: footer ? 24 : 24 + insets.bottom }]}
-    >
-      {/* What is there as the screen opens doesn't fade in; what loads while it is watched does (`Loaded`). */}
-      <Locked when={locked}>
+  const pull = usePullRefresh(onRefresh ?? NOTHING_TO_READ);
+  return (
+    <PaperScreen title={title} action={action} foot={footer} pull={onRefresh ? pull : undefined}>
+      <Locked when={locked} style={styles.body}>
         <LayoutAnimationConfig skipEntering>{children}</LayoutAnimationConfig>
       </Locked>
-    </ScrollView>
-  );
-  return (
-    <View style={[styles.fill, { backgroundColor: c.grouped }]}>
-      <PushedHeader title={title} solid={false} grouped {...(action ? { action } : {})} />
-      {footer ? (
-        <KeyboardAvoidingView behavior="padding" style={styles.fill}>
-          {scroll}
-          <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, 12) }]}>{footer}</View>
-        </KeyboardAvoidingView>
-      ) : (
-        scroll
-      )}
-    </View>
+    </PaperScreen>
   );
 }
 
@@ -140,7 +124,7 @@ export function useChangePhoto() {
         contentType: photoContentType(a.mimeType, a.fileName, a.base64),
       });
       refreshProfile(qc, org.orgId);
-      toast({ title: t("mobile.me.account.photoSaved") });
+      successHaptic();
     } catch {
       toast({ title: t("mobile.me.account.photoFailed"), icon: "x" });
     } finally {
@@ -152,7 +136,7 @@ export function useChangePhoto() {
     try {
       await api.orgs.removeAvatar(org.orgId);
       refreshProfile(qc, org.orgId);
-      toast({ title: t("mobile.me.account.photoRemoved") });
+      successHaptic();
     } catch {
       toast({ title: t("mobile.app.failed"), icon: "x" });
     }
@@ -160,37 +144,28 @@ export function useChangePhoto() {
 
   const changePhoto = () => {
     const hasPhoto = Boolean(meId && dir.memberById.get(meId)?.avatarUrl);
-    const labels = [
-      t("mobile.me.account.fromLibrary"),
-      t("mobile.me.account.fromCamera"),
-      ...(hasPhoto ? [t("mobile.me.account.removePhoto")] : []),
-    ];
-    const run = (i: number) => {
-      if (i === 0) void upload("library");
-      else if (i === 1) void upload("camera");
-      else if (i === 2 && hasPhoto) void remove();
-    };
-    if (Platform.OS === "ios")
-      ActionSheetIOS.showActionSheetWithOptions(
-        {
-          options: [...labels, t("mobile.common.cancel")],
-          cancelButtonIndex: labels.length,
-          ...(hasPhoto ? { destructiveButtonIndex: 2 } : {}),
-        },
-        run,
-      );
-    else
-      Alert.alert(t("mobile.me.account.changePhoto"), undefined, [
-        ...labels.map((text, i) => ({ text, onPress: () => run(i) })),
-        { text: t("mobile.common.cancel"), style: "cancel" as const },
-      ]);
+    // The library and the camera open once the sheet is gone (`showActionSheet`), never under it.
+    chooseAction(
+      t("mobile.me.account.changePhoto"),
+      [
+        { icon: "photos", label: t("mobile.me.account.fromLibrary"), onPress: () => void upload("library") },
+        { icon: "camera", label: t("mobile.me.account.fromCamera"), onPress: () => void upload("camera") },
+        ...(hasPhoto
+          ? [
+              {
+                icon: "trash" as const,
+                label: t("mobile.me.account.removePhoto"),
+                destructive: true,
+                onPress: () => void remove(),
+              },
+            ]
+          : []),
+      ],
+      t("mobile.common.cancel"),
+    );
   };
 
   return { changePhoto, uploading };
 }
 
-const styles = StyleSheet.create({
-  fill: { flex: 1 },
-  body: { paddingHorizontal: 16, paddingTop: 4 },
-  footer: { paddingHorizontal: 16, paddingTop: 12 },
-});
+const styles = StyleSheet.create({ body: { paddingHorizontal: SCREEN_X } });

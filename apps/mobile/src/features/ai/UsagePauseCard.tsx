@@ -1,42 +1,45 @@
-import { type CatchUpClosed, keys, type Message, useApi, useUsageQueue } from "@agenteschat/client";
+import { type CatchUpClosed, keys, type Message, useApi, useRetryUsageQueue } from "@agenteschat/client";
+import { managesAgent } from "@agenteschat/client/lib/audience";
 import { clockAt } from "@agenteschat/client/lib/format";
-import { can } from "@agenteschat/client/lib/permissions";
+import { planOfKind } from "@agenteschat/client/lib/no-ai";
 import {
   answerAnywayOpen,
   mayAnswerAnyway,
   mayContinueUsage,
   planLimitNote,
-  usageCheckedText,
   usagePauseCardOf,
   usagePauseText,
   usageWaitFix,
   usageWaitOf,
+  usageWaitTitle,
 } from "@agenteschat/client/lib/usage-pause";
 import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { StyleSheet, View } from "react-native";
 import { useOrg } from "@/providers/org";
-import { Button, EventPillAction, EventPillText, Text } from "@/ui";
+import { Button, confirmAction, EventPillAction, EventPillText, Text, useToast } from "@/ui";
 import { openAgentEdit } from "../agents/AgentEditScreen";
 import { AskDone, AskWaiting } from "../chat/asks";
 import { UsageQueueSheet } from "../queue/UsageQueueSheet";
 import { useFailed } from "../routines/hooks";
-import { useDirectory, useMeId, useNow } from "../shared/hooks";
+import { useDirectory, useMeId, useNow, useOwnsAgent } from "../shared/hooks";
 import { useSheetIfAny } from "../shared/SheetHost";
 import { openAgentAi } from "./AgentAiScreen";
+import { openConnectAi } from "./NoAiCard";
 
 /**
  * "Don't run it" on what waits for a plan's or budget's limit (the web's): cancels the run, so nothing runs when the
  * limit is back; the agent's status and its queue follow.
  */
 function useDontRun(runId: string | null) {
+  const { t } = useTranslation();
   const api = useApi();
   const qc = useQueryClient();
   const { orgId } = useOrg();
   const failed = useFailed();
   const [pending, setPending] = useState(false);
-  const go = async () => {
+  const cancel = async () => {
     if (!runId) return;
     setPending(true);
     try {
@@ -48,11 +51,21 @@ function useDontRun(runId: string | null) {
       void qc.invalidateQueries({ queryKey: keys.agentStatus(orgId) });
     }
   };
+  // Asked first: the work it drops doesn't come back when the limit does.
+  const go = () => {
+    if (!runId) return;
+    confirmAction({
+      title: t("mobile.ai.dontRunTitle"),
+      text: t("mobile.ai.dontRunText"),
+      action: t("usageCard.dontRun"),
+      onConfirm: () => void cancel(),
+    });
+  };
   return { pending, go };
 }
 
 /**
- * "Don't run it" as words only (a ghost button): put it in `textActs`. Greyed for anyone but the person behind it,
+ * "Don't run it" as words only (a text button): put it in `textActs`. Greyed for anyone but the person behind it,
  * the agent's owner and admins.
  */
 export function DontRunButton({ runId, may, count = 1 }: { runId: string | null; may: boolean; count?: number }) {
@@ -66,7 +79,7 @@ export function DontRunButton({ runId, may, count = 1 }: { runId: string | null;
       label={count > 1 ? t("usageCard.dontRunThese", { count }) : t("usageCard.dontRun")}
       loading={pending}
       disabled={!may}
-      onPress={() => void go()}
+      onPress={go}
     />
   );
 }
@@ -87,17 +100,18 @@ export function AnswerAnywayButton({
   const { t } = useTranslation();
   const api = useApi();
   const qc = useQueryClient();
-  const { orgId, org } = useOrg();
+  const { orgId } = useOrg();
   const dir = useDirectory();
   const meId = useMeId();
+  const owns = useOwnsAgent();
   const failed = useFailed();
   const [pending, setPending] = useState(false);
   if (!answerAnywayOpen(closed)) return null;
-  const owner = dir.agentById.get(agentId ?? "")?.ownerUserId;
-  const may = mayAnswerAnyway(closed, meId, owner, can(org, "manage_agents"));
+  const agent = dir.agentById.get(agentId ?? "");
+  const may = mayAnswerAnyway(closed, meId, owns(agent) ? meId : null, managesAgent(agent));
   return (
     <Button
-      variant="ghost"
+      variant="text"
       size="sm"
       label={t("usageCard.answerAnyway")}
       loading={pending}
@@ -117,87 +131,103 @@ export function AnswerAnywayButton({
 }
 
 /**
- * Under an agent's "I'll answer when the plan resets" (the web's): "Don't run it" while the run still waits; once the
- * catch-up was skipped as already handled, "Responder mesmo assim" until someone presses it.
+ * Under an agent's "I'll answer when the plan resets" (the web's): one waiting pill, the waiting square and who waits
+ * until when, everything else behind its ⋯: "Try now" at a plan's limit, which asks the plan again, the way out for
+ * whoever may take it (one more account, or another AI they have), "Ver fila" and "Não rodar". Once the catch-up was
+ * skipped as already handled, "Responder mesmo assim" until someone presses it.
  */
 export function UsageWaitCancel({ message: m }: { message: Message }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const sheet = useSheetIfAny();
-  const { org, orgId } = useOrg();
   const dir = useDirectory();
   const meId = useMeId();
-  const wait = m.author.type === "agent" ? usageWaitOf(m.meta) : null;
-  const skipped = wait?.closed && !wait.continuedByUserId ? wait.closed : null;
-  const live = Boolean(wait && !skipped && !wait.canceled && !wait.ended);
   const now = useNow(60_000);
-  const queue = useUsageQueue(orgId, m.author.id ?? "", live && planLimitNote(m.meta));
-  const checked = live ? usageCheckedText(t, m.meta, queue.data?.checkedAt, now) : null;
+  const wait = m.author.type === "agent" ? usageWaitOf(m.meta) : null;
+  const dontRun = useDontRun(wait?.runId ?? null);
+  const retry = useRetryUsageQueue(useOrg().orgId, m.author.id ?? "");
+  const toast = useToast();
+  const failed = useFailed();
+  const owns = useOwnsAgent();
+  const skipped = wait?.closed && !wait.continuedByUserId ? wait.closed : null;
   if (!wait || (!skipped && (wait.canceled || wait.ended))) return null;
-  const owner = dir.agentById.get(m.author.id ?? "")?.ownerUserId;
-  const admin = can(org, "manage_agents");
-  const mayStop = mayContinueUsage(wait, meId, owner, admin);
-  // Who may press it, under the row, for anyone it is greyed for.
-  const forbidden = skipped
-    ? answerAnywayOpen(skipped) && !mayAnswerAnyway(skipped, meId, owner, admin)
-      ? "usageCard.answerAnywayForbidden"
-      : null
-    : wait.runId && !mayStop
-      ? "usageCard.dontRunForbidden"
+  const agentId = m.author.id ?? "";
+  const author = dir.agentById.get(agentId);
+  // Its owner: the person, or whoever holds the role that answers for it (ADR 0085, addendum of 2026-11-21).
+  const owner = owns(author) ? meId : null;
+  // Who manages the agent (the server's `canManage`), as on its page.
+  const admin = managesAgent(author);
+  const openQueue =
+    agentId && sheet
+      ? () => sheet.open(<UsageQueueSheet agentId={agentId} tab={skipped ? "skipped" : undefined} />)
       : null;
-  const fix = !skipped && m.author.id ? usageWaitFix(m.meta, { admin, owner: owner === meId }) : null;
-  return (
-    <View style={styles.acts}>
-      {checked ? (
-        <Text variant="footnote" tone="faint">
-          {checked}
-        </Text>
-      ) : null}
-      <View style={styles.textActs}>
-        {fix ? (
-          <Button
-            variant="secondary"
-            size="sm"
-            label={t(`usageCard.${fix}`)}
-            onPress={() => (fix === "raiseBudget" ? openAgentEdit : openAgentAi)(m.author.id ?? "")}
-          />
-        ) : null}
-        {skipped ? (
-          <AnswerAnywayButton runId={wait.runId} agentId={m.author.id ?? null} closed={skipped} />
-        ) : (
-          <DontRunButton runId={wait.runId} may={mayStop} count={wait.count} />
-        )}
-        {m.author.id && sheet ? (
-          <Button
-            variant="ghost"
-            size="sm"
-            label={t("queue.see")}
-            onPress={() =>
-              sheet.open(<UsageQueueSheet agentId={m.author.id ?? ""} tab={skipped ? "skipped" : undefined} />)
-            }
-          />
+  if (skipped) {
+    const forbidden = answerAnywayOpen(skipped) && !mayAnswerAnyway(skipped, meId, owner, admin);
+    return (
+      <View style={styles.acts}>
+        <View style={styles.textActs}>
+          <AnswerAnywayButton runId={wait.runId} agentId={agentId || null} closed={skipped} />
+          {openQueue ? <Button variant="text" size="sm" label={t("queue.see")} onPress={openQueue} /> : null}
+        </View>
+        {forbidden ? (
+          <Text variant="footnote" tone="faint">
+            {t("usageCard.answerAnywayForbidden")}
+          </Text>
         ) : null}
       </View>
-      {forbidden ? (
-        <Text variant="footnote" tone="faint">
-          {t(forbidden)}
-        </Text>
-      ) : null}
-    </View>
+    );
+  }
+  const fix = agentId ? usageWaitFix(m.meta, { admin, owner: owner !== null }) : null;
+  // At a plan's limit, one more account of its AI for it, on that plan's page when it is Claude's or ChatGPT's.
+  const brain = author?.brain;
+  const plan = !brain?.provider && (brain?.kind === "claude_code" || brain?.kind === "codex") ? brain.kind : null;
+  const openFix = () => {
+    if (fix === "addAccount") openConnectAi({ add: "1", agentId, ...(plan ? { plan: planOfKind(plan) } : {}) });
+    else (fix === "raiseBudget" ? openAgentEdit : openAgentAi)(agentId);
+  };
+  const may = !dontRun.pending && !retry.isPending && mayContinueUsage(wait, meId, owner, admin);
+  // Refused again it looks as before, so the toast says the press was heard. Not tried at all, the error says why.
+  // Also once the note scrolled away or the conversation was left, where `mutate`'s own callbacks say nothing.
+  const tryNow = () =>
+    void retry.mutateAsync().then(({ resumed }) => {
+      if (resumed > 0) toast({ title: t("usageCard.trying"), agentId });
+    }, failed);
+  return (
+    <AskWaiting
+      forMe={!!fix}
+      mark="square"
+      words={usageWaitTitle(t, i18n.language, m.meta, wait, author?.name ?? t("channel.unknownAgent"), new Date(now))}
+      more={[
+        ...(may && planLimitNote(m.meta) ? [{ label: t("usageCard.tryNow"), onPress: tryNow }] : []),
+        ...(fix ? [{ label: t(`usageCard.${fix}`), onPress: openFix }] : []),
+        ...(fix === "addAccount" ? [{ label: t("usageCard.chooseBrain"), onPress: () => openAgentAi(agentId) }] : []),
+        ...(openQueue ? [{ label: t("queue.see"), onPress: openQueue }] : []),
+        ...(may && wait.runId
+          ? [
+              {
+                label: wait.count > 1 ? t("usageCard.dontRunThese", { count: wait.count }) : t("usageCard.dontRun"),
+                destructive: true,
+                onPress: dontRun.go,
+              },
+            ]
+          : []),
+      ]}
+    />
   );
 }
 
 /**
  * The web's pause of long work near its plan's or budget's limit (ADR 0118), in place of its text, as a waiting pill:
- * when it picks up by itself under it, and "Continue now" (tinted) and "Don't run it" for the person behind the work,
- * the agent's owner and admins (anyone else reads who may press them). Then a decided request's pill: who let it go
+ * when it picks up by itself under it, and "Continue now" (tinted) for the person behind the work, the agent's owner and
+ * admins, "Don't run it" behind its ⋯ (anyone else reads who may press them). Then a decided request's pill: who let it go
  * on, or that it picked up, ended or was canceled.
  */
 export function UsagePauseCard({ message: m }: { message: Message }) {
   const { t, i18n } = useTranslation();
   const api = useApi();
-  const { orgId, org } = useOrg();
+  const { orgId } = useOrg();
   const dir = useDirectory();
   const meId = useMeId();
+  const owns = useOwnsAgent();
   const failed = useFailed();
   const [pending, setPending] = useState(false);
   const card = usagePauseCardOf(m.meta);
@@ -206,7 +236,7 @@ export function UsagePauseCard({ message: m }: { message: Message }) {
   const agent = dir.agentById.get(card.agentId);
   const name = agent?.name ?? t("channel.unknownAgent");
   const { title, line } = usagePauseText(t, i18n.language, card, name);
-  const may = mayContinueUsage(card, meId, agent?.ownerUserId, can(org, "manage_agents"));
+  const may = mayContinueUsage(card, meId, owns(agent) ? meId : null, managesAgent(agent));
   const by = card.continuedByUserId;
   const time = card.continuedAt ? clockAt(i18n.language, card.continuedAt) : "";
   const go = async () => {
@@ -239,27 +269,20 @@ export function UsagePauseCard({ message: m }: { message: Message }) {
       mark="pause"
       words={title}
       actions={
-        may
-          ? [
-              <EventPillAction
-                key="continue"
-                primary
-                label={t("usageCard.continue")}
-                loading={pending}
-                disabled={busy}
-                onPress={() => void go()}
-              />,
-              card.runId ? (
-                <EventPillAction
-                  key="dontRun"
-                  label={t("usageCard.dontRun")}
-                  loading={dontRun.pending}
-                  disabled={busy}
-                  onPress={() => void dontRun.go()}
-                />
-              ) : null,
-            ]
-          : null
+        may ? (
+          <EventPillAction
+            primary
+            label={t("usageCard.continue")}
+            loading={pending}
+            disabled={busy}
+            onPress={() => void go()}
+          />
+        ) : null
+      }
+      more={
+        may && card.runId && !busy
+          ? [{ label: t("usageCard.dontRun"), destructive: true, onPress: dontRun.go }]
+          : undefined
       }
       below={
         <EventPillText>
@@ -279,6 +302,6 @@ export function UsagePauseCard({ message: m }: { message: Message }) {
 
 const styles = StyleSheet.create({
   acts: { gap: 2, alignItems: "flex-start" },
-  // Words-only actions: the ghost buttons' own side padding hangs outside, so their words line up with the text.
-  textActs: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", marginLeft: -14 },
+  // Words-only actions: text buttons have no side padding, so the first one's words start where the text above does.
+  textActs: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 16 },
 });

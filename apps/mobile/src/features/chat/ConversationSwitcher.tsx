@@ -2,15 +2,27 @@ import { previewBody } from "@agenteschat/client/lib/message-body";
 import { isPersonal } from "@agenteschat/client/lib/workspace-mode";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { StyleSheet, View } from "react-native";
+import { View } from "react-native";
 import { useOrg } from "@/providers/org";
-import { Count, GroupedHeader, GroupedList, GroupedRow, SearchField, Text } from "@/ui";
+import {
+  Button,
+  Count,
+  EmptyState,
+  GROUPED_ROW,
+  GroupedHeader,
+  GroupedList,
+  GroupedRow,
+  SearchField,
+  SheetTitle,
+  SkeletonList,
+} from "@/ui";
 import { type ConversationRow, rowName } from "../chats/logic";
 import { matches } from "../search/logic";
 import { AgentFace, Face } from "../shared/Face";
+import { LoadFailed } from "../shared/FirstUse";
+import { GroupFace } from "../shared/GroupFace";
 import { useDirectory } from "../shared/hooks";
-import { SheetTitle } from "../shared/PromptForm";
-import { Tile } from "../shared/parts";
+import { ChannelTile } from "../shared/parts";
 import { useConversations } from "../shared/queries";
 
 type Conversation = Extract<ConversationRow, { kind: "dm" | "channel" }>;
@@ -31,7 +43,7 @@ export function ConversationSwitcher({
   const { t } = useTranslation();
   const dir = useDirectory();
   const { org } = useOrg();
-  const { rows } = useConversations();
+  const { rows, loading, failed, error, refetch } = useConversations();
   const [q, setQ] = useState("");
   const channelsLabel = isPersonal(org) ? t("shell.channelsPersonal") : t("mobile.chat.switchChannels");
   const groups = useMemo(() => {
@@ -48,14 +60,17 @@ export function ConversationSwitcher({
     ].filter((g) => g.rows.length > 0);
   }, [rows, q, dir.agentById, t, channelsLabel]);
 
-  // The sheets' rows (a face or a tile in the 32 column), as Novo's and the actions' sheets.
   const leading = (r: Conversation) =>
     r.kind === "channel" ? (
-      <Tile icon="hash" size={30} />
+      r.face ? (
+        <GroupFace agentIds={r.face.agentIds} personIds={r.face.personIds} size={GROUPED_ROW.lead} />
+      ) : (
+        <ChannelTile channelId={r.channelId} size={GROUPED_ROW.lead} />
+      )
     ) : r.with.type === "agent" ? (
-      <AgentFace agentId={r.with.id} size={30} mode={r.working ? "run" : "idle"} live={false} />
+      <AgentFace agentId={r.with.id} size={GROUPED_ROW.lead} mode={r.working ? "run" : "idle"} live={false} />
     ) : (
-      <Face who={{ type: r.with.type, id: r.with.id }} size={30} live={false} />
+      <Face who={{ type: r.with.type, id: r.with.id }} size={GROUPED_ROW.lead} live={false} />
     );
   const subtitle = (r: Conversation): string | undefined => {
     if (r.kind === "dm" && r.working) return t("mobile.chat.switchWorking");
@@ -66,12 +81,25 @@ export function ConversationSwitcher({
 
   return (
     <>
-      <SheetTitle title={t("mobile.chat.switchTitle")} />
-      <SearchField value={q} onChangeText={setQ} placeholder={t("mobile.chat.switchSearch")} autoCorrect={false} />
+      <SheetTitle
+        title={t("mobile.chat.switchTitle")}
+        under={
+          <SearchField value={q} onChangeText={setQ} placeholder={t("mobile.chat.switchSearch")} autoCorrect={false} />
+        }
+      />
       {groups.length === 0 ? (
-        <Text variant="body" tone="muted" style={styles.empty}>
-          {t("mobile.chat.switchNone")}
-        </Text>
+        failed ? (
+          <LoadFailed error={error} onRetry={() => void refetch()} />
+        ) : loading ? (
+          <SkeletonList rows={6} />
+        ) : // Nothing matches what was typed: said, with the way back to every conversation.
+        q.trim() ? (
+          <EmptyState
+            size="inline"
+            title={t("common.noMatch", { q: q.trim() })}
+            action={<Button variant="secondary" size="sm" label={t("filters.clearSearch")} onPress={() => setQ("")} />}
+          />
+        ) : null
       ) : (
         groups.map((g) => (
           <View key={g.key}>
@@ -102,7 +130,3 @@ export function ConversationSwitcher({
     </>
   );
 }
-
-const styles = StyleSheet.create({
-  empty: { paddingVertical: 8 },
-});

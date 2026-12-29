@@ -1,14 +1,12 @@
 import { type AgentMailbox, useAgentMail, useMailAccounts, useSetAgentMail } from "@agenteschat/client";
 import type { Level } from "@agenteschat/client/lib/access-levels";
-import { canTalk } from "@agenteschat/client/lib/audience";
+import { canTalk, managesAgent } from "@agenteschat/client/lib/audience";
 import { errorText } from "@agenteschat/client/lib/errors";
-import { defaultPolicy, mailAccessOf, onlyForOwner, toMailLevel } from "@agenteschat/client/lib/mail";
-import { can } from "@agenteschat/client/lib/permissions";
+import { defaultPolicy, mailAccessOf, mailboxName, onlyForOwner, toMailLevel } from "@agenteschat/client/lib/mail";
 import { useTranslation } from "react-i18next";
-import { useOrg } from "@/providers/org";
-import { useToast } from "@/ui";
+import { type GroupedRowProps, useToast } from "@/ui";
 import { pickLevel } from "../connectors/pick-level";
-import { useDirectory, useMeId, useOrgId } from "../shared/hooks";
+import { useDirectory, useMeId, useOrgId, useOwnsAgent } from "../shared/hooks";
 
 const toLevel = (l: AgentMailbox["level"]): Level => (l === "read_write" ? "write" : l);
 
@@ -16,6 +14,8 @@ const toLevel = (l: AgentMailbox["level"]): Level => (l === "read_write" ? "writ
 export interface MailboxLine {
   id: string;
   address: string;
+  /** Whether the agent has any access to it. */
+  has: boolean;
   /** Its level in words, the row's value. */
   level: string;
   /** On a mailbox someone else connected: who gives access to it, which is why its level can't be changed here. */
@@ -28,6 +28,17 @@ export interface MailboxLine {
   remove: { label: string; busy: boolean; onPress: () => void } | null;
 }
 
+/** A mailbox as a row: its level picked right there on one's own, an × on someone else's (gone while that saves). */
+export const mailboxRow = (m: MailboxLine): GroupedRowProps => ({
+  icon: "mail",
+  label: m.address,
+  ...(m.sub ? { status: m.sub, subLines: 2 } : {}),
+  ...(m.hint ? { hint: m.hint } : {}),
+  value: m.level,
+  ...(m.onPress ? { menu: true, onPress: m.onPress } : {}),
+  ...(m.remove && !m.remove.busy ? { remove: { label: m.remove.label, onPress: m.remove.onPress } } : {}),
+});
+
 /**
  * The agent's access to each connected mailbox (ADR 0038), as rows for its profile's "Can use" (beside its apps,
  * so what it can use is one list). Only who connected a mailbox gives access to it: on their own a tap picks the
@@ -39,16 +50,23 @@ export function useAgentMailboxes(agentId: string, enabled = true): MailboxLine[
   const { t } = useTranslation();
   const orgId = useOrgId();
   const meId = useMeId();
-  const org = useOrg().org;
   const dir = useDirectory();
+  const owns = useOwnsAgent();
   const toast = useToast();
   const agent = dir.agentById.get(agentId);
-  const accounts = useMailAccounts(orgId, enabled);
-  const list = (accounts.data ?? []).filter((a) => a.status !== "pending");
+  // Someone else's mailbox shows only while this agent holds it (who manages connectors gets those, named by label).
+  const accounts = useMailAccounts(orgId, enabled, { others: true });
+  const list = (accounts.data ?? []).filter(
+    (a) =>
+      a.status !== "pending" &&
+      (!a.ownerUserId || a.ownerUserId === meId || a.agents.some((x) => x.agentId === agentId)),
+  );
   const mail = useAgentMail(orgId, agentId, enabled && list.length > 0);
   const set = useSetAgentMail(orgId);
   if (!enabled || list.length === 0 || !mail.data) return [];
-  const managesAgent = can(org, "manage_agents") || (!!meId && agent?.ownerUserId === meId);
+  // Who manages it (the server's `canManage`) or its owner (or one who holds its owner role, ADR 0085, addendum of
+  // 2026-11-21) takes a mailbox away.
+  const manages = managesAgent(agent) || owns(agent);
   const save = (accountId: string, saved: AgentMailbox | undefined, level: Level) =>
     set.mutate(
       {
@@ -65,12 +83,13 @@ export function useAgentMailboxes(agentId: string, enabled = true): MailboxLine[
   return list.map((account): MailboxLine => {
     const saved = mail.data?.find((m) => m.accountId === account.id);
     const level = toLevel(saved?.level ?? "none");
-    const may = mailAccessOf(account, { userId: meId, talks: canTalk(agent), managesAgent });
+    const may = mailAccessOf(account, { userId: meId, talks: canTalk(agent), managesAgent: manages });
     const owner = account.ownerUserId ? dir.memberById.get(account.ownerUserId)?.name : undefined;
     const theirs = account.ownerUserId !== meId;
     return {
       id: account.id,
-      address: account.address,
+      address: account.address || mailboxName(t, account),
+      has: level !== "none",
       level: t(`access.level.${level}`),
       sub: theirs ? (owner ? t("mail.agent.ownerOnly", { name: owner }) : t("mail.agent.ownerOnlyUnknown")) : null,
       hint:

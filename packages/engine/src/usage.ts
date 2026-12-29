@@ -1,10 +1,13 @@
-import { and, type Database, eq, gte, isNull, schema, sql } from "@agenteschat/db";
+import { and, type Database, eq, gte, inArray, isNotNull, isNull, or, schema, sql } from "@agenteschat/db";
 import { caches } from "./cache";
 import { can, getMembership, requirePermission } from "./organizations";
 import { readRefusal } from "./standing";
 import { WEB_USAGE_PROVIDER } from "./web-tools";
 
-const { usageRecords, agents, organizationSettings } = schema;
+const { agentBudgetPeriods, usageRecords, agents, organizationSettings } = schema;
+
+/** What an agent's budget pays for: its own model calls and the pictures and clips it makes (ADR 0197, 0293). */
+export const BUDGET_KINDS: ("agent" | "image" | "video")[] = ["agent", "image", "video"];
 
 /** Budget of agents without their own, until an admin sets the organization's default (US$ 50). */
 export const DEFAULT_AGENT_BUDGET_NANO_USD = 50_000_000_000;
@@ -53,32 +56,24 @@ export const budgetPercent = (spentNanoUsd: number, budgetNanoUsd: number) =>
  * This month's spend and effective budget of every active agent, in
  * nano-USD, keyed by agent id. The workspace's 100% is the sum of the budgets.
  * Only the agent's own calls count: the router's and Jev's, recorded with its
- * id, are not billed to its budget.
+ * id, are not billed to its budget. The spend is the gateway's counter (one row
+ * per agent and month), which every billed call adds to, never a sum of the
+ * month's usage rows; a plan's turns cost nothing there, as in the rows.
  */
 export async function agentBudgetsThisMonth(db: Database, orgId: string, now = new Date()) {
   const fallback = await orgDefaultAgentBudget(db, orgId);
   const rows = await db
-    .select({
-      agentId: agents.id,
-      budget: agents.monthlyBudgetNanoUsd,
-      spent: sql<string>`coalesce(sum(${usageRecords.costNanoUsd}), 0)`,
-    })
+    .select({ agentId: agents.id, budget: agents.monthlyBudgetNanoUsd, spent: agentBudgetPeriods.spentNanoUsd })
     .from(agents)
     .leftJoin(
-      usageRecords,
-      and(
-        eq(usageRecords.orgId, orgId),
-        eq(usageRecords.agentId, agents.id),
-        eq(usageRecords.kind, "agent"),
-        gte(usageRecords.createdAt, monthStartUtc(now)),
-      ),
+      agentBudgetPeriods,
+      and(eq(agentBudgetPeriods.agentId, agents.id), eq(agentBudgetPeriods.periodStart, budgetPeriodOf(now))),
     )
-    .where(and(eq(agents.orgId, orgId), isNull(agents.archivedAt)))
-    .groupBy(agents.id, agents.monthlyBudgetNanoUsd);
+    .where(and(eq(agents.orgId, orgId), isNull(agents.archivedAt)));
   return new Map(
     rows.map((r) => [
       r.agentId,
-      { spentNanoUsd: Number(r.spent), budgetNanoUsd: r.budget ?? fallback, isDefault: r.budget === null },
+      { spentNanoUsd: Number(r.spent ?? 0), budgetNanoUsd: r.budget ?? fallback, isDefault: r.budget === null },
     ]),
   );
 }
@@ -97,6 +92,9 @@ export async function workspaceBudgetPercent(db: Database, orgId: string, now = 
 /** Start of the calendar month (UTC) containing `now`: budgets reset then. */
 export const monthStartUtc = (now: Date) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
 
+/** A budget's month, as `agent_budget_periods.period_start` holds it (`2026-11-01`). */
+export const budgetPeriodOf = (now: Date) => monthStartUtc(now).toISOString().slice(0, 10);
+
 /** What an agent's own calls spent this month, in nano-USD: what its budget pays (`agentBudgetsThisMonth`). */
 export async function agentSpendThisMonth(db: Database, orgId: string, agentId: string, now = new Date()) {
   const [row] = await db
@@ -106,7 +104,12 @@ export async function agentSpendThisMonth(db: Database, orgId: string, agentId: 
       and(
         eq(usageRecords.orgId, orgId),
         eq(usageRecords.agentId, agentId),
-        eq(usageRecords.kind, "agent"),
+        or(
+          inArray(usageRecords.kind, BUDGET_KINDS),
+          // What it says in calls on the workspace's key, for a person. Never the server's own (no credential), nor the
+          // calls' model on that key (`gateway.complete`, for nobody).
+          and(eq(usageRecords.kind, "voice"), isNotNull(usageRecords.credentialId), isNotNull(usageRecords.personId)),
+        ),
         gte(usageRecords.createdAt, monthStartUtc(now)),
       ),
     );
@@ -147,17 +150,30 @@ export async function usageSummary(db: Database, actorId: string, orgId: string,
 }
 
 /**
- * Recomputes an agent's spend counter for this month from its usage records
- * (when a budget is set or changed, so earlier spend counts). Open
- * reservations are kept.
+ * Makes sure an agent's spend counter for this month exists (when it is made, or its budget changes), starting from
+ * its usage records. A counter already there stays: the gateway adds every billed call to it, and the records can't
+ * give it back. A right hand's spoken answers on the workspace's key have no person, as the calls' own model has none,
+ * and a call settled between the sum and the write would be lost.
  */
-export async function resyncBudgetCounter(db: Database, orgId: string, agentId: string, now = new Date()) {
+export async function ensureBudgetCounter(db: Database, orgId: string, agentId: string, now = new Date()) {
   const spent = await agentSpendThisMonth(db, orgId, agentId, now);
   await db
     .insert(schema.agentBudgetPeriods)
-    .values({ orgId, agentId, periodStart: monthStartUtc(now).toISOString().slice(0, 10), spentNanoUsd: spent })
-    .onConflictDoUpdate({
-      target: [schema.agentBudgetPeriods.agentId, schema.agentBudgetPeriods.periodStart],
-      set: { spentNanoUsd: spent, updatedAt: now },
-    });
+    .values({ orgId, agentId, periodStart: budgetPeriodOf(now), spentNanoUsd: spent })
+    .onConflictDoNothing();
+}
+
+/** Reserved and spent amounts of an agent this month (from the gateway's counter). */
+export async function agentBudgetState(db: Database, orgId: string, agentId: string, at = new Date()) {
+  const [row] = await db
+    .select()
+    .from(agentBudgetPeriods)
+    .where(
+      and(
+        eq(agentBudgetPeriods.orgId, orgId),
+        eq(agentBudgetPeriods.agentId, agentId),
+        gte(agentBudgetPeriods.periodStart, budgetPeriodOf(at)),
+      ),
+    );
+  return { spentNanoUsd: row?.spentNanoUsd ?? 0, reservedNanoUsd: row?.reservedNanoUsd ?? 0 };
 }

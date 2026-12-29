@@ -67,6 +67,7 @@ Use exactly this shape:
       "name": "<the agent's name>",
       "handle": "<the same as key>",
       "role": "<its role or title, in one line>",
+      "department": "<the name of the team or department it is in, or null>",
       "instructions": "<its full standing instructions or system prompt, word for word>",
       "model": "<the model it runs on, or null>",
       "appearance": {},
@@ -141,9 +142,11 @@ export function parse(files: ImportFile[], d: Draft) {
     }
     d.agent({
       key,
+      ...(!reply && a.builtin === "right_hand" ? { builtin: "right_hand" as const } : {}),
       name: str(a.name),
       handle: str(a.handle),
       role: str(a.role),
+      department: str(a.department),
       instructions: str(a.instructions),
       model: str(a.model) || undefined,
       appearance: normalizeAppearance(a.appearance),
@@ -178,6 +181,7 @@ export function parse(files: ImportFile[], d: Draft) {
       prompt: str(r.prompt),
       channel: str(r.channel) || null,
       trigger: trigger(obj(r.trigger)),
+      paused: r.paused === true,
     });
   }
   for (const n of list(b.notes).map(obj)) {

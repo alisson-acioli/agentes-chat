@@ -1,10 +1,10 @@
 import { and, type Database, eq, isNotNull, isNull, schema, sql } from "@agenteschat/db";
 import { recordAudit } from "./audit";
-import { sha256 } from "./crypto";
-import { ForbiddenError, NotFoundError, ValidationError } from "./errors";
+import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from "./errors";
+import { dailySlot } from "./format";
 import { notifySkillUpdate, resolveSkillWaiting } from "./notification-producers";
 import { requirePermission } from "./organizations";
-import { enqueue } from "./outbox";
+import { enqueueBatch } from "./outbox";
 import {
   githubFor,
   readSkillSource,
@@ -13,6 +13,7 @@ import {
   type SkillDetail,
   type SkillFileInput,
   type SkillRow,
+  sameSkillScope,
   saveSkill,
   skillDetail,
   skillFilesOf,
@@ -28,8 +29,6 @@ type SkillPendingUpdate = schema.SkillPendingUpdate;
 
 /** The daily job that updates a workspace's skills that update by themselves ("Atualizar sozinha"). */
 export const SKILL_UPDATES_JOB = "skills.update";
-/** Workspaces' daily updates start at a time of their own within this, so they don't all read GitHub at once. */
-export const SKILL_UPDATES_SPREAD_MS = 6 * 3600_000;
 
 /** What a version held, to bring it back with its files (`lastUpdate.from`). */
 export type SkillSnapshot = NonNullable<SkillRow["lastUpdate"]>["from"];
@@ -129,9 +128,10 @@ export async function updateSkillFromSource(
     const [row] = await deps.db
       .update(skills)
       .set({ checkedAt, updateError: null, sourceByFolder: incoming.sourceByFolder, ...fields })
-      .where(eq(skills.id, s.id))
+      .where(sameSkillScope(s))
       .returning();
-    return skillDetail(deps.db, row ?? s);
+    if (!row) throw new ConflictError("The skill changed meanwhile.", "skill.changed_meanwhile");
+    return skillDetail(deps.db, row);
   };
   if (hash === s.sourceHash || (!s.sourceHash && (await sameAsInstalled(deps, s, incoming)))) {
     if (s.pendingUpdate && !s.pendingUpdate.dismissed) await resolveSkillWaiting(deps, orgId, s.id);
@@ -159,7 +159,7 @@ export async function updateSkillFromSource(
     return { status: "waiting", skill, scripts, edited, fresh };
   }
   const before = snapshot(s);
-  const saved = await saveSkill(deps, actorId, orgId, { ...incoming, owner: s.ownerUserId });
+  const saved = await saveSkill(deps, actorId, orgId, { ...incoming, owner: s.ownerUserId, expected: s });
   const waiting = s.pendingUpdate && !s.pendingUpdate.dismissed ? s.pendingUpdate : null;
   if (waiting) await resolveSkillWaiting(deps, orgId, s.id);
   // A person chose the waiting update: Desfazer gives the choice back.
@@ -188,7 +188,7 @@ export async function dismissSkillUpdate(deps: SkillDeps, actorId: string, orgId
   const [row] = await deps.db
     .update(skills)
     .set({ pendingUpdate: { ...s.pendingUpdate, dismissed: true, dismissedAt: new Date().toISOString() } })
-    .where(eq(skills.id, s.id))
+    .where(sameSkillScope(s))
     .returning();
   await resolveSkillWaiting(deps, orgId, s.id);
   await recordAudit(deps.db, {
@@ -207,7 +207,7 @@ export async function reopenSkillUpdate(deps: SkillDeps, actorId: string, orgId:
   if (!s.pendingUpdate?.dismissed)
     throw new ValidationError("No update of this skill was kept out", "skill.no_dismissed_update");
   const { dismissed: _d, dismissedAt: _at, ...pending } = s.pendingUpdate;
-  const [row] = await deps.db.update(skills).set({ pendingUpdate: pending }).where(eq(skills.id, s.id)).returning();
+  const [row] = await deps.db.update(skills).set({ pendingUpdate: pending }).where(sameSkillScope(s)).returning();
   await recordAudit(deps.db, {
     orgId,
     actor: { type: "person", id: actorId },
@@ -232,11 +232,12 @@ export async function undoSkillUpdate(deps: SkillDeps, actorId: string, orgId: s
   if (!s.lastUpdate || s.lastUpdate.version !== s.version)
     throw new ValidationError("There is no update from its link to undo", "skill.nothing_to_undo");
   const row = await restoreSkillSnapshot(deps.db, s, s.lastUpdate.from);
-  const { waited: back, prior, agentId } = s.lastUpdate;
+  const { waited: back, prior, agentId, source } = s.lastUpdate;
   const [cleared] = await deps.db
     .update(skills)
     .set({
       lastUpdate: null,
+      ...(source ? { source } : {}),
       ...(back
         ? {
             pendingUpdate: back.pending,
@@ -247,7 +248,7 @@ export async function undoSkillUpdate(deps: SkillDeps, actorId: string, orgId: s
         : {}),
       ...(prior ? { editedSinceSource: prior.edited, linkBase: prior.linkBase } : {}),
     })
-    .where(eq(skills.id, s.id))
+    .where(sameSkillScope(s))
     .returning();
   // An agent's change undone here is undone in its history too (the skill's page, `revertSkillChange`).
   if (agentId)
@@ -277,7 +278,7 @@ export async function setSkillAutoUpdate(db: Database, actorId: string, orgId: s
   const [row] = await db
     .update(skills)
     .set({ autoUpdate: on, autoUpdateUserId: on ? actorId : null, updateError: null })
-    .where(eq(skills.id, s.id))
+    .where(sameSkillScope(s))
     .returning();
   await recordAudit(db, {
     orgId,
@@ -307,23 +308,25 @@ const dueForUpdate = and(
 );
 
 /**
- * Every workspace with a skill that updates by itself, queued once a day (the date in its dedupe key), each at a time
- * of its own within `SKILL_UPDATES_SPREAD_MS`.
+ * Every workspace with a skill that updates by itself, queued once a day at its own time of day (`dailySlot`, whose
+ * date is in the dedupe key), so they don't all read GitHub at once. Returns how many workspaces it looked at.
  */
 export async function enqueueSkillUpdates(db: Database, now = new Date()) {
   const orgs = await db.selectDistinct({ orgId: skills.orgId }).from(skills).where(dueForUpdate);
-  const day = now.toISOString().slice(0, 10);
-  for (const { orgId } of orgs) {
-    const offset = Number.parseInt(sha256(orgId).slice(0, 8), 16) % SKILL_UPDATES_SPREAD_MS;
-    await enqueue(db, {
-      orgId,
-      kind: SKILL_UPDATES_JOB,
-      payload: {},
-      dedupeKey: `${SKILL_UPDATES_JOB}:${orgId}:${day}`,
-      runAt: new Date(now.getTime() + offset),
-      maxAttempts: 1,
-    });
-  }
+  await enqueueBatch(
+    db,
+    orgs.map(({ orgId }) => {
+      const slot = dailySlot(orgId, now);
+      return {
+        orgId,
+        kind: SKILL_UPDATES_JOB,
+        payload: {},
+        dedupeKey: `${SKILL_UPDATES_JOB}:${orgId}:${slot.day}`,
+        runAt: slot.at,
+        maxAttempts: 1,
+      };
+    }),
+  );
   return orgs.length;
 }
 
@@ -357,7 +360,7 @@ export async function runSkillUpdates(deps: SkillDeps, orgId: string) {
       if (!code) continue;
       done.failed++;
       if (code === s.updateError) continue;
-      await deps.db.update(skills).set({ updateError: code, checkedAt: new Date() }).where(eq(skills.id, s.id));
+      await deps.db.update(skills).set({ updateError: code, checkedAt: new Date() }).where(sameSkillScope(s));
       await notifySkillUpdate(deps, s, { state: "failed", reason: code }, s.autoUpdateUserId).catch(() => {});
     }
   }

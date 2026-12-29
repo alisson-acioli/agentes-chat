@@ -1,7 +1,7 @@
-import { type BrainSpeed, isBrainSpeed } from "@agenteschat/adapters";
-import { and, type Database, eq, inArray, isNull, schema, sql } from "@agenteschat/db";
-import { type ContextLimit, isAutoModel, isContextLimit } from "@agenteschat/providers";
-import { type CodingPlan, PLAN_ALIASES, planOf } from "@agenteschat/providers/plans";
+import { type BrainSpeed, isBrainSpeed, type PubSub } from "@agenteschat/adapters";
+import { and, type Database, type Executor, eq, inArray, isNull, schema, sql } from "@agenteschat/db";
+import { AUTO_MODEL, type ContextLimit, isAutoModel, isContextLimit, parseCustomModel } from "@agenteschat/providers";
+import { type CodingPlan, isClaudeListedName, planOf } from "@agenteschat/providers/plans";
 import {
   type Agent,
   type AgentInput,
@@ -10,25 +10,38 @@ import {
   updateAgent,
   validateAgentFields,
 } from "./agents";
-import { answersOthers, audienceOf } from "./audience";
+import { accountServes } from "./ai-accounts/serves";
+import { answersOthers, audienceOf, managesAgent, ownsAgent } from "./audience";
+import { recordAudit } from "./audit";
 import {
   type AgentBrainInput,
   type BrainEffortSetting,
   brainModelLabel,
   brainOf,
   brainOptions,
+  CLAUDE_CODE_MODELS,
   defaultBrainModel,
   isBrainEffortSetting,
   isBrainKind,
   normalizeBrainModel,
+  planPersonOf,
   setAgentBrain,
 } from "./brain-settings";
 import { planIsOwners } from "./brains/select";
-import type { BrainKind } from "./brains/types";
+import { type BrainKind, isComputerBrain } from "./brains/types";
 import { caches } from "./cache";
+import { defaultCredentialId, modelInfoFor, usableCredentialRow } from "./credentials";
 import { ValidationError } from "./errors";
-import { defaultAccountLabel, listMachineAccounts, type MachineAccountView } from "./machine-accounts";
-import { getMachine } from "./machines";
+import { publishOrgEvent } from "./events";
+import {
+  type AccountNameRow,
+  accountDisplayName,
+  accountNameColumns,
+  defaultAccountLabel,
+  listMachineAccounts,
+  type MachineAccountView,
+} from "./machine-accounts";
+import { computerTargetRefusal, getMachine, shownOnline } from "./machines";
 import { setAgentMissionApproval } from "./mission-settings";
 import {
   agentMissionApproval,
@@ -36,7 +49,7 @@ import {
   DEFAULT_MISSION_COMMAND_APPROVAL,
   isCommandApproval,
 } from "./missions";
-import { can, requirePermission } from "./organizations";
+import { requirePermission } from "./organizations";
 
 /*
  * One agent's "Quem pensa" and its Autonomia on others (ADR 0094): "Usar em outros agentes" applies them to each agent
@@ -60,13 +73,25 @@ export interface AgentSetupInput {
   effort?: unknown;
   speed?: unknown;
   contextTokens?: unknown;
-  fallback?: unknown;
   onlyOwner?: unknown;
   autonomy?: unknown;
+  /** An undo: the agent goes back to having no computer (`SetupBefore`). */
+  noComputer?: unknown;
+  /**
+   * "Quem usa esta IA?": only the account or the key changes. Each agent keeps its model, effort, speed and context,
+   * its model only where the new one runs it (as one agent's own switch does); the setup's are for the others.
+   */
+  accountOnly?: unknown;
 }
 
 /** `speed` goes to the agents picked, never into what new agents start with: Fast is off until someone turns it on. */
-type Setup = schema.AgentSetup & { onlyOwner?: boolean; autonomy?: CommandApproval; speed?: BrainSpeed };
+type Setup = schema.AgentSetup & {
+  onlyOwner?: boolean;
+  autonomy?: CommandApproval;
+  speed?: BrainSpeed;
+  noComputer?: true;
+  accountOnly?: true;
+};
 
 /** Why an agent can't take the setup. */
 export type SetupReason =
@@ -74,11 +99,11 @@ export type SetupReason =
   | "not_allowed"
   /** Its API model or key: only admins change them. */
   | "admins_only"
-  /** The plan thinks only for its owner's agents, chosen by that owner (`params.owner`: whose, when not the caller's). */
+  /** The plan doesn't serve the agent's owner ("Usar em agentes", ADR 0059 §3; `params.owner`: whose plan, when not the caller's). */
   | "account_owner"
   /** That account's sign-in thinks for one agent, another one (`params.agent`). */
   | "account_single"
-  /** It works on another computer (`params.computer`), or on none. */
+  /** It works on another computer (`params.computer`), or on none and the person can't give it this one. */
   | "other_computer"
   /** It keeps its own plan, which lacks the model (`params.plan`, `params.model`). */
   | "model_missing"
@@ -90,6 +115,8 @@ export interface SetupResult {
   status: "applied" | "same" | "skipped";
   /** It takes the rest with the account it has (another person's plan): its name, null for its computer's own. */
   keeps?: { account: string | null };
+  /** It had no computer: it works on the account's from now on (in a preview, would). */
+  computer?: { id: string; name: string };
   reason?: SetupReason;
   params?: Record<string, string>;
   /** Its Autonomia changes (in a preview, would), whatever its AI does. */
@@ -99,7 +126,23 @@ export interface SetupResult {
    * (ADR 0059 §5), so the apps ask first.
    */
   opensPlan?: true;
+  /** Changed (not a preview): what it thought with before, as a setup that puts it back. */
+  before?: SetupBefore;
+  /**
+   * An undo (`remember: false`): it took the setup, yet doesn't think as it says in every part (it kept an account of
+   * its own, whom it answers, its Autonomia), so it isn't back as it was.
+   */
+  differs?: true;
 }
+
+/** An agent's AI as a setup that puts it back (`setupBefore`). */
+export type SetupBefore = Omit<schema.AgentSetup, "autonomy"> & {
+  speed?: BrainSpeed;
+  onlyOwner?: boolean;
+  autonomy?: CommandApproval;
+  /** It had no computer before the change gave it one. */
+  noComputer?: true;
+};
 
 const nullableId = (v: unknown, what: string): string | null => {
   if (v === null || v === undefined || v === "") return null;
@@ -118,6 +161,11 @@ function readSetup(input: AgentSetupInput): Setup {
     throw new ValidationError("Choose always, low_risk_auto or never", "mission.invalid_command_approval");
   }
   const autonomy = isCommandApproval(input.autonomy) ? { autonomy: input.autonomy } : {};
+  if (input.noComputer !== undefined && (input.noComputer !== true || input.brain !== "model"))
+    throw new ValidationError("Only an agent on the API works on no computer", "setup.invalid");
+  if (input.accountOnly !== undefined && input.accountOnly !== true)
+    throw new ValidationError("Only the account changes, or the whole setup", "setup.invalid");
+  const accountOnly = input.accountOnly === true ? { accountOnly: true as const } : {};
   if (input.brain === "model") {
     if (typeof input.model !== "string" || !input.model) {
       throw new ValidationError("The API brain needs a model", "brain.invalid_model");
@@ -127,6 +175,8 @@ function readSetup(input: AgentSetupInput): Setup {
       model: input.model,
       ...(input.key !== undefined ? { key: nullableId(input.key, "key") } : {}),
       contextTokens,
+      ...(input.noComputer === true ? { noComputer: true as const } : {}),
+      ...accountOnly,
       ...autonomy,
     };
   }
@@ -139,10 +189,8 @@ function readSetup(input: AgentSetupInput): Setup {
   if (input.speed !== undefined && !isBrainSpeed(input.speed)) {
     throw new ValidationError("Choose standard or fast", "brain.invalid_speed");
   }
-  for (const flag of [input.fallback, input.onlyOwner]) {
-    if (flag !== undefined && typeof flag !== "boolean")
-      throw new ValidationError("A switch is on or off", "setup.invalid");
-  }
+  if (input.onlyOwner !== undefined && typeof input.onlyOwner !== "boolean")
+    throw new ValidationError("A switch is on or off", "setup.invalid");
   return {
     brain: input.brain,
     model: normalizeBrainModel(input.brain, input.model),
@@ -151,17 +199,37 @@ function readSetup(input: AgentSetupInput): Setup {
     effort,
     ...(input.speed !== undefined ? { speed: input.speed } : {}),
     contextTokens,
-    fallback: (input.fallback as boolean | undefined) ?? true,
     ...(input.onlyOwner !== undefined ? { onlyOwner: input.onlyOwner as boolean } : {}),
+    ...accountOnly,
     ...autonomy,
   };
 }
 
-/** Whether a model runs on an account: a coding plan runs its own models (and its aliases), Claude's sign-in Claude's. */
-function modelFits(kind: BrainKind, model: string | null, plan: CodingPlan | undefined) {
+/** Of these agents' models, the ones the key runs too (null: the workspace's default key): they stay on it. */
+async function modelsOnKey(db: Database, orgId: string, key: string | null, models: readonly string[]) {
+  const id = key ?? (await defaultCredentialId(db, orgId));
+  const cred = id ? await usableCredentialRow(db, orgId, id) : null;
+  const runs = new Set<string>();
+  if (!cred) return runs;
+  for (const model of new Set(models)) {
+    if (isAutoModel(model)) continue;
+    const endpoint = parseCustomModel(model);
+    if (
+      endpoint ? endpoint.credentialId === cred.id : (await modelInfoFor(db, model, orgId))?.provider === cred.provider
+    )
+      runs.add(model);
+  }
+  return runs;
+}
+
+/**
+ * Whether a model runs on an account: a coding plan runs its own models (and its aliases), Claude's sign-in Claude's,
+ * a one-word name its CLI lists before our aliases know it included.
+ */
+export function modelFits(kind: BrainKind, model: string | null, plan: CodingPlan | undefined) {
   if (kind !== "claude_code" || model === null || isAutoModel(model)) return true;
   if (plan) return plan.claudeCode.models.some((m) => m.id === model || m.alias === model);
-  return PLAN_ALIASES.some((a) => a === model) || model.startsWith("claude-");
+  return CLAUDE_CODE_MODELS.some((o) => o.value === model) || model.startsWith("claude-") || isClaudeListedName(model);
 }
 
 const sameModel = (kind: BrainKind, a: string | null, b: string | null) =>
@@ -171,7 +239,14 @@ type Plan =
   /** `ownAccount`: it thinks so with an account of its own, not the setup's. */
   | { status: "same"; ownAccount?: true }
   | { status: "skipped"; reason: SetupReason; params?: Record<string, string> }
-  | { status: "applied"; brain: AgentBrainInput; patch?: Partial<AgentInput>; keeps?: { account: string | null } };
+  | {
+      status: "applied";
+      brain: AgentBrainInput;
+      patch?: Partial<AgentInput>;
+      keeps?: { account: string | null };
+      /** The computer it is given before its AI changes, or the one it leaves after (`null`: an undo). */
+      computer?: { id: string; name: string } | null;
+    };
 
 const skip = (reason: SetupReason, params?: Record<string, string>): Plan => ({
   status: "skipped",
@@ -202,19 +277,24 @@ class PreviewOnly extends Error {}
 
 /**
  * `POST …/agent-setup`: the setup on each agent picked, in the order asked, each by its own rules and in its own
- * savepoint, audited as its own change (`agent.brain`, `agent.mission_command_approval`, with `via: "setup"`). Its
+ * savepoint, audited as its own change (`agent.brain`, `agent.mission_command_approval`, with `via: "setup"`). An agent
+ * with no computer takes the account's, where the person may give it one: a plan thinks only there. The setup's
  * Autonomia goes to every agent the person may set it on by hand, through the editor that sets it on one agent ("Usar
  * como padrão": an admin or the agent's owner), even one that can't take the AI. With `preview`, the same run rolled
- * back: what each would do, nothing kept. Taken whole by one of them, it is what new agents start with.
+ * back: what each would do, nothing kept. Taken whole by one of them, it is what new agents start with, unless
+ * `remember` is false (an undo puts agents back without changing that).
  */
 export async function applyAgentSetup(
-  deps: { db: Database },
+  deps: { db: Database; pubsub?: PubSub },
   userId: string,
   orgId: string,
-  input: { setup: AgentSetupInput; agentIds: readonly string[]; preview?: boolean },
+  input: { setup: AgentSetupInput; agentIds: readonly string[]; preview?: boolean; remember?: boolean },
 ): Promise<SetupResult[]> {
   const membership = await requirePermission(deps.db, userId, orgId, "read");
-  const admin = can(membership, "manage_agents");
+  // An admin of each agent, not of the workspace: who manages it (`managesAgent`, ADR 0085 addendum of 2026-11-17).
+  const admin = (t: Agent) => managesAgent(t, userId, membership);
+  // Its owner, or who holds its owner role (ADR 0085, addendum of 2026-11-21).
+  const ownsIt = (t: Agent) => ownsAgent(t, userId, membership.roleIds);
   const setup = readSetup(input.setup);
   const ids = [...new Set(input.agentIds)];
   if (ids.length > SETUP_AGENTS_MAX) throw new ValidationError(`At most ${SETUP_AGENTS_MAX} agents`, "setup.invalid");
@@ -233,6 +313,13 @@ export async function applyAgentSetup(
   const machine = setup.machineId ? await getMachine(deps.db, orgId, setup.machineId) : null;
   const theirs = machine ? await listMachineAccounts(deps, orgId, machine.id, userId) : [];
   const account = setup.account ? theirs.find((a) => a.id === setup.account) : undefined;
+  // Whose agents the account serves, by "Usar em agentes" as on one agent (`setAgentBrain`): an owner once, however many.
+  const serves = new Map<string, boolean>();
+  if (account) {
+    for (const person of new Set(targets.map((t) => planPersonOf(t, userId)))) {
+      serves.set(person, await accountServes(deps.db, orgId, account.id, person));
+    }
+  }
   // The computer's own sign-in is its pairer's plan: who else may pick it says whose it is.
   const pairer = machine?.pairedByUserId && machine.pairedByUserId !== userId ? machine.pairedByUserId : null;
   const [paired] = pairer
@@ -243,11 +330,7 @@ export async function applyAgentSetup(
   const [owns, computers] = await Promise.all([
     ownIds.length
       ? deps.db
-          .select({
-            id: schema.machineAccounts.id,
-            label: schema.machineAccounts.label,
-            provider: schema.machineAccounts.provider,
-          })
+          .select({ id: schema.machineAccounts.id, ...accountNameColumns })
           .from(schema.machineAccounts)
           .where(and(eq(schema.machineAccounts.orgId, orgId), inArray(schema.machineAccounts.id, ownIds)))
       : Promise.resolve([]),
@@ -258,17 +341,31 @@ export async function applyAgentSetup(
   ]);
   const ownById = new Map(owns.map((o) => [o.id, o]));
   const computerName = new Map(computers.map((c) => [c.id, c.name]));
+  const onKey =
+    setup.brain === "model" && setup.accountOnly
+      ? await modelsOnKey(
+          deps.db,
+          orgId,
+          setup.key ?? null,
+          targets.map((t) => t.model),
+        )
+      : new Set<string>();
   const plan = (t: Agent) =>
     planFor(t, {
       setup,
-      admin,
+      admin: admin(t),
+      owns: ownsIt(t),
       userId,
       machine,
       account,
+      serves: serves.get(planPersonOf(t, userId)) === true,
       ownById,
       computerName,
       sourcePlan: account?.provider ?? null,
       pairerName: paired?.name ?? null,
+      // One with no computer takes the account's, from who may give it one.
+      gives: !t.machineId && machine !== null && computerTargetRefusal(t, machine, userId, membership) === null,
+      onKey,
     });
 
   const results = new Map<string, SetupResult>();
@@ -286,10 +383,14 @@ export async function applyAgentSetup(
         const ai: Omit<SetupResult, "agentId"> =
           p.status === "skipped"
             ? p
-            : { status: p.status, ...(p.status === "applied" && p.keeps ? { keeps: p.keeps } : {}) };
+            : {
+                status: p.status,
+                ...(p.status === "applied" && p.keeps ? { keeps: p.keeps } : {}),
+                ...(p.status === "applied" && p.computer ? { computer: p.computer } : {}),
+              };
         const from = agentMissionApproval(t);
         // Its Autonomia wherever the person may set it by hand, whatever its AI can take.
-        const mayManage = admin || t.ownerUserId === userId;
+        const mayManage = admin(t) || ownsIt(t);
         const autonomy = mayManage && setup.autonomy && setup.autonomy !== from ? setup.autonomy : null;
         if (p.status !== "applied" && !autonomy) {
           results.set(t.id, { agentId: t.id, ...ai });
@@ -299,6 +400,7 @@ export async function applyAgentSetup(
         try {
           await tx.transaction(async (sp) => {
             if (p.status === "applied") {
+              if (p.computer) await pointAt(sp, userId, t, p.computer);
               if (p.patch) await updateAgent(sp, userId, orgId, t.id, p.patch, { remember: false });
               let opened = false;
               await setAgentBrain({ db: sp }, userId, orgId, t.id, p.brain, {
@@ -308,6 +410,7 @@ export async function applyAgentSetup(
                   opened = true;
                 },
               });
+              if (p.computer === null) await pointAt(sp, userId, t, null);
               // The email goes only where its owner's plan thinks (the job checks again): the question says so too.
               if (opened) {
                 const [after] = await sp
@@ -324,9 +427,12 @@ export async function applyAgentSetup(
             }
           });
           applied.push(t.id);
+          const was = input.preview ? null : setupBefore(t, autonomy ? from : null);
+          const before = was && ai.computer ? { ...was, noComputer: true as const } : was;
           results.set(t.id, {
             agentId: t.id,
             ...ai,
+            ...(before ? { before } : {}),
             ...(autonomy ? { autonomy: { from, to: autonomy } } : {}),
             ...(opensPlan ? { opensPlan: true as const } : {}),
           });
@@ -337,13 +443,29 @@ export async function applyAgentSetup(
         }
       }
       if (input.preview) throw new PreviewOnly();
+      if (input.remember === false) {
+        const now = await tx
+          .select()
+          .from(schema.agents)
+          .where(and(eq(schema.agents.orgId, orgId), inArray(schema.agents.id, ids)));
+        for (const row of now) {
+          const r = results.get(row.id);
+          const p = r && r.status !== "skipped" ? plan(row) : null;
+          const back =
+            p?.status === "same" &&
+            // One back on a plan lent to it (ADR 0059 §3) thinks so with "its own" account: back if that is the setup's.
+            (!p.ownAccount || row.brainAccountId === (setup.account ?? null)) &&
+            (!setup.autonomy || agentMissionApproval(row) === setup.autonomy);
+          if (r && p && !back) results.set(row.id, { ...r, differs: true });
+        }
+      }
       const [saved] = whole
         ? await tx
             .select()
             .from(schema.agents)
             .where(and(eq(schema.agents.orgId, orgId), eq(schema.agents.id, whole)))
         : [];
-      if (saved) await rememberAgentSetup(tx, membership, setupOfAgent(saved));
+      if (saved && input.remember !== false) await rememberAgentSetup(tx, membership, setupOfAgent(saved));
     });
   } catch (error) {
     if (!(error instanceof PreviewOnly)) throw error;
@@ -351,7 +473,78 @@ export async function applyAgentSetup(
   // The rows changed in the transaction: what was read meanwhile goes too.
   for (const id of applied) caches.agents.delete(`${orgId}:${id}`);
   if (applied.length) caches.agents.delete(`${orgId}:team`);
+  if (!input.preview && deps.pubsub) {
+    for (const t of targets) {
+      const given = results.get(t.id)?.computer;
+      if (!applied.includes(t.id) || (!given && !setup.noComputer)) continue;
+      await publishOrgEvent(deps.pubsub, {
+        type: "org.broadcast",
+        orgId,
+        event: {
+          type: "agent.computer",
+          agentId: t.id,
+          target:
+            given && machine
+              ? { kind: "machine", machineId: given.id, name: given.name, online: shownOnline(machine) }
+              : { kind: "none" },
+        },
+      });
+    }
+  }
   return ids.flatMap((id) => results.get(id) ?? []);
+}
+
+/** The agent on that computer, or on none, with the audit entry a person's own choice of it leaves. */
+async function pointAt(db: Executor, userId: string, t: Agent, to: { id: string; name: string } | null) {
+  await db
+    .update(schema.agents)
+    .set({ machineId: to?.id ?? null, updatedAt: new Date() })
+    .where(and(eq(schema.agents.orgId, t.orgId), eq(schema.agents.id, t.id)));
+  caches.agents.delete(`${t.orgId}:${t.id}`);
+  await recordAudit(db, {
+    orgId: t.orgId,
+    actor: { type: "person", id: userId },
+    action: "agent.computer_target",
+    target: { type: "agent", id: t.id },
+    details: { from: t.machineId, to: to?.id ?? null, name: to?.name ?? null, via: "setup" },
+  });
+}
+
+/**
+ * An agent's AI as a setup that puts it back ("Desfazer" after a change to many agents): its speed with a computer
+ * brain, "Atende outras pessoas" off where it answered its owner alone, on where it answered others on its computer's
+ * own sign-in (a move back onto that sign-in would narrow it), never on with a plan account (that opens the account to
+ * others, only its owner's to do; a move onto one keeps whom it answers), and its Autonomia only when the change moved
+ * it (`autonomy`: what it was). Null when it could not be applied again (a computer brain with no computer).
+ */
+export function setupBefore(t: Agent, autonomy: CommandApproval | null): SetupBefore | null {
+  const { autonomy: _, ...setup } = setupOfAgent(t);
+  if (setup.brain !== "model" && !setup.machineId) return null;
+  const computer = setup.brain !== "model";
+  return {
+    ...setup,
+    ...(computer && isBrainSpeed(t.brainSpeed) ? { speed: t.brainSpeed } : {}),
+    ...(computer && !answersOthers(audienceOf(t), t.ownerUserId)
+      ? { onlyOwner: true }
+      : computer && setup.account === null
+        ? { onlyOwner: false }
+        : {}),
+    ...(autonomy ? { autonomy } : {}),
+  };
+}
+
+/**
+ * What a change of owner did to an agent's AI, as the setup that puts it back once its owner is back: a plan thinks
+ * only for its owner's agents (ADR 0059 §3), so a new owner sends it to the API, or makes it theirs alone on their own
+ * plan. Null where its AI stayed as it was.
+ */
+export function aiBeforeOwnerChange(before: Agent, after: Agent): SetupBefore | null {
+  if (!isComputerBrain(before.brain)) return null;
+  const same =
+    after.brain === before.brain &&
+    after.brainAccountId === before.brainAccountId &&
+    after.audienceMode === before.audienceMode;
+  return same ? null : setupBefore(before, null);
 }
 
 /** What the setup does to one agent, from what is known before any change; `setAgentBrain` decides again. */
@@ -360,32 +553,45 @@ function planFor(
   c: {
     setup: Setup;
     admin: boolean;
+    /** The caller answers for it (`ownsAgent`). */
+    owns: boolean;
     userId: string;
     machine: Awaited<ReturnType<typeof getMachine>>;
     account: MachineAccountView | undefined;
-    ownById: Map<string, { label: string; provider: string | null }>;
+    /** The setup's account may think for the agent's owner (`accountServes`). */
+    serves: boolean;
+    ownById: Map<string, AccountNameRow>;
     computerName: Map<string, string>;
     sourcePlan: string | null;
     /** Whoever connected the setup's computer, when not the caller. */
     pairerName: string | null;
+    /** The agent has no computer, and the caller may give it the setup's. */
+    gives: boolean;
+    /** Only the key changes (`accountOnly`): the agents' models that it runs too. */
+    onKey: ReadonlySet<string>;
   },
 ): Plan {
-  const { setup, admin, userId } = c;
-  if (!admin && t.ownerUserId !== userId) return skip("not_allowed");
+  const { setup, admin } = c;
+  if (!admin && !c.owns) return skip("not_allowed");
   if (setup.brain === "model") {
+    const model = c.onKey.has(t.model) ? t.model : setup.model;
+    const contextTokens = setup.accountOnly ? t.contextTokens : (setup.contextTokens ?? null);
     const patch: Partial<AgentInput> = {
-      ...(t.model !== setup.model && setup.model ? { model: setup.model } : {}),
+      ...(t.model !== model && model ? { model } : {}),
       ...("key" in setup && (t.credentialId ?? null) !== (setup.key ?? null)
         ? { credentialId: setup.key ?? null }
         : {}),
     };
     const changes = Object.keys(patch).length > 0;
-    if (brainOf(t.brain) === "model" && !changes && t.contextTokens === setup.contextTokens) return { status: "same" };
+    const leaves = setup.noComputer === true && t.machineId !== null;
+    if (brainOf(t.brain) === "model" && !changes && !leaves && t.contextTokens === contextTokens)
+      return { status: "same" };
     if (changes && !admin) return skip("admins_only");
     return {
       status: "applied",
-      brain: { brain: "model", contextTokens: setup.contextTokens ?? null },
+      brain: { brain: "model", contextTokens },
       ...(changes ? { patch } : {}),
+      ...(leaves ? { computer: null } : {}),
     };
   }
   const kind = setup.brain;
@@ -394,7 +600,6 @@ function planFor(
     effort: setup.effort ?? null,
     ...(setup.speed ? { speed: setup.speed } : {}),
     contextTokens: setup.contextTokens ?? null,
-    fallback: setup.fallback ?? true,
   };
   const thinksSo = (account: string | null, onlyOwner?: boolean) =>
     brainOf(t.brain) === kind &&
@@ -403,9 +608,22 @@ function planFor(
     t.brainEffort === how.effort &&
     (how.speed === undefined || t.brainSpeed === how.speed) &&
     t.contextTokens === how.contextTokens &&
-    t.brainFallback === how.fallback &&
     (onlyOwner === undefined || !answersOthers(audienceOf(t), t.ownerUserId) === onlyOwner);
   const takes = takesAccount(t, c);
+  if (setup.accountOnly) {
+    if (takes !== true) return takes;
+    const account = setup.account ?? null;
+    const sameKind = brainOf(t.brain) === kind;
+    if (sameKind && t.brainAccountId === account && t.machineId === c.machine?.id) return { status: "same" };
+    // Another plan on the same program (Claude's, then a coding plan's) has models of its own: it starts on its default.
+    const from = t.brainAccountId ? (c.ownById.get(t.brainAccountId)?.provider ?? null) : null;
+    const otherPlan = sameKind && from !== c.sourcePlan && !isAutoModel(t.brainModel);
+    return {
+      status: "applied",
+      brain: { brain: kind, account, ...(otherPlan ? { model: null } : {}) },
+      ...(c.gives && c.machine ? { computer: { id: c.machine.id, name: c.machine.name } } : {}),
+    };
+  }
   if (takes === true) {
     if (thinksSo(setup.account ?? null, setup.onlyOwner)) return { status: "same" };
     return {
@@ -416,6 +634,7 @@ function planFor(
         ...how,
         ...(setup.onlyOwner !== undefined ? { onlyOwner: setup.onlyOwner } : {}),
       },
+      ...(c.gives && c.machine ? { computer: { id: c.machine.id, name: c.machine.name } } : {}),
     };
   }
   // Already on this brain here with an account of its own (another person's plan, its own one-agent sign-in): it keeps
@@ -432,7 +651,7 @@ function planFor(
       });
     }
     if (thinksSo(t.brainAccountId)) return { status: "same", ownAccount: true };
-    return { status: "applied", brain: how, keeps: { account: own?.label ?? null } };
+    return { status: "applied", brain: how, keeps: { account: own ? accountDisplayName(own, c.userId) : null } };
   }
   return takes;
 }
@@ -440,20 +659,22 @@ function planFor(
 /** Whether the setup's account (or its computer's own sign-in) can think for the agent, else why not. */
 function takesAccount(
   t: Agent,
-  c: Pick<Parameters<typeof planFor>[1], "setup" | "machine" | "account" | "computerName" | "pairerName">,
+  c: Pick<
+    Parameters<typeof planFor>[1],
+    "setup" | "machine" | "account" | "serves" | "computerName" | "pairerName" | "gives"
+  >,
 ): true | Plan {
   const { setup, machine } = c;
   if (!machine || !brainOptions(machine).some((o) => o.kind === setup.brain && o.available)) return skip("failed");
-  if (t.machineId !== machine.id) {
+  if (t.machineId !== machine.id && !c.gives) {
     const where = t.machineId ? c.computerName.get(t.machineId) : undefined;
     return skip("other_computer", where ? { computer: where } : undefined);
   }
   if (setup.account) {
     const a = c.account;
     if (!a || a.kind !== setup.brain) return skip("failed");
-    // A plan thinks only for its owner's agents (ADR 0059 §3).
-    if (!a.ownerId || a.ownerId !== t.ownerUserId)
-      return skip("account_owner", a.ownerName ? { owner: a.ownerName } : undefined);
+    // The same rule as one agent at a time (ADR 0059 §3): its owner's agents, and those of whom "Usar em agentes" names.
+    if (!c.serves) return skip("account_owner", a.ownerName ? { owner: a.ownerName } : undefined);
     const other = a.shared ? -1 : a.usedByIds.findIndex((id) => id !== t.id);
     if (other >= 0) return skip("account_single", { agent: a.usedBy[other] ?? "" });
     return true;
@@ -478,6 +699,11 @@ export interface NewAgentSetup {
   account?: {
     id: string;
     label: string;
+    /** Its owner gave it its name (`isNamedAccount`); else the apps show it by its email. */
+    named: boolean;
+    /** The caller's own's only. */
+    email: string | null;
+    plan: string | null;
     provider: string | null;
     /** The caller's own: a plan thinks only for its owner's agents. */
     mine: boolean;
@@ -487,12 +713,15 @@ export interface NewAgentSetup {
   /** The computer's own sign-in thinks for the caller's agents there (they connected it). */
   ownSignIn?: boolean;
   effort?: BrainEffortSetting | null;
-  fallback?: boolean;
   /** Its Autonomia; null: the default. Set at creation only by an admin or the new agent's owner (`createAgent`). */
   autonomy: CommandApproval | null;
 }
 
-/** `GET …/agent-setup` (whoever creates agents): what a new agent starts thinking with. */
+/**
+ * `GET …/agent-setup` (whoever creates agents): what a new agent starts thinking with. Where it thinks (brain, computer,
+ * account, key) follows the last setup; its model and effort start on "Automático" whatever that setup's were: a fixed
+ * model is a pin on the agent it was picked for, never a default for the next one.
+ */
 export async function getNewAgentSetup(
   deps: { db: Database },
   userId: string,
@@ -520,7 +749,7 @@ export async function getNewAgentSetup(
             ),
           )
       : [];
-    return { brain: "model", model: s.model, key: key?.id ?? null, contextTokens, autonomy };
+    return { brain: "model", model: AUTO_MODEL, key: key?.id ?? null, contextTokens, autonomy };
   }
   const machine = s.machineId ? await getMachine(deps.db, orgId, s.machineId) : null;
   if (!machine || !brainOptions(machine).some((o) => o.kind === s.brain && o.available)) return null;
@@ -530,7 +759,7 @@ export async function getNewAgentSetup(
   if (s.account && (!listed || listed.kind !== s.brain)) return null;
   return {
     brain: s.brain,
-    model: s.model,
+    model: AUTO_MODEL,
     key: null,
     contextTokens,
     computer: { machineId: machine.id, name: machine.name },
@@ -538,14 +767,16 @@ export async function getNewAgentSetup(
       ? {
           id: listed.id,
           label: listed.label,
+          named: listed.named,
+          email: listed.email,
+          plan: listed.plan,
           provider: listed.provider,
           mine: listed.mine,
           free: listed.shared || listed.usedByIds.length === 0,
         }
       : null,
     ownSignIn: machine.pairedByUserId === userId,
-    effort: isBrainEffortSetting(s.effort) ? s.effort : null,
-    fallback: s.fallback ?? true,
+    effort: AUTO_MODEL,
     autonomy,
   };
 }

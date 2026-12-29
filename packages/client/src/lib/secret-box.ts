@@ -12,7 +12,7 @@ export const MAX_SECRET_BYTES = 16 * 1024;
 const EC = { name: "ECDH", namedCurve: "P-256" } as const;
 const INFO = new TextEncoder().encode("agentes.chat secret v1");
 
-const b64 = (bytes: ArrayBuffer | Uint8Array) => {
+export const bytesToBase64 = (bytes: ArrayBuffer | Uint8Array) => {
   const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   let s = "";
   for (const byte of u) s += String.fromCharCode(byte);
@@ -33,8 +33,15 @@ export function secretAad(input: { requestId: string; orgId: string; name: strin
  */
 export const accountCodeAad = (loginId: string, orgId: string) => `${loginId}|${orgId}|account`;
 
+/**
+ * `crypto.subtle` only exists on https or localhost: a page at a plain-http address has none, and reading it there
+ * throws a `TypeError` that `sendWaits` would take for a dropped connection.
+ */
+export const INSECURE_CONTEXT = "insecure_context";
+
 export async function sealSecret(recipientPublicKey: string, plaintext: string, aad: string): Promise<SecretBox> {
-  const subtle = globalThis.crypto.subtle;
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) throw Object.assign(new Error(INSECURE_CONTEXT), { code: INSECURE_CONTEXT });
   const data = new TextEncoder().encode(plaintext);
   if (data.byteLength === 0) throw new Error("empty");
   if (data.byteLength > MAX_SECRET_BYTES) throw new Error("too_large");
@@ -52,5 +59,5 @@ export async function sealSecret(recipientPublicKey: string, plaintext: string, 
   );
   const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
   const ct = await subtle.encrypt({ name: "AES-GCM", iv, additionalData: new TextEncoder().encode(aad) }, key, data);
-  return { v: 1, epk: b64(epk), iv: b64(iv), ct: b64(ct) };
+  return { v: 1, epk: bytesToBase64(epk), iv: bytesToBase64(iv), ct: bytesToBase64(ct) };
 }

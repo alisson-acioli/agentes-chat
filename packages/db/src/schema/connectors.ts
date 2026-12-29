@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import {
   bigint,
   boolean,
+  check,
   date,
   foreignKey,
   index,
@@ -18,17 +19,17 @@ import {
 import { agents } from "./agents";
 import { users } from "./auth";
 import { channels } from "./chat";
+import { machines } from "./machines";
 import { organizations } from "./tenancy";
 
 /**
- * An organization's connection to an MCP server (layer 1 of ADR 0016: the org
- * connects once; agents get subsets of its scopes in `agent_scopes`).
- * `connector` is a key of the catalog in `@agenteschat/engine`
- * (`CONNECTOR_CATALOG`), which maps each tool to one of our scopes.
- * Credentials (OAuth tokens or an API key, as JSON) are envelope-encrypted
- * like provider credentials and bound to (org_id, id). One active connection
- * per catalog connector per organization; an MCP server by address may have
- * several, one per account (ADR 0099). A service through Composio (ADR 0107)
+ * A connection to a service or to an app paired through a computer (ADR 0323).
+ * Service connections have tool grants. A pairing inherits the computer's access rules.
+ * `connector` is a catalog key, a `custom:` server ID or a `machine:` app ID.
+ * Server-side credentials are envelope-encrypted and bound to (org_id, id).
+ * Catalog services allow one active connection per owner in the organization.
+ * An MCP server by address may have several, one per account (ADR 0099).
+ * A service through Composio (ADR 0107)
  * is a server by address too, at its toolkit's address, with Composio's
  * connected account and no secret: Composio holds the tokens.
  */
@@ -41,10 +42,13 @@ export const connectorConnections = pgTable(
       .references(() => organizations.id, { onDelete: "cascade" }),
     connector: text().notNull(),
     label: text().notNull(),
+    /** Set only for machine-backed connections. Their address and credentials stay on the runner. */
+    machineId: uuid(),
+    /** Empty for machine pairings. Only service connections have an endpoint on the server. */
     serverUrl: text().notNull(),
     /**
      * `oauth`, `api_key` or `none`; `github_app`: GitHub through the workspace's installations of the GitHub App
-     * alone (ADR 0156), with no secret and the installations' accounts as `account_label`.
+     * alone (ADR 0156), with no secret and the installations' accounts as `account_label`. `machine` uses the runner.
      */
     authType: text().notNull(),
     secretCiphertext: text(),
@@ -59,6 +63,7 @@ export const connectorConnections = pgTable(
     /**
      * What this connection's tool names start with (`stripe` → `stripe_list_customers`), set once: renaming
      * never changes a tool's name, so per-tool grants and denials keep applying. A catalog connector's is its id.
+     * Machine pairings reserve an opaque prefix and expose no tools through this field.
      * A row the previous version inserts while this one deploys (or after a rollback) gets one from a trigger
      * (migration 0157), named as that version named its tools.
      */
@@ -76,6 +81,11 @@ export const connectorConnections = pgTable(
     refreshingUntil: timestamp({ withTimezone: true }),
     /** Custom servers: the server's own icon, kept by us (`/api/app/connector-icons/…`); null = a monogram. */
     icon: text(),
+    /**
+     * A one-click server connected at an address of one's own (`McpPreset.address`): that preset's id, so its tool
+     * classes and sign-in follow it there (`presetOf`). Null: found by its address (`presetForServer`), if at all.
+     */
+    preset: text(),
     /** A service through Composio: its connected account (`ca_…`). */
     composioAccountId: text(),
     /**
@@ -88,17 +98,56 @@ export const connectorConnections = pgTable(
      * now: Reconectar adds the rest. Null: a key, a server's own sign-in or Composio.
      */
     oauthScopes: text(),
+    /**
+     * A server by address: what it said in `initialize` on how to use it (MCP's `instructions`) at its last listing,
+     * trimmed and kept up to a bound; null when it said nothing (ADR 0016 addendum of 2026-11-22).
+     */
+    instructions: text(),
+    /** A server by address: agents granted its tools get `instructions` (who may change the connection turns it off). */
+    useInstructions: boolean().notNull().default(true),
+    /**
+     * A coding app's connection (ADR 0320, addendum of 2026-12-26): how much the app does on its own in a session an
+     * agent starts through it, `ask`, `edits` (file edits accepted), `auto` (the default: the AI approves
+     * routine actions) or `full` (everything). Validated in code (`CODING_MODES`), read at each launch and narrowed to `ask` for an agent whose approvals level is
+     * `always`.
+     */
+    codingMode: text().$type<"ask" | "edits" | "auto" | "full">().notNull().default("auto"),
     /** `active`, or `needs_reconnect` (a Composio account that stopped working: no tools until Reconectar). */
     status: text().notNull().default("active"),
     /** Why it needs reconnecting. */
     lastError: text(),
     createdByUserId: text().references(() => users.id, { onDelete: "set null" }),
+    /**
+     * A custom server or a service through Composio: who last signed in to it, so whose account it now is
+     * (`created_by_user_id` stays who added it). Null on a row from before this column: `signedInBySql` asks the log.
+     */
+    signedInByUserId: text().references(() => users.id, { onDelete: "set null" }),
+    /**
+     * A personal connection's person (the Vault's split, ADR 0144; ADR 0099 addendum): only they see its details and
+     * give it to agents, and its tools serve only runs they are behind. Null: the team's. It leaves with them.
+     */
+    ownerUserId: text().references(() => users.id, { onDelete: "cascade" }),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
     revokedAt: timestamp({ withTimezone: true }),
   },
   (t) => [
-    uniqueIndex("connector_connections_one_active").on(t.orgId, t.connector).where(sql`${t.revokedAt} is null`),
+    // Keep service reconnection scoped to the owner. Pairing a second computer never replaces the first.
+    uniqueIndex("connector_connections_active_service")
+      .on(t.orgId, t.connector, sql`coalesce(${t.ownerUserId}, '')`)
+      .where(sql`${t.revokedAt} is null and ${t.machineId} is null`),
+    uniqueIndex("connector_connections_active_machine")
+      .on(t.orgId, t.connector, t.machineId)
+      .where(sql`${t.revokedAt} is null and ${t.machineId} is not null`),
+    foreignKey({ columns: [t.orgId, t.machineId], foreignColumns: [machines.orgId, machines.id] }).onDelete("cascade"),
+    check(
+      "connector_connections_transport",
+      sql`(${t.machineId} is null and ${t.authType} <> 'machine' and ${t.connector} not like 'machine:%')
+          or (${t.machineId} is not null and ${t.authType} = 'machine' and ${t.ownerUserId} is not null
+            and ${t.connector} like 'machine:%' and ${t.serverUrl} = ''
+            and ${t.secretCiphertext} is null and ${t.wrappedDataKey} is null and ${t.kekId} is null
+            and ${t.oauthClientId} is null and ${t.composioAccountId} is null)`,
+    ),
     uniqueIndex("connector_connections_tool_prefix").on(t.orgId, t.toolPrefix).where(sql`${t.revokedAt} is null`),
     index().on(t.orgId),
     index().on(t.composioAccountId),
@@ -136,8 +185,26 @@ export const oauthStates = pgTable(
     label: text(),
     /** "Reconectar": the connection whose sign-in this authorization replaces (null: a new account). */
     connectionId: uuid(),
+    /** A one-click server at an address of one's own: the preset the connection it makes keeps (`preset` there). */
+    preset: text(),
     /** A Composio sign-in: the connected account its Connect Link made, the only one the return may complete. */
     composioAccountId: text(),
+    /** The connection it makes is its person's own (`user_id`), not the team's. */
+    personal: boolean().notNull().default(false),
+    /** The agents a new connection is for, carried across sign-in; null: every agent. */
+    initialAgentIds: uuid().array(),
+    /**
+     * Where the provider sends the person back, when not `PUBLIC_URL`'s callback: the server's own loopback callback
+     * for an MCP sign-in started at its loopback origin (RFC 8252, ADR 0265 §5). The code is traded with the same one.
+     */
+    redirectUri: text(),
+    /**
+     * An MCP sign-in's authorization server (RFC 9207): a return whose `iss` names another is refused before the code
+     * goes anywhere, whatever that server's metadata says (in a mix-up, the attacker's server doesn't say).
+     */
+    issuer: text(),
+    /** Its metadata says it always sends `iss` (RFC 9207 §3): a return without one is refused too. */
+    issuerRequired: boolean().notNull().default(false),
     expiresAt: timestamp({ withTimezone: true }).notNull(),
     usedAt: timestamp({ withTimezone: true }),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
@@ -147,8 +214,11 @@ export const oauthStates = pgTable(
 
 /**
  * OAuth clients agentes.chat registered with an MCP server's authorization
- * server (Dynamic Client Registration, RFC 7591), one per org and issuer.
- * A client secret, when the server issues one, is sealed like other secrets.
+ * server (Dynamic Client Registration, RFC 7591), one per org and issuer, or
+ * one an admin pasted (`provided_by_person`) for a server that takes only
+ * clients it approved. A client secret is sealed like other secrets. Beside
+ * that one, retired clients (`retired_at`) serve only the accounts that
+ * still renew with them.
  */
 export const oauthClients = pgTable(
   "oauth_clients",
@@ -171,15 +241,33 @@ export const oauthClients = pgTable(
      * registered before we chose, as `none`, and a secret it gave anyway goes in the form.
      */
     tokenAuthMethod: text(),
+    /**
+     * An admin's own client (their app at the provider): never replaced by a registration of ours, kept with no
+     * connection using it, and its `scope`, when set, is the one every authorization asks for.
+     */
+    providedByPerson: boolean().notNull().default(false),
+    /**
+     * The return addresses it was registered with. Null: `PUBLIC_URL`'s callback alone (registered before the
+     * loopback one existed, or an admin's own client), as `PUBLIC_URL` was then. A native server registers its
+     * loopback callback too (ADR 0265 §5), so a sign-in started there comes back there.
+     */
+    redirectUris: text().array(),
+    /**
+     * When a client registered for this server's address now took its place: this one lists none of it (its
+     * `PUBLIC_URL` changed while accounts signed in with it). It stays for the accounts that renew with it (their
+     * refresh tokens are its own) and never starts a sign-in again (ADR 0297 addendum of 2026-12-16).
+     */
+    retiredAt: timestamp({ withTimezone: true }),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [uniqueIndex("oauth_clients_org_issuer").on(t.orgId, t.issuer)],
+  (t) => [uniqueIndex("oauth_clients_org_issuer").on(t.orgId, t.issuer).where(sql`${t.retiredAt} is null`)],
 );
 
 /**
- * Tools of a custom MCP server and how an admin classified each one:
- * `read`, `write`, or `approval` (write that always asks a person). Null =
- * not classified yet: never shown to agents.
+ * Tools of a custom MCP server and the level agents get each at: `read`,
+ * `write`, `approval` (write that always asks a person) or `off`. A tool comes
+ * in with one (ADR 0016 addendum of 2026-12-09); null only on a row stored
+ * before that and not listed since: never shown to agents.
  */
 export const customTools = pgTable(
   "custom_tools",
@@ -194,7 +282,7 @@ export const customTools = pgTable(
     readOnlyHint: boolean(),
     /** The server's `destructiveHint` annotation, when it sends one. */
     destructiveHint: boolean(),
-    /** What we suggest before an admin decides: `read`, `write` or `approval`. */
+    /** What the classifier says: `read`, `write` or `approval`. */
     suggestedAccess: text(),
     access: text(),
     /** Shown to people (approval cards, permissions), in pt-BR. */
@@ -213,17 +301,17 @@ export const customTools = pgTable(
     suggestionReason: text(),
     /** Deletes, sends, pays, publishes…: may only ask for approval or be off. */
     sensitive: boolean().notNull().default(false),
-    /** A person confirmed the level of an ambiguous tool (until then it waits in "needs your decision"). */
+    /** A person set the level of an ambiguous tool (until then the apps mark it new). */
     confirmedAt: timestamp({ withTimezone: true }),
+    /** What the server says of its own sessions on the tool that lists them, to name one with `#` (ADR 0320). */
+    sessions: jsonb().$type<unknown>(),
   },
   (t) => [unique().on(t.connectionId, t.name), index().on(t.orgId)],
 );
 
 /**
  * An MCP tool's description and input schema as last listed (ADR 0117): a listing that differs is a change, which
- * applies itself, moves the pin and goes to the audit log. `pending_*` and `changed_at` are no longer written: a
- * row that still has them is settled by its connection's next listing. Composio's tools and the ones we serve are
- * never pinned.
+ * applies itself, moves the pin and goes to the audit log. Composio's tools and the ones we serve are never pinned.
  */
 export const connectorToolPins = pgTable(
   "connector_tool_pins",
@@ -239,10 +327,6 @@ export const connectorToolPins = pgTable(
     description: text().notNull().default(""),
     inputSchema: jsonb().$type<Record<string, unknown>>().notNull(),
     pinnedAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
-    pendingFingerprint: text(),
-    pendingDescription: text(),
-    pendingSchema: jsonb().$type<Record<string, unknown>>(),
-    changedAt: timestamp({ withTimezone: true }),
   },
   (t) => [unique().on(t.orgId, t.connectionId, t.toolName), index().on(t.connectionId)],
 );
@@ -331,6 +415,30 @@ export const githubItems = pgTable(
   ],
 );
 
+/**
+ * Where the GitHub poller left off on one repository's stream (ADR 0156 addendum of 2026-12-02), on a server GitHub's
+ * webhook doesn't reach. `since` is GitHub's own time of the last item read, asked again inclusively, so an unchanged
+ * answer comes back as a 304 to `etag`, which GitHub doesn't count against the rate limit. Streams: `issue_comments`,
+ * `review_comments`, `issues`, `reviews:<number>`.
+ */
+export const githubPollCursors = pgTable(
+  "github_poll_cursors",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    orgId: uuid()
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    /** `owner/name`, lowercased. */
+    repo: text().notNull(),
+    stream: text().notNull(),
+    since: timestamp({ withTimezone: true }).notNull(),
+    /** The ETag of the answer to `since` as it is now; `not_pull` for a `reviews:` stream whose number is an issue. */
+    etag: text(),
+    updatedAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [unique().on(t.orgId, t.repo, t.stream)],
+);
+
 /** How a connector's tools reach it: our own code, an MCP server, or this server's Composio project. */
 export type ConnectorVia = "native" | "mcp" | "composio";
 
@@ -365,6 +473,8 @@ export const connectorUsageDays = pgTable(
     approvalsAsked: integer().notNull().default(0),
     /** Approved actions that ran. */
     approvalsGiven: integer().notNull().default(0),
+    /** What the vendor bills this server for the calls, as estimated from its price list (X), in nano-US$. */
+    costNanoUsd: bigint({ mode: "number" }).notNull().default(0),
   },
   (t) => [primaryKey({ columns: [t.day, t.connector, t.via, t.orgId, t.agentId, t.tool] }), index().on(t.orgId)],
 );
@@ -392,4 +502,68 @@ export const composioUsageDays = pgTable(
     connections: integer().notNull().default(0),
   },
   (t) => [primaryKey({ columns: [t.day, t.toolkit, t.orgId, t.action] }), index().on(t.orgId)],
+);
+
+/**
+ * What a Telegram bot connection heard (ADR 0170 §5): Telegram keeps a bot's updates for a day and has no history
+ * method, so its chats and their recent messages are only these rows (30 days). One row per update (`update_id`, by
+ * webhook or `getUpdates`), plus the bot's own sends (no `update_id`), so a chat reads as a conversation.
+ */
+export const telegramUpdates = pgTable(
+  "telegram_updates",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    orgId: uuid()
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    connectionId: uuid()
+      .notNull()
+      .references(() => connectorConnections.id, { onDelete: "cascade" }),
+    updateId: bigint({ mode: "number" }),
+    chatId: text().notNull(),
+    chatType: text().notNull(),
+    chatTitle: text(),
+    senderName: text(),
+    senderId: text(),
+    messageId: bigint({ mode: "number" }),
+    text: text(),
+    /** `message`, `edited`, `sent` (the bot's own) or `member` (the bot added, removed or made admin: `status`). */
+    kind: text().notNull(),
+    status: text(),
+    /**
+     * The file a message carried (a photo, document, video, audio or voice message): Telegram's `file_id`, which only
+     * this bot's token downloads (`getFile`), with its name, type and size, so `download_file` can fetch it later.
+     */
+    fileId: text(),
+    fileName: text(),
+    fileType: text(),
+    fileSize: bigint({ mode: "number" }),
+    receivedAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    unique().on(t.connectionId, t.updateId),
+    index().on(t.connectionId, t.chatId, t.receivedAt),
+    index().on(t.receivedAt),
+  ],
+);
+
+/**
+ * A connector tool's name in a person's language, as the conversation's work lines show it (`list_available_accounts`
+ * → "Listar contas disponíveis"): written once per workspace and language by its cheap model when a person first sees
+ * the tool at work in a language other than English (`tool-label-words.ts` in the engine); until then, and for good
+ * when no model answers, the line shows the name's own English words. `key` is the name as the app's catalog keys it
+ * (`toolKey`). Tools with words in the app's own catalog are never asked for.
+ */
+export const toolLabelWords = pgTable(
+  "tool_label_words",
+  {
+    orgId: uuid()
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    locale: text().notNull(),
+    key: text().notNull(),
+    words: text().notNull(),
+    createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.orgId, t.locale, t.key] })],
 );

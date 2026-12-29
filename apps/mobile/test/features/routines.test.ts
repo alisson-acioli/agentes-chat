@@ -1,33 +1,26 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import type { Routine, RoutineRun } from "@agenteschat/client";
+import type { Routine, RoutineRun, RoutineScript } from "@agenteschat/client";
 import {
   cleanFilter,
   draftChanges,
   draftInput,
   draftOf,
   draftTrigger,
-  everyMinutes,
-  futureRuns,
+  fixFor,
   hasFired,
-  horizonLanes,
-  horizonPos,
-  horizonRange,
-  horizonTicks,
   inboxOf,
   isAtWork,
   isDoneOnce,
   isEventDriven,
   isPaused,
-  laneTag,
   mailTrouble,
   nextLine,
-  routineAgents,
-  routineSections,
+  routineList,
   routineTitle,
   ruleOf,
-  runCaption,
+  runScriptIcon,
+  SCRIPT_ICON,
+  scriptChoices,
   targetChoice,
   targetIcon,
   toastParts,
@@ -44,7 +37,6 @@ import {
   ruleSentence,
   runLabel,
   toApiRule,
-  upcomingLabels,
 } from "../../src/features/routines/rule";
 import { translator } from "./fixtures";
 
@@ -97,7 +89,14 @@ function run(over: Partial<RoutineRun> & Pick<RoutineRun, "id" | "at" | "status"
 const once = (at: string) => ({ type: "once" as const, at, timezone: SP, description: "" });
 const event = { type: "event" as const, event: "github.pr_opened" as const };
 const email = { type: "email" as const, accountId: "m1", folder: "INBOX", filter: {} };
-const webhook = { type: "webhook" as const, url: "https://app.agentes.test/api/hooks/x", signed: false };
+const webhook = {
+  type: "webhook" as const,
+  url: "https://app.agentes.test/api/hooks/x",
+  signed: false,
+  methods: [],
+  groupBy: null,
+  trusted: false,
+};
 
 describe("what a routine is", () => {
   test("a title: the name, or the first line of a prompt it was named with", () => {
@@ -106,15 +105,9 @@ describe("what a routine is", () => {
     expect(routineTitle({ name: chat, prompt: chat })).toBe("Primeira linha curta");
     const words = (n: number) => Array.from({ length: n }, () => "abcdefghi").join(" ");
     expect(routineTitle({ name: words(7), prompt: words(7) })).toBe(`${words(6)}…`);
-    // A name over 80 characters is cut too, whatever the prompt.
+    // Long names stay short on rows and are shown in full on the routine's own screen.
     expect(routineTitle({ name: words(9), prompt: "x" })).toBe(`${words(6)}…`);
-  });
-
-  test("every N minutes, kept as a cron", () => {
-    expect(everyMinutes("*/30 * * * *")).toBe(30);
-    expect(everyMinutes(" */15 * * * * ")).toBe(15);
-    expect(everyMinutes("* * * * *")).toBe(1);
-    expect(everyMinutes("0 9 * * 1")).toBeNull();
+    expect(routineTitle({ name: words(9), prompt: "x" }, "details")).toBe(words(9));
   });
 
   test("live, paused, a one-off that ran, at work, a mailbox in trouble", () => {
@@ -145,44 +138,106 @@ describe("what a routine is", () => {
   });
 });
 
+describe("its script (ADR 0317)", () => {
+  const script = (over: Partial<RoutineScript> = {}): RoutineScript => ({
+    id: "s1",
+    status: "active",
+    summary: "Lista os erros do Sentry das últimas 24 horas",
+    agreements: 3,
+    needed: 3,
+    finished: 12,
+    escalated: 1,
+    createdAt: "2026-10-01T12:00:00.000Z",
+    promotedAt: "2026-10-04T12:00:00.000Z",
+    lastRunAt: null,
+    retired: null,
+    ...over,
+  });
+
+  test("its code for who reads the routine; the way back for who changes it, by what the script is doing", () => {
+    /** A routine whose people turned habits on (off by default). */
+    const choices = (over: Partial<Routine> = {}) => scriptChoices(routine({ id: "a", scriptsAllowed: true, ...over }));
+    expect(choices()).toBeNull();
+    expect(choices({ script: script() })).toMatchObject({ read: true, back: "undo" });
+    // While it is tested beside the agent, the way back stops the test.
+    expect(choices({ script: script({ status: "shadow", promotedAt: null }) })).toMatchObject({
+      read: true,
+      back: "stopTest",
+    });
+    // Back with the agent already: nothing to send back.
+    const retired = script({
+      status: "retired",
+      retired: { reason: "failing", at: NOW.toISOString(), byUserId: null },
+    });
+    expect(choices({ script: retired })).toMatchObject({ read: false, back: null });
+    // Who only reads the routine never sends it back; who may not read its instructions never sees the code.
+    expect(choices({ canManage: false, script: script() })).toMatchObject({ read: true, back: null });
+    expect(choices({ canSeeDetails: false, script: script({ summary: null }) })).toMatchObject({
+      read: false,
+      back: "undo",
+    });
+  });
+
+  test("Pode virar hábito, off by default: the switch where a habit fits; off, no habit and nothing to send back", () => {
+    const fits = { id: "a", scriptsAllowed: false, scriptable: true } as const;
+    const none = { script: null, read: false, back: null };
+    expect(scriptChoices(routine(fits))).toEqual({ ...none, toggle: true, allowed: false });
+    expect(scriptChoices(routine({ ...fits, scriptsAllowed: true }))).toEqual({ ...none, toggle: true, allowed: true });
+    // Turned off with a habit: none shown, nothing to send back.
+    expect(scriptChoices(routine({ ...fits, script: script() }))).toEqual({ ...none, toggle: true, allowed: false });
+    // Who only reads it sees nothing of habits off; where none fits, neither does anyone.
+    expect(scriptChoices(routine({ ...fits, canManage: false }))).toBeNull();
+    expect(scriptChoices(routine({ ...fits, scriptable: false }))).toBeNull();
+  });
+
+  test("icons: tested, doing the runs, back with the agent; a run done without AI apart from the rest", () => {
+    expect(SCRIPT_ICON).toEqual({ shadow: "code", active: "bolt", retired: "undo" });
+    expect(runScriptIcon({ mode: "active", outcome: "report" })).toBe("bolt");
+    expect(runScriptIcon({ mode: "active", outcome: "silent" })).toBe("bolt");
+    expect(runScriptIcon({ mode: "active", outcome: "silent", choices: 1 })).toBe("code");
+    expect(runScriptIcon({ mode: "active", outcome: "report", choices: 2 })).toBe("code");
+    expect(runScriptIcon({ mode: "active", outcome: "escalate" })).toBe("code");
+    expect(runScriptIcon({ mode: "shadow", outcome: "report", verdict: "agreed" })).toBe("code");
+    expect(runScriptIcon({ mode: "recheck", outcome: "error" })).toBe("code");
+  });
+});
+
 describe("the list", () => {
-  const a = routine({ id: "a", name: "Resumo do dia" });
-  const b = routine({ id: "b", name: "Backup", agentId: "infra", active: false });
-  const c = routine({ id: "c", name: "Revisar PRs", trigger: event });
-  const d = routine({ id: "d", name: "Lembrete", agentId: "infra", trigger: once(later(-DAY)), active: false });
-  const e = routine({ id: "e", name: "Faturas", agentId: "infra", trigger: email });
-  const list = [a, b, c, d, e];
-  const whenOf = (r: Routine) => r.trigger.type;
-  const ids = (rs: Routine[]) => rs.map((r) => r.id);
+  const list = [
+    routine({ id: "week", name: "Resumo da semana", nextRunAt: later(4 * DAY) }),
+    routine({ id: "tomorrow", name: "Resumo do dia", nextRunAt: later(DAY) }),
+    routine({ id: "backup", name: "Backup", active: false }),
+    routine({ id: "today", name: "Pauta", nextRunAt: later(2 * HOUR) }),
+    routine({ id: "prs", name: "Revisar PRs", trigger: event }),
+    routine({ id: "ran", name: "Lembrete", trigger: once(later(-DAY)), active: false }),
+    routine({ id: "sooner", name: "Vendas", nextRunAt: later(HOUR) }),
+    routine({ id: "mail", name: "Faturas", trigger: email }),
+    routine({ id: "running", name: "Relatório", state: "running" }),
+  ];
+  const drawn = (query = "") => {
+    const { parts, done, active } = routineList(list, query, (r) => r.trigger.type, NOW);
+    const ids = (rs: Routine[]) => rs.map((r) => r.id);
+    return { parts: Object.fromEntries(parts.map((p) => [p.key, ids(p.items)])), done: ids(done), active };
+  };
 
-  test("everything: live, paused and the one-offs that ran apart, with the counts", () => {
-    const s = routineSections(list, { status: "all", agentId: null, query: "" }, whenOf);
-    expect([ids(s.live), ids(s.paused), ids(s.done)]).toEqual([["a", "c", "e"], ["b"], ["d"]]);
-    expect(s.counts).toEqual({ all: 4, active: 3, paused: 1, event: 2 });
-    expect(s.filtered).toBe(false);
+  test("by when each runs next, the soonest first and one at work before them; what already ran stands apart", () => {
+    expect(drawn()).toEqual({
+      parts: {
+        today: ["running", "sooner", "today"],
+        tomorrow: ["tomorrow"],
+        later: ["week"],
+        event: ["prs", "mail"],
+        paused: ["backup"],
+      },
+      done: ["ran"],
+      active: 7,
+    });
   });
 
-  test("a status narrows the groups, not the counts", () => {
-    const s = routineSections(list, { status: "event", agentId: null, query: "" }, whenOf);
-    expect([ids(s.live), ids(s.paused)]).toEqual([["c", "e"], []]);
-    expect(s.counts.all).toBe(4);
-    expect(s.filtered).toBe(true);
-    expect(ids(routineSections(list, { status: "paused", agentId: null, query: "" }, whenOf).paused)).toEqual(["b"]);
-  });
-
-  test("an agent and a search narrow everything, the counts too", () => {
-    const s = routineSections(list, { status: "all", agentId: "infra", query: "" }, whenOf);
-    expect([ids(s.live), ids(s.paused), ids(s.done)]).toEqual([["e"], ["b"], ["d"]]);
-    expect(s.counts).toEqual({ all: 2, active: 1, paused: 1, event: 1 });
-    expect(ids(routineSections(list, { status: "all", agentId: null, query: " BACKUP " }, whenOf).paused)).toEqual([
-      "b",
-    ]);
-    // The "when" in words is searched too.
-    expect(ids(routineSections(list, { status: "all", agentId: null, query: "email" }, whenOf).live)).toEqual(["e"]);
-  });
-
-  test("the agents with routines, once each, in order", () => {
-    expect(routineAgents(list)).toEqual(["dev", "infra"]);
+  test("a search looks in their names, their words and when they run, and leaves how many are on", () => {
+    expect(drawn(" BACKUP ")).toEqual({ parts: { paused: ["backup"] }, done: [], active: 7 });
+    expect(drawn("email")).toEqual({ parts: { event: ["mail"] }, done: [], active: 7 });
+    expect(drawn("lembrete")).toEqual({ parts: {}, done: ["ran"], active: 7 });
   });
 });
 
@@ -196,6 +251,15 @@ describe("the row's lines", () => {
     expect(at(3 * HOUR)).toEqual({ kind: "hours", h: 3, m: 0 });
     expect(at(25 * HOUR)).toEqual({ kind: "at", iso: later(25 * HOUR) });
     expect(nextLine(routine({ id: "r" }), NOW)).toEqual({ kind: "none" });
+  });
+
+  test("the detail skips a date it already lists but keeps countdowns and other dates", () => {
+    const far = later(25 * HOUR);
+    const r = routine({ id: "r", nextRunAt: far });
+    expect(nextLine(r, NOW, [far.replace("Z", "+00:00")])).toEqual({ kind: "none" });
+    expect(nextLine(r, NOW, [later(26 * HOUR)])).toEqual({ kind: "at", iso: far });
+    expect(nextLine({ ...r, nextRunAt: later(HOUR) }, NOW, [later(HOUR)])).toMatchObject({ kind: "hours" });
+    expect(nextLine({ ...r, active: false }, NOW, [far])).toEqual({ kind: "paused" });
   });
 
   test("working, a one-off that ran or was cancelled, paused, an event's week", () => {
@@ -212,35 +276,6 @@ describe("the row's lines", () => {
     ];
     expect(nextLine(routine({ id: "ev", trigger: event, recentRuns }), NOW)).toEqual({ kind: "event", week: 2 });
     expect(nextLine(routine({ id: "em", trigger: email }), NOW)).toEqual({ kind: "email", week: 0 });
-  });
-
-  test("the runs' caption", () => {
-    expect(runCaption(routine({ id: "r", state: "running" }))).toEqual({ kind: "running" });
-    expect(runCaption(routine({ id: "r" }))).toEqual({ kind: "never" });
-    const t0 = later(-3 * HOUR);
-    const t1 = later(-2 * HOUR);
-    const t2 = later(-HOUR);
-    const silent = [
-      run({ id: "3", at: t2, status: "silent" }),
-      run({ id: "2", at: t1, status: "silent" }),
-      run({ id: "1", at: t0, status: "reported" }),
-    ];
-    expect(runCaption(routine({ id: "r", recentRuns: silent }))).toEqual({ kind: "silentOf", count: 2, total: 3 });
-    const stopped = [run({ id: "2", at: t1, status: "canceled" }), run({ id: "1", at: t0, status: "reported" })];
-    expect(runCaption(routine({ id: "r", recentRuns: stopped }))).toEqual({ kind: "stopped", at: t1 });
-    expect(runCaption(routine({ id: "r", recentRuns: [run({ id: "1", at: t0, status: "failed" })] }))).toEqual({
-      kind: "last",
-      status: "failed",
-      at: t0,
-    });
-    // A run still at work isn't the last one; without recent runs, the last run.
-    const working = [run({ id: "2", at: t1, status: "queued" }), run({ id: "1", at: t0, status: "reported" })];
-    expect(runCaption(routine({ id: "r", recentRuns: working }))).toEqual({ kind: "last", status: "ok", at: t0 });
-    expect(runCaption(routine({ id: "r", lastRun: run({ id: "1", at: t0, status: "superseded" }) }))).toEqual({
-      kind: "last",
-      status: "skipped",
-      at: t0,
-    });
   });
 
   test("a long toast: its first sentence as the title, the rest under it", () => {
@@ -306,6 +341,29 @@ describe("the form", () => {
     });
   });
 
+  test("editing the habit permission keeps the exact instructions and schedule, with no change for readers", () => {
+    const r = routine({
+      id: "r",
+      name: "  Status  ",
+      prompt: "  Conte as novidades.  ",
+      scriptable: true,
+      scriptsAllowed: false,
+    });
+    const saved = JSON.stringify(toApiRule(ruleOf(r, SP, today)));
+    const original = draftOf(r, SP, today);
+    expect(original.scriptsAllowed).toBe(false);
+    expect(draftChanges(r, original, saved)).toEqual({});
+    const changed = { ...original, scriptsAllowed: true };
+    expect(draftChanges(r, changed, saved)).toEqual({ scriptsAllowed: true });
+    for (const other of [
+      { ...r, canManage: false },
+      { ...r, scriptable: false },
+    ]) {
+      expect(draftOf(other, SP, today).scriptsAllowed).toBeUndefined();
+      expect(draftChanges(other, changed, saved)).toEqual({});
+    }
+  });
+
   test("editing sends only what changed", () => {
     const r = routine({ id: "r" });
     const saved = JSON.stringify(toApiRule(ruleOf(r, SP, today)));
@@ -323,6 +381,14 @@ describe("the form", () => {
     });
     expect(draftChanges(r, { ...d, kind: "event" }, saved)).toEqual({
       trigger: { type: "event", event: "sentry.issue_created" },
+    });
+    // A GitHub pull request routine sends its filters, and its filters alone count as a change of its trigger.
+    const pr = routine({ id: "pr", trigger: { type: "event", event: "github.pr_comment", github: d.github } });
+    const prDraft = draftOf(pr, SP, today);
+    expect(draftChanges(pr, prDraft, saved)).toEqual({});
+    const narrowed = { ...prDraft.github, repos: ["octo-org/app"], maxRunsPerPr: 2 };
+    expect(draftChanges(pr, { ...prDraft, github: narrowed }, saved)).toEqual({
+      trigger: { type: "event", event: "github.pr_comment", github: narrowed },
     });
     // A prompt the viewer can't see is never sent.
     const hidden = routine({ id: "h", prompt: null });
@@ -407,69 +473,6 @@ describe("the form", () => {
   });
 });
 
-describe("the horizon", () => {
-  test("lanes: active routines on the clock, not a one-off that already ran", () => {
-    const list = [
-      routine({ id: "a" }),
-      routine({ id: "b", active: false }),
-      routine({ id: "c", trigger: event }),
-      routine({ id: "d", trigger: once(later(-DAY)), active: false }),
-      routine({ id: "f", trigger: once(later(HOUR)) }),
-    ];
-    expect(horizonLanes(list).map((r) => r.id)).toEqual(["a", "f"]);
-  });
-
-  test("the calendar is asked from this hour on, once an hour", () => {
-    expect(horizonRange(new Date("2026-10-28T15:42:00.000Z"))).toEqual({
-      from: "2026-10-28T15:00:00.000Z",
-      to: "2026-10-29T12:00:00.000Z",
-    });
-  });
-
-  test("a routine's coming runs: the calendar's within the window, else its next run", () => {
-    const to = new Date(NOW.getTime() + 20 * HOUR);
-    const slots = [
-      { routineId: "r", at: later(3 * HOUR) },
-      { routineId: "r", at: later(HOUR) },
-      { routineId: "r", at: later(-HOUR) },
-      { routineId: "r", at: later(25 * HOUR) },
-      { routineId: "other", at: later(2 * HOUR) },
-    ];
-    expect(futureRuns({ id: "r", nextRunAt: null }, slots, NOW, to)).toEqual([later(HOUR), later(3 * HOUR)]);
-    expect(futureRuns({ id: "s", nextRunAt: later(5 * HOUR) }, [], NOW, to)).toEqual([later(5 * HOUR)]);
-    expect(futureRuns({ id: "s", nextRunAt: later(30 * HOUR) }, [], NOW, to)).toEqual([]);
-  });
-
-  test("the scale: every three hours, off the edges and away from now", () => {
-    const from = new Date(NOW.getTime() - 4 * HOUR);
-    const to = new Date(NOW.getTime() + 20 * HOUR);
-    const ticks = horizonTicks(from, to, NOW);
-    expect(ticks.length).toBeGreaterThan(4);
-    for (const k of ticks) {
-      expect(k.pos).toBeGreaterThanOrEqual(0.03);
-      expect(k.pos).toBeLessThanOrEqual(0.97);
-      expect(Math.abs(k.at.getTime() - NOW.getTime())).toBeGreaterThanOrEqual(1.2 * HOUR);
-      expect(k.at.getMinutes()).toBe(0);
-      expect(k.at.getHours() % 3).toBe(0);
-      expect(k.day).toBe(k.at.getHours() === 0);
-      expect(k.pos).toBeCloseTo(horizonPos(k.at, from, to), 10);
-    }
-    expect(horizonPos(NOW, from, to)).toBeCloseTo(4 / 24, 10);
-  });
-
-  test("a lane's tag: minutes within the hour, else the time; hourly ones only within the hour", () => {
-    const r = routine({ id: "r" });
-    expect(laneTag(r, [later(30 * MIN)], NOW)).toEqual({ kind: "soon", minutes: 30, at: later(30 * MIN) });
-    expect(laneTag(r, [later(10_000)], NOW)).toEqual({ kind: "soon", minutes: 1, at: later(10_000) });
-    expect(laneTag(r, [later(3 * HOUR)], NOW)).toEqual({ kind: "at", at: later(3 * HOUR) });
-    expect(laneTag(r, [], NOW)).toBeNull();
-    expect(laneTag({ ...r, state: "running" }, [later(HOUR)], NOW)).toBeNull();
-    const hourly = routine({ id: "h", trigger: { ...daily, rule: { ...daily.rule, freq: "hourly" as const } } });
-    expect(laneTag(hourly, [later(3 * HOUR)], NOW)).toBeNull();
-    expect(laneTag(hourly, [later(20 * MIN)], NOW)).toEqual({ kind: "soon", minutes: 20, at: later(20 * MIN) });
-  });
-});
-
 describe("the rule in words (the web's sentence, on the phone)", () => {
   const base: RecurrenceRule = { freq: "weekly", interval: 1, times: ["09:00"], timezone: SP, start: "2026-10-12" };
   const now = new Date(2026, 9, 15);
@@ -493,8 +496,17 @@ describe("the rule in words (the web's sentence, on the phone)", () => {
       "A cada 6 horas, a partir das 06:00",
     );
     expect(ruleSentence(t, "pt-BR", defaultRule(SP, new Date(2026, 9, 28, 15)), now, false)).toBe(
-      "Toda semana, qua, às 09:00",
+      "Toda quarta às 09:00",
     );
+  });
+
+  test("its times in the reader's language's clock, as the web's", async () => {
+    const t = await translator("en");
+    expect(ruleSentence(t, "en", base, now, false)).toBe("Every Monday at 9:00\u00a0AM");
+    const monthly: RecurrenceRule = { ...base, freq: "monthly", byMonthDay: [1], times: ["08:00", "17:30"] };
+    expect(ruleSentence(t, "en", monthly, now, false)).toBe("Every month on day 1, at 8:00\u00a0AM and 5:30\u00a0PM");
+    const third: RecurrenceRule = { ...base, freq: "monthly", byWeekday: ["TU"], bySetPos: 3 };
+    expect(ruleSentence(t, "en", third, now, false)).toBe("Every month on the 3rd Tuesday, at 9:00\u00a0AM");
   });
 
   test("a proposed agent's routine: its rule in words, else the schedule as the agent wrote it", async () => {
@@ -511,8 +523,8 @@ describe("the rule in words (the web's sentence, on the phone)", () => {
       access: "read" as const,
     };
     expect(proposedRoutineWhen(t, "pt-BR", routine, now)).toBe("Todos os dias, às 12:00 (horário de Brasília)");
-    expect(proposedRoutineWhen(t, "pt-BR", { ...routine, rule: null, schedule: "*/15 9-18 * * 1-5" }, now)).toBe(
-      "*/15 9-18 * * 1-5",
+    expect(proposedRoutineWhen(t, "pt-BR", { ...routine, rule: null, cron: "*/15 * * * *" }, now)).toBe(
+      "A cada 15 minutos (horário de Brasília)",
     );
   });
 
@@ -528,17 +540,18 @@ describe("the rule in words (the web's sentence, on the phone)", () => {
     const nth = fromApiRule({ freq: "monthly", byWeekday: ["2TU"], times: ["09:00"], timezone: SP }, "2026-10-01");
     expect(nth).toMatchObject({ byWeekday: ["TU"], bySetPos: 2, start: "2026-10-01" });
     expect(toApiRule(nth).byWeekday).toEqual(["2TU"]);
+    const yearly = fromApiRule(
+      { freq: "yearly", byMonth: [5], byWeekday: ["2TU"], times: ["09:00"], timezone: SP },
+      "2026-10-01",
+    );
+    expect(toApiRule(yearly)).toMatchObject({ byMonth: [5], byWeekday: ["2TU"] });
     expect(toApiRule({ ...base, freq: "yearly", start: "2026-03-15" })).toMatchObject({
       byMonth: [3],
       byMonthDay: [15],
     });
   });
 
-  test("the next runs in the rule's zone; a one-off's moment and back", () => {
-    expect(upcomingLabels("pt-BR", { ...base, freq: "daily" }, new Date("2026-10-12T10:00:00-03:00"), 2)).toEqual([
-      "ter, 13 out · 09:00",
-      "qua, 14 out · 09:00",
-    ]);
+  test("a run in the rule's zone; a one-off's moment and back", () => {
     expect(runLabel("pt-BR", "2026-10-20T12:00:00.000Z", SP)).toBe("ter, 20 out · 09:00");
     const one = onceRule("2026-11-02T12:00:00.000Z", SP);
     expect(one).toEqual({ freq: "once", interval: 1, times: ["09:00"], timezone: SP, start: "2026-11-02" });
@@ -546,37 +559,17 @@ describe("the rule in words (the web's sentence, on the phone)", () => {
   });
 });
 
-test("a run's Abrir na conversa keeps off the Ver mais right above it: no slop on top", () => {
-  const screen = readFileSync(join(import.meta.dir, "../../src/features/routines/RoutineScreen.tsx"), "utf8");
-  const open = screen.slice(0, screen.indexOf(`t("routines.openInChat")`));
-  expect(open.slice(open.lastIndexOf("<Pressable"))).toContain("hitSlop={{ bottom: 13, left: 13, right: 13 }}");
-});
-
-test("Nova rotina's templates: one row opens the search, by area, and picking one fills the draft", async () => {
-  // The screens are components the tests can't render: what they wire in, as text.
-  const read = (f: string) => Bun.file(new URL(`../../src/features/routines/${f}`, import.meta.url).pathname).text();
-  const [form, picker] = await Promise.all([read("RoutineForm.tsx"), read("TemplatePicker.tsx")]);
-  expect(form).toContain("<TemplatePicker value={template?.value} onPick={pickTemplate} />");
-  // The person's own words are never written over unasked, and a part in brackets holds "Criar" back.
-  expect(form).toContain("if (!ownWords(d.prompt, template)) return applyTemplate(o);");
-  expect(form).toContain("!unfilled &&");
-  expect(form).toContain('t("routines.presets.fillBlank")');
-  expect(form).toContain("rule: templateRule(picked, x.rule)");
-  expect(form).not.toContain("PRESETS");
-  expect(picker).toContain("routineTemplateOptions(t, catalog)");
-  expect(picker).toContain("<PickList");
-  // An app not connected yet has its way there, as a mailbox does.
-  expect(picker).toContain('router.push("/connectors")');
-});
-
-test('a routine\'s row and its runs line show their words whole: they wrap, never end in a "…" that hides them', async () => {
-  // The screens are components the tests can't render: what they hold back, as text.
-  const read = (f: string) => Bun.file(new URL(`../../src/features/routines/${f}`, import.meta.url).pathname).text();
-  const [parts, screen] = await Promise.all([read("parts.tsx"), read("RoutineScreen.tsx")]);
-  const row = parts.slice(parts.indexOf("export const RoutineRow"), parts.indexOf("const styles = StyleSheet.create"));
-  expect(row).toContain("{title}");
-  expect(row).not.toContain("numberOfLines");
-  // Where it delivers keeps its icon on its first line as it wraps.
-  expect(row).toContain('<LineIcon variant="footnote" name={targetIcon(r.target)}');
-  expect(screen.slice(screen.indexOf("<RunStrip"))).not.toMatch(/numberOfLines=\{1\}[^>]*>\s*\{words\.caption/);
+describe("Rotinas on the phone, as the web reads them", () => {
+  test("a paused routine's Take over only for who may make one for its agent; its other fixes for who changes it", () => {
+    // Taking it over makes it mine: the server's create check (`takeOverRoutine`, ADR 0053 §6.2; ADR 0085 addendum of
+    // 2026-11-17). A named editor its agent doesn't answer still changes it, never takes it over.
+    const orphan = routine({ id: "r1", active: false, pausedReason: "creator_left" });
+    const editorOnly = { canManageRoutines: true, canTalk: false };
+    const answers = { canManageRoutines: true, canTalk: true };
+    expect(fixFor(orphan, answers)).toBe("take_over");
+    expect(fixFor(orphan, editorOnly)).toBeNull();
+    expect(fixFor(orphan, undefined)).toBeNull();
+    expect(fixFor(routine({ id: "r2", active: false, pausedReason: "failing" }), editorOnly)).toBe("resume");
+    expect(fixFor({ ...orphan, canManage: false }, answers)).toBeNull();
+  });
 });

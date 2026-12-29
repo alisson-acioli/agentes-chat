@@ -14,7 +14,7 @@ import {
   unique,
   uuid,
 } from "drizzle-orm/pg-core";
-import { agents } from "./agents";
+import { agentGroups, agents } from "./agents";
 import { users } from "./auth";
 import { organizationMembers, organizations, orgRoles } from "./tenancy";
 
@@ -22,33 +22,13 @@ export const channelVisibilityEnum = pgEnum("channel_visibility", ["public", "pr
 /**
  * `channel`: a named channel. `dm`: a direct conversation (person↔person or person↔agent), participants only.
  * `task`: a task's conversation (ADR 0145): read by whoever sees the task, never listed; only agents are members.
+ * `file`: a live file's conversation (ADR 0199): read by whoever reads the file, never listed; only agents are members.
  * `forum` is unused: the forum was removed (migration 0216), and Postgres drops an enum value only by recreating the
  * type, which would rewrite `channels` under a lock.
  */
-export const channelKindEnum = pgEnum("channel_kind", ["channel", "dm", "forum", "task"]);
+export const channelKindEnum = pgEnum("channel_kind", ["channel", "dm", "forum", "task", "file", "code"]);
 /** The kinds a channel has: no row is `forum` since migration 0216. */
 export type ChannelKind = Exclude<(typeof channelKindEnum.enumValues)[number], "forum">;
-
-/**
- * A named group of channels in the sidebar, the same for everyone in the organization. Deleting one leaves its
- * channels without a category.
- */
-export const channelCategories = pgTable(
-  "channel_categories",
-  {
-    id: uuid().primaryKey().defaultRandom(),
-    orgId: uuid()
-      .notNull()
-      .references(() => organizations.id, { onDelete: "cascade" }),
-    /** As people typed it ("Marketing"); unique per organization, ignoring case (checked by the engine). */
-    name: text().notNull(),
-    /** Order in the sidebar, from 0. */
-    position: integer().notNull().default(0),
-    createdByUserId: text().references(() => users.id, { onDelete: "set null" }),
-    createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
-  },
-  (t) => [unique().on(t.orgId, t.id), unique().on(t.orgId, t.name)],
-);
 
 /** A conversation space. `public`: any member of the organization may join; `private`: invite only. */
 export const channels = pgTable(
@@ -78,10 +58,24 @@ export const channels = pgTable(
      * job and the row stays as a tombstone, named `deleted-<id>`, for its runs, usage and audit. Never undone.
      */
     deletedAt: timestamp({ withTimezone: true }),
-    /** Its sidebar category (channels only); null: on top, with no category. */
-    categoryId: uuid().references(() => channelCategories.id, { onDelete: "set null" }),
-    /** Order inside its category (or among the channels with none), from 0. */
+    /** Its sector (ADR 0240; channels only); null: under Canais, with none. Deleting the sector clears it. */
+    groupId: uuid().references(() => agentGroups.id, { onDelete: "set null" }),
+    /** Order inside its sector (or among the channels with none), from 0. */
     position: integer().notNull().default(0),
+    /**
+     * Agents asked in the main timeline answer in the thread under the message that called them (ADR 0214). Off by
+     * default (ADR 0261 addendum of 2026-12-02); read for regular channels only, so the value on other kinds means
+     * nothing. Each run keeps the value it was created with (`agent_runs.reply_in_thread`).
+     */
+    replyInThreads: boolean().notNull().default(false),
+    /**
+     * The agent responsible for the channel (ADR 0095, addendum of 2026-11-23): one of its member agents, or none.
+     * What a person says to the room goes to it, and it is given the turn when work it didn't hand off ends here.
+     * Regular channels only; cleared when the agent leaves the channel.
+     */
+    leadAgentId: uuid().references(() => agents.id, { onDelete: "set null" }),
+    /** A voice channel (ADR 0298): a regular channel whose page is a call people and agents drop into. */
+    voice: boolean().notNull().default(false),
   },
   (t) => [unique().on(t.orgId, t.name), unique().on(t.orgId, t.id), unique().on(t.orgId, t.dmKey)],
 );
@@ -96,6 +90,11 @@ export const channelReads = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     lastReadAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+    /**
+     * The furthest this person had read when they marked it unread (`lastReadAt` moves back then): the other people's
+     * "Visto" never goes back. Null until then.
+     */
+    seenAt: timestamp({ withTimezone: true }),
     /** Muted by this person: never looks unread to them; mentions of them still count. */
     muted: boolean().notNull().default(false),
   },
@@ -188,7 +187,18 @@ export const channelPermissionOverrides = pgTable(
   ],
 );
 
-export const authorTypeEnum = pgEnum("author_type", ["person", "agent"]);
+/** `app`: an integration app (ADR 0251), never a person; which one is in the server-set `meta.app`. */
+export const authorTypeEnum = pgEnum("author_type", ["person", "agent", "app"]);
+
+/**
+ * How a message reached the server (ADR 0250). `app` (typed in our own web, desktop or phone app through a signed-in
+ * session) is a person's own words; `mcp` (an AI app or a script with a personal token) and `surface` (an outside chat
+ * bridged in, ADR 0187) are only with the server-set `meta.ownWords` (a `manage` connection, a linked sender's own
+ * message), else they may carry anyone's text under the person's name. `system`: written by the server
+ * (a routine's brief, a notice, a root). `integration`: posted by an integration app as itself (ADR 0251). `unknown`:
+ * written before origins were recorded, never trusted as anyone's.
+ */
+export type MessageOrigin = "app" | "mcp" | "surface" | "agent" | "system" | "integration" | "unknown";
 
 /**
  * Chat messages. Partitioned by month on `created_at` (see migration 0000 and
@@ -196,7 +206,8 @@ export const authorTypeEnum = pgEnum("author_type", ["person", "agent"]);
  * `created_at` and no table can hold a foreign key to a message: references
  * such as `thread_id` and `agent_runs.trigger_message_id` are plain uuids.
  *
- * Author is polymorphic: a person (`author_user_id`) or an agent (`author_agent_id`).
+ * Author is polymorphic: a person (`author_user_id`), an agent (`author_agent_id`) or an integration app (neither;
+ * `meta.app` names it).
  */
 export const messages = pgTable(
   "messages",
@@ -233,6 +244,8 @@ export const messages = pgTable(
     agentRunId: uuid(),
     /** Structured attachments, e.g. `{ "approvalId": "…" }` for an approval card. */
     meta: jsonb().$type<Record<string, unknown>>().notNull().default({}),
+    /** How it reached the server (`MessageOrigin`); set by the server, never by a client. */
+    origin: text().$type<MessageOrigin>().notNull().default("unknown"),
     editedAt: timestamp({ withTimezone: true }),
     deletedAt: timestamp({ withTimezone: true }),
   },
@@ -245,10 +258,17 @@ export const messages = pgTable(
     index().on(t.channelId, t.threadId, t.createdAt).where(sql`${t.threadId} is not null`),
     // Deleting a person or an agent sets their messages' author to null: without these it scans every partition.
     index().on(t.authorUserId).where(sql`${t.authorUserId} is not null`),
+    // Whether a person wrote in a thread, asked for each unread reply. Without it Postgres reads the whole thread, or
+    // every message that person ever wrote.
+    index("messages_thread_writer_idx")
+      .on(t.threadId, t.authorUserId)
+      .where(sql`${t.threadId} is not null and ${t.authorUserId} is not null`),
     index().on(t.authorAgentId).where(sql`${t.authorAgentId} is not null`),
+    // A run's messages (learning from its turn, the tools that look back at what it posted): no channel to bound by.
+    index().on(t.agentRunId).where(sql`${t.agentRunId} is not null`),
     check(
       "messages_author",
-      sql`(${t.authorType} = 'person' and ${t.authorAgentId} is null) or (${t.authorType} = 'agent' and ${t.authorUserId} is null)`,
+      sql`(${t.authorType} = 'person' and ${t.authorAgentId} is null) or (${t.authorType} = 'agent' and ${t.authorUserId} is null) or (${t.authorType} = 'app' and ${t.authorUserId} is null and ${t.authorAgentId} is null)`,
     ),
   ],
 );
@@ -319,6 +339,30 @@ export const threads = pgTable(
 );
 
 /**
+ * Threads that hold a confidential tool result (ADR 0190): a run there reads on and sends nothing elsewhere, the
+ * thread's text reaches no model outside it, and what was kept of it is blanked after a while. A row from the first
+ * such result on; `connection_ids` are the connections whose results set the mark, and `thinks_with` is what thought
+ * for the run that read the first one (`model:<provider>`): the thread's words go to that and to nothing else. Keyed
+ * by the root message (no foreign key to the partitioned `messages`).
+ */
+export const confidentialThreads = pgTable(
+  "confidential_threads",
+  {
+    orgId: uuid().notNull(),
+    channelId: uuid().notNull(),
+    rootMessageId: uuid().notNull(),
+    connectionIds: uuid().array().notNull().default(sql`'{}'::uuid[]`),
+    thinksWith: text(),
+    markedAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.rootMessageId] }),
+    foreignKey({ columns: [t.orgId, t.channelId], foreignColumns: [channels.orgId, channels.id] }).onDelete("cascade"),
+    index().on(t.markedAt),
+  ],
+);
+
+/**
  * A person's explicit choice about a thread (the phone app's "Seguir"). No
  * row: they follow the threads they started or wrote in. `following`
  * true adds them (notified of replies, replies count as unread in the
@@ -362,6 +406,88 @@ export const messagePins = pgTable(
     primaryKey({ columns: [t.channelId, t.messageId] }),
     foreignKey({ columns: [t.orgId, t.channelId], foreignColumns: [channels.orgId, channels.id] }).onDelete("cascade"),
     index().on(t.channelId, t.createdAt),
+  ],
+);
+
+/**
+ * What a message said before its writer edited or deleted it, and when (ADR 0336): one row per change, holding the
+ * message as it was right before it. `edit`: the earlier words, with whatever looks like a credential masked, shown to
+ * whoever reads the conversation. `delete`: everything the row held (`meta.undo`: what else went with it), for Undo and
+ * nobody's to read. `restore`: only that it came back. `meta.passedOn`: no change of its own, but what it passes on was
+ * deleted or came back (`messageForwards` keeps the words); agents are told by it. Deleted words are erased after 30 days
+ * (`pruneMessageVersions`). `message_created_at` is the message's partition key; no foreign key to the partitioned
+ * `messages`.
+ */
+export const messageVersions = pgTable(
+  "message_versions",
+  {
+    id: uuid()
+      .primaryKey()
+      .$defaultFn(() => Bun.randomUUIDv7()),
+    orgId: uuid().notNull(),
+    channelId: uuid().notNull(),
+    messageId: uuid().notNull(),
+    messageCreatedAt: timestamp({ withTimezone: true }).notNull(),
+    kind: text().$type<"edit" | "delete" | "restore">().notNull(),
+    body: text().notNull().default(""),
+    meta: jsonb().$type<Record<string, unknown>>().notNull().default({}),
+    byUserId: text().references(() => users.id, { onDelete: "set null" }),
+    createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    foreignKey({ columns: [t.orgId, t.channelId], foreignColumns: [channels.orgId, channels.id] }).onDelete("cascade"),
+    index().on(t.messageId, t.createdAt),
+    index().on(t.channelId, t.createdAt),
+    // The daily prune.
+    index("message_versions_due").on(t.createdAt).where(sql`${t.kind} <> 'edit'`),
+    check("message_versions_kind", sql`${t.kind} in ('edit', 'delete', 'restore')`),
+  ],
+);
+
+/** What a message brought from the ones it passes on, beside their words (`messageForwards.brought`). */
+export interface ForwardBrought {
+  /** Its files. `of`: whose, as a place in `source_ids`. `copied`: a copy placed there for this message alone. */
+  files: { id: string; of: number; copied?: true }[];
+  /** Whose GIF or sticker its `meta.media` is; absent when it is its own or there is none. */
+  media?: number;
+}
+
+/** A forwarded message as it was before a source of its words was deleted (`messageForwards.kept`). */
+export interface ForwardKept {
+  /** The first of `source_ids` that is gone: the words shown end where that one's start. */
+  at: number;
+  /** `meta.forwarded`, `meta.media` and the files it brought, as `meta.artifacts` had them. */
+  forwarded: Record<string, unknown>;
+  media?: unknown;
+  artifacts: { id: string }[];
+  /** Copied files that went to the trash with the words. */
+  trashed: string[];
+  /** From this source on, the words were erased for good. */
+  erased?: number;
+}
+
+/**
+ * The messages whose words a forwarded one carries (`meta.forwarded`, ADR 0337), so that deleting one of them reaches it
+ * (ADR 0336). Several when it passes on a message that quoted another under its comment: `starts` says where in the
+ * forwarded text each one's words begin, and everything after belongs to that one too. No foreign key to the
+ * partitioned `messages`; `message_created_at` is the partition key of the message that carries them.
+ */
+export const messageForwards = pgTable(
+  "message_forwards",
+  {
+    messageId: uuid().primaryKey(),
+    orgId: uuid().notNull(),
+    channelId: uuid().notNull(),
+    messageCreatedAt: timestamp({ withTimezone: true }).notNull(),
+    sourceIds: uuid().array().notNull(),
+    starts: integer().array().notNull(),
+    brought: jsonb().$type<ForwardBrought>().notNull(),
+    kept: jsonb().$type<ForwardKept>(),
+  },
+  (t) => [
+    foreignKey({ columns: [t.orgId, t.channelId], foreignColumns: [channels.orgId, channels.id] }).onDelete("cascade"),
+    index().using("gin", t.sourceIds),
+    index().on(t.channelId),
   ],
 );
 

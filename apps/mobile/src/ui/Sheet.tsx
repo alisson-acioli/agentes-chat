@@ -1,187 +1,318 @@
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { useTranslation } from "react-i18next";
+import { type SheetDetent, TrueSheet, type TrueSheetProps } from "@lodev09/react-native-true-sheet";
+import { useNavigation } from "expo-router";
 import {
-  Keyboard,
-  KeyboardAvoidingView,
-  Modal,
-  PanResponder,
-  Platform,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  useWindowDimensions,
-  View,
-} from "react-native";
-import Animated, { Easing, runOnJS, useAnimatedStyle, useSharedValue, withTiming } from "react-native-reanimated";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { concentricRadius, displayCornerRadius } from "./display-corner";
-import { Glass } from "./Glass";
-import { hintBackOr } from "./hints";
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { useTranslation } from "react-i18next";
+import { Keyboard, Platform, type ScrollViewInstance, StyleSheet } from "react-native";
+import { liquidHere } from "./Glass";
+import { hintBack } from "./hints";
+import { SHEET_GLASS, sheetColors } from "./palette";
+import { type TrayEdges, useTrayEdges } from "./SheetHead";
+import { closeWaitingRows } from "./swipe-open";
+import { TrayAlone, TrayBody } from "./TrayBody";
 import { useTheme } from "./theme";
+import { createTray, type Tray } from "./tray";
+
+/** A sheet's own height: its content's, up to the screen's. */
+const AUTO: SheetDetent[] = ["auto"];
+
+/**
+ * The edges of the list a sheet scrolls (TrueSheet's scrollable, iOS 26 on) left as UIKit has them, the system's
+ * scroll edge effect: TrueSheet hides both on the list it is handed and never gives them back. React Native keeps a
+ * list that leaves the screen to mount it again elsewhere, so after a sheet was closed the next screen to mount a list
+ * could take the sheet's, its top edge still hidden: iOS then drew nothing under that screen's bar (You, an agent's
+ * page), and the page passed sharp under the clear bar and the status bar.
+ */
+export const SHEET_LIST_EDGES = { topScrollEdgeEffect: "automatic", bottomScrollEdgeEffect: "automatic" } as const;
+
+/**
+ * Android's sheet is Material 3's modal bottom sheet: its top corners 28 (SheetBottomTokens' CornerExtraLargeTop), the
+ * screen behind it dimmed to black at 32% (ScrimTokens), raised 1 (Level1), and its drag handle 32 × 4. The handle
+ * stands in the room every sheet leaves at its top (`SHEET_TOP`), not in a band of its own over it. iOS keeps the
+ * system's own sheet and grabber.
+ */
+export const ANDROID_SHEET = {
+  corner: 28,
+  scrim: 0.32,
+  elevation: 1,
+  handle: { width: 32, height: 4, space: 10 },
+} as const;
 
 export interface SheetProps {
   open: boolean;
+  /** The person closed it (its ×, a flick down, the scrim, Android's back): the owner sets `open` to false. */
   onClose: () => void;
   children?: ReactNode;
-  /** An opaque surface instead of glass (requests to approve, forms). */
-  solid?: boolean;
   /**
-   * Once the sheet is gone from the screen (slid out and its modal dismissed). Something the system presents (the
-   * photo library, the camera) must wait for it: presented over a sheet still leaving, iOS dismisses it with the
-   * sheet, and its answer never comes.
+   * Once the sheet is gone from the screen. Something the system presents (the photo library, the camera) must wait
+   * for it: presented over a sheet still leaving, iOS dismisses it with the sheet, and its answer never comes.
    */
   onGone?: () => void;
   /**
-   * Pinned over the content while it scrolls (a picker's bar and its search): it drags the sheet as the grabber does,
-   * and a tap still reaches what is in it.
+   * The heights it may rest at: fractions of the screen, or `"auto"` (the default) for its content's height. A sheet
+   * whose content changes as the person works in it (a list filtered by what they type) takes fixed ones, so it
+   * doesn't jump at every keystroke or collapse when nothing matches; its content then fills them.
    */
-  header?: ReactNode;
+  detents?: SheetDetent[];
+  /** Its pages, when its owner has to know them; otherwise its own. */
+  tray?: Tray;
+  /**
+   * The content's own list, one too long for the sheet to hold every row of (every time zone): the content lays
+   * itself out, filling the sheet, and the sheet drags by this list. It turns no pages.
+   */
+  list?: NonNullable<TrueSheetProps["scrollableRef"]>;
 }
 
-/** After the sheet unmounts, the time iOS takes to dismiss its modal before something else may be presented. */
-const GONE_MS = 80;
-
-/** How far the grabber must be dragged down to close (points), as on the web. */
-const CLOSE_DRAG = 90;
-/** How far the sheet floats from the screen's edges. */
-const INSET = 8;
-/** The sheet's top corners (and the least for its bottom ones). */
-const RADIUS = 34;
-/** The sheet's width with the phone sideways: a form as wide as the phone is hard to read. */
-const WIDE_WIDTH = 560;
+/**
+ * The bottom sheet (no dialogs on the phone), a tray (ADR 0339): the system's own, through TrueSheet (iOS's sheet
+ * presentation, Android's Material bottom sheet). The system draws it, its grabber and corners, dims the screen, drags
+ * it, and lifts it over the keyboard; by default it takes its content's height, up to the screen's. Its content is on
+ * the sheet's paper (`sheetColors`) and scrolls, and the lists in it lie straight on it from edge to edge
+ * (`SheetLists`). The head the content says (`SheetTitle`) is pinned over what scrolls, with the sheet's ×, and its foot
+ * (`SheetFoot`) under it. What opens from inside it is its next page (`TrayBody`), never a second sheet over it.
+ */
+export function Sheet({ open, onClose, children, onGone, detents, tray: given, list }: SheetProps) {
+  const ref = useRef<TrueSheet>(null);
+  const scroll = useRef<ScrollViewInstance>(null);
+  const [tray] = useState(() => given ?? createTray());
+  const close = () => tray.leave(onClose);
+  const edges = useTrayEdges(tray, close);
+  const held = useSyncExternalStore(tray.subscribe, tray.held, tray.held);
+  const gone = () => {
+    tray.clear();
+    onGone?.();
+  };
+  const props = useSheetProps({ open, onClose, onGone: gone, ref, ...(detents ? { detents } : {}) });
+  const fill = !props.detents.includes("auto");
+  const isOpen = useRef(open);
+  isOpen.current = open;
+  return (
+    <TrueSheet
+      ref={ref}
+      {...props}
+      {...edges}
+      scrollableRef={list ?? scroll}
+      dismissible={!held}
+      onDismissAttempt={close}
+      {...(fill ? { style: styles.fill } : {})}
+    >
+      {list ? (
+        <TrayAlone tray={tray} onClose={close} fill={fill}>
+          {children}
+        </TrayAlone>
+      ) : (
+        <TrayBody tray={tray} onClose={close} leaving={() => !isOpen.current} scroll={scroll} fill={fill}>
+          {children}
+        </TrayBody>
+      )}
+    </TrueSheet>
+  );
+}
 
 /**
- * The bottom sheet (no dialogs on the phone): floats 8 points from the edges, its bottom corners following
- * the screen's curve, glass on iOS and an opaque surface on Android, a grabber to drag down, a scrim to tap
- * away. Keyboard-aware for forms: with the keyboard up it fits the room above it and scrolls.
+ * The look every sheet of the app shares, the ones a screen opens and the ones that are routes: the system's grabber
+ * (named for screen readers) and corners, on the sheet's own paper: over the system's Liquid Glass where there is any
+ * (`SHEET_GLASS`), solid elsewhere (`sheetColors`). Nothing inside paints its ground. The list it scrolls keeps
+ * UIKit's own edges (`SHEET_LIST_EDGES`). On Android, Material 3's (`ANDROID_SHEET`): the handle in the muted ink,
+ * exactly that color rather than the library's black or white at 40%.
+ *
+ * Its foot (`SheetFoot`) stands over the end of what scrolls, which the sheet keeps clear of it, on paper of its own
+ * (`FootPaper`), and rises with the keyboard, `OVER_KEYS` over it: what ends a form is in reach while it is typed.
  */
-export function Sheet({ open, onClose, children, solid = false, onGone, header }: SheetProps) {
-  const { colors, shadows, reducedMotion, motion } = useTheme();
+function useSheetLook() {
+  const { colors, scheme } = useTheme();
   const { t } = useTranslation();
-  const insets = useSafeAreaInsets();
-  const { width, height } = useWindowDimensions();
-  const bottomRadius = concentricRadius(
-    displayCornerRadius(Platform.OS === "ios" ? "ios" : "android", width, height, insets.bottom),
-    INSET,
-    RADIUS,
+  const inside = useMemo(() => sheetColors(colors, scheme), [colors, scheme]);
+  return useMemo(
+    () => ({
+      grabber: true,
+      // With a color of the sheet's own iOS draws no glass: the paper is laid inside it instead.
+      ...(liquidHere
+        ? { backgroundStyle: { backgroundColor: SHEET_GLASS[scheme] } }
+        : { backgroundColor: inside.grouped }),
+      footerOptions: { position: "absolute", keyboardOffset: OVER_KEYS } as const,
+      accessibilityOptions: { grabberLabel: t("mobile.a11y.grabber") },
+      ...(Platform.OS === "android"
+        ? {
+            cornerRadius: ANDROID_SHEET.corner,
+            dimOpacity: ANDROID_SHEET.scrim,
+            elevation: ANDROID_SHEET.elevation,
+            grabberOptions: {
+              width: ANDROID_SHEET.handle.width,
+              height: ANDROID_SHEET.handle.height,
+              topMargin: ANDROID_SHEET.handle.space,
+              color: inside.muted,
+              adaptive: false,
+            },
+          }
+        : { scrollableOptions: SHEET_LIST_EDGES }),
+    }),
+    [inside, scheme, t],
   );
-  const corners = { borderBottomLeftRadius: bottomRadius, borderBottomRightRadius: bottomRadius };
-  const room = width - 2 * Math.max(insets.left, insets.right);
-  const wide = width > height ? { width: Math.min(WIDE_WIDTH, room), alignSelf: "center" as const } : null;
-  const [mounted, setMounted] = useState(open);
-  const y = useSharedValue(height);
-  const scrim = useSharedValue(0);
+}
+
+/**
+ * What the foot of a sheet keeps from the keyboard besides its own padding, so it is as far from the keys as from what
+ * is over it. The room of the home indicator isn't counted: the sheet itself leaves it behind the keyboard, on both
+ * systems. Android's own padding is all it needs.
+ */
+const OVER_KEYS = Platform.OS === "android" ? 0 : 8;
+
+/**
+ * The options of a sheet that is a route (`Sheet.Screen` in `app/(app)/_layout.tsx`), on `Sheet`'s look. `detents`:
+ * the fractions of the screen it may rest at, or `"auto"` for its content's height; one with fixed heights fills them.
+ * Its content tells the sheet which view scrolls (`useRouteSheetScrollable`).
+ */
+export function useRouteSheetOptions() {
+  const look = useSheetLook();
+  return useCallback(
+    (detents: SheetDetent[]) => ({
+      ...look,
+      detents,
+      ...(detents.includes("auto") ? {} : { style: styles.fill }),
+    }),
+    [look],
+  );
+}
+
+/**
+ * What every route sheet hears (`screenListeners` in `app/(app)/_layout.tsx`): one put away by hand is closing for the
+ * router from that moment, as one the app closes is. TrueSheet tells the router only once the sheet is gone, which then
+ * removes what was pushed meanwhile with it: a ring or a call's link that came as a sheet went down never showed.
+ */
+export const routeSheetListeners = ({ navigation, route }: { navigation: unknown; route: { key: string } }) => ({
+  sheetWillDismiss: () => {
+    const sheets = navigation as Sheets;
+    const top = sheets.getState().routes.at(-1);
+    if (top?.key === route.key && !top.closing) sheets.goBack();
+  },
+});
+interface Sheets {
+  getState: () => { routes: readonly { key: string; closing?: boolean }[] };
+  goBack: () => void;
+}
+
+/**
+ * A route sheet's content: its scroll view is the sheet's own (dragging at its top moves the sheet, the keyboard
+ * insets it).
+ */
+export function useRouteSheetScrollable(ref: RefObject<ScrollViewInstance | null>) {
+  const navigation = useNavigation();
+  useLayoutEffect(() => {
+    navigation.setOptions({ scrollableRef: ref } as never);
+  }, [navigation, ref]);
+}
+
+/**
+ * A route sheet's head and foot, outside its scroll view (TrueSheet's `header` and `footer`, as `Sheet`'s own): a drag
+ * on the head always moves the sheet. Pinned inside the list, a drag there scrolled the list unless it was at its very
+ * top, and a tall sheet was hard to flick away.
+ */
+export function useRouteSheetEdges({ header, footer }: TrayEdges) {
+  const navigation = useNavigation();
+  useLayoutEffect(() => {
+    navigation.setOptions({ header, footer } as never);
+  }, [navigation, header, footer]);
+}
+
+/**
+ * What every sheet a screen opens shares, for `<TrueSheet>`: content-sized unless `detents` says otherwise, `Sheet`'s
+ * look, Android's back (an open ⓘ goes with the sheet), and `open` driving present and dismiss with `onClose` when the
+ * person closes it and `onGone` once it is off the screen.
+ */
+export function useSheetProps({
+  open,
+  onClose,
+  onGone,
+  ref,
+  presentOnMount = false,
+  detents = AUTO,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onGone?: (() => void) | undefined;
+  ref: RefObject<TrueSheet | null>;
+  /**
+   * Present as it mounts, rather than when `open` turns true: the system then waits out a sheet still leaving (or its
+   * recycled view) before presenting, where a `present()` call made meanwhile does nothing.
+   */
+  presentOnMount?: boolean;
+  /** The heights it may rest at (`Sheet`'s `detents`); its content's height by default. */
+  detents?: SheetDetent[];
+}) {
+  const look = useSheetLook();
+  const shown = useRef(presentOnMount);
+  /** Its owner closed it, and it is on its way out. */
+  const leaves = useRef(false);
+  const openRef = useRef(open);
+  openRef.current = open;
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   const goneRef = useRef(onGone);
   goneRef.current = onGone;
-  const wasMounted = useRef(mounted);
-  // Unmounted, the modal still dismisses for a moment on iOS: what follows waits for that too.
-  useEffect(() => {
-    if (wasMounted.current && !mounted) setTimeout(() => goneRef.current?.(), GONE_MS);
-    wasMounted.current = mounted;
-  }, [mounted]);
 
-  const ease = Easing.bezier(0.32, 0.72, 0, 1);
-  const ms = reducedMotion ? 0 : 420;
-
-  // Only `open` drives the animation; the rest is read at that moment.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: only `open` drives the animation
+  const present = useCallback(() => {
+    shown.current = true;
+    leaves.current = false;
+    // The screen's own field (the composer) lets go of the keyboard first. Kept, iOS gave the keyboard back when
+    // the sheet closed and the composer stayed under it.
+    Keyboard.dismiss();
+    // A present that fails (no window to present from) ends as a dismissal would: left "shown", the owner would
+    // keep a sheet open that nobody sees.
+    void ref.current?.present().catch(() => {
+      shown.current = false;
+      if (openRef.current) closeRef.current();
+      goneRef.current?.();
+    });
+  }, [ref]);
   useEffect(() => {
+    // A sheet that presents as it mounts starts shown: `open` turning false still takes it away.
     if (open) {
-      // The screen's own field (the composer) lets go of the keyboard first. Kept, iOS gave the keyboard back
-      // when the sheet closed and the composer stayed under it.
-      if (!mounted) Keyboard.dismiss();
-      setMounted(true);
-      y.value = height;
-      y.value = withTiming(0, { duration: ms, easing: ease });
-      scrim.value = withTiming(1, { duration: reducedMotion ? 0 : motion.panel });
-    } else if (mounted) {
-      scrim.value = withTiming(0, { duration: reducedMotion ? 0 : motion.base });
-      y.value = withTiming(height, { duration: reducedMotion ? 0 : motion.panel, easing: ease }, (done) => {
-        if (done) runOnJS(setMounted)(false);
-      });
+      // A row waiting open on its swipe under the sheet closes, or the first tap in here would be taken for it.
+      closeWaitingRows();
+      if (!shown.current) present();
+    } else if (shown.current) {
+      leaves.current = true;
+      void ref.current?.dismiss();
     }
-  }, [open]);
+  }, [open, ref, present]);
 
-  const pan = useMemo(
-    () =>
-      PanResponder.create({
-        // A tap goes to what is under the finger (the header's buttons and field); a move down takes the sheet.
-        onStartShouldSetPanResponder: () => false,
-        onMoveShouldSetPanResponder: (_e, g) => g.dy > 4 && Math.abs(g.dy) > Math.abs(g.dx),
-        onPanResponderMove: (_e, g) => {
-          y.value = Math.max(0, g.dy);
-        },
-        onPanResponderRelease: (_e, g) => {
-          if (g.dy > CLOSE_DRAG || g.vy > 1.2) closeRef.current();
-          else y.value = withTiming(0, { duration: 220, easing: Easing.bezier(0.2, 0.8, 0.2, 1) });
-        },
-        onPanResponderTerminate: () => {
-          y.value = withTiming(0, { duration: 220 });
-        },
-      }),
-    [y],
-  );
-
-  const sheetStyle = useAnimatedStyle(() => ({ transform: [{ translateY: y.value }] }));
-  const scrimStyle = useAnimatedStyle(() => ({ opacity: scrim.value }));
-
-  if (!mounted) return null;
-  return (
-    // Both ways, or iOS aborts: a modal's default is portrait, and a view lying down shares no orientation with it.
-    <Modal
-      transparent
-      visible
-      animationType="none"
-      statusBarTranslucent
-      supportedOrientations={["portrait", "landscape"]}
-      onRequestClose={hintBackOr(onClose)}
-    >
-      <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: colors.scrim }, scrimStyle]}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel={t("mobile.a11y.closeSheet")} />
-      </Animated.View>
-      <KeyboardAvoidingView
-        behavior={Platform.OS === "ios" ? "padding" : "height"}
-        style={[styles.dock, { paddingTop: insets.top + INSET }]}
-        pointerEvents="box-none"
-      >
-        <Animated.View
-          accessibilityViewIsModal
-          style={[styles.sheet, corners, wide, { maxHeight: height * 0.86, boxShadow: shadows.e3 }, sheetStyle]}
-        >
-          <Glass solid={solid} intensity={70} style={[styles.surface, corners]}>
-            <View
-              {...pan.panHandlers}
-              style={styles.grab}
-              accessibilityRole="adjustable"
-              accessibilityLabel={t("mobile.a11y.grabber")}
-            >
-              <View style={[styles.grabBar, { backgroundColor: colors.grabber }]} />
-            </View>
-            {header ? <View {...pan.panHandlers}>{header}</View> : null}
-            <ScrollView
-              keyboardShouldPersistTaps="handled"
-              showsVerticalScrollIndicator={false}
-              contentContainerStyle={{ paddingHorizontal: 18, paddingBottom: 24 + Math.max(0, insets.bottom - INSET) }}
-            >
-              {children}
-            </ScrollView>
-          </Glass>
-        </Animated.View>
-      </KeyboardAvoidingView>
-    </Modal>
-  );
+  return {
+    ...look,
+    detents,
+    ...(presentOnMount ? { initialDetentIndex: 0 } : {}),
+    // A present on mount can't be called off before it lands (the system answers "already dismissed" and presents
+    // anyway): one that lands after the owner closed it goes away again.
+    onDidPresent: () => {
+      if (openRef.current) leaves.current = false;
+      else void ref.current?.dismiss();
+    },
+    onDidDismiss: () => {
+      shown.current = false;
+      // Opened again on its way out (what a choice asks next, a second row tapped): the system presents nothing until
+      // it is gone.
+      const again = leaves.current && openRef.current;
+      // Closed by the person: its owner hears it. Closed by its owner: nothing to tell.
+      if (openRef.current && !again) closeRef.current();
+      goneRef.current?.();
+      if (again && openRef.current) present();
+    },
+    // Android's back takes the sheet away, and an ⓘ open in it with it.
+    onBackPress: () => {
+      hintBack();
+    },
+  };
 }
 
 const styles = StyleSheet.create({
-  dock: { flex: 1, justifyContent: "flex-end" },
-  // Shrinks to the room above the keyboard (its content scrolls), never past the status bar.
-  sheet: { marginHorizontal: INSET, marginBottom: INSET, borderRadius: RADIUS, flexShrink: 1 },
-  surface: { borderRadius: RADIUS, overflow: "hidden", flexShrink: 1 },
-  // The whole strip over the content drags, its top edge included (the surface's own padding didn't).
-  grab: { alignItems: "center", paddingTop: 12, paddingBottom: 10 },
-  // The system's own grabber (as `SheetSurface` draws it): 36 × 5, round ends; the hairline's tone was too faint on
-  // the glass.
-  grabBar: { width: 36, height: 5, borderRadius: 2.5 },
+  fill: { flex: 1 },
 });
